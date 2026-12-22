@@ -511,7 +511,7 @@ class AnthropicConverter(RequestDataConverter):
             request_data["tools"] = tools
 
         if conversation.config.thinking and model.thinking:
-            request_data['thinking'] = {'type': 'enabled', 'budget_tokens': max_tokens - 500}
+            request_data['thinking'] = {'type': 'adaptive'}
 
         return request_data
 
