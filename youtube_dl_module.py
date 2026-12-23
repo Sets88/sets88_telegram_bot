@@ -5,11 +5,13 @@ from datetime import datetime
 from uuid import uuid4
 
 import yt_dlp
+from yt_dlp.downloader.external import FFmpegFD
 from telebot.types import Message
 import shutil
 
 from telebot_nav import TeleBotNav
 from logger import logger
+from lib.net_guard import public_addresses_only
 import config
 
 
@@ -17,8 +19,16 @@ VIDEO_TMP_DIR = '/tmp'
 MAX_FILE_SIZE = 49 * 1024 * 1024
 
 
+def _refuse_ffmpeg_download(self, *args, **kwargs):
+    raise yt_dlp.utils.DownloadError('Live streams are not supported')
+
+
+# ffmpeg makes requests from its own process, where internal addresses can't be blocked
+FFmpegFD._call_downloader = _refuse_ffmpeg_download
+
+
 def download_file(url: str, options: dict) -> None:
-    with yt_dlp.YoutubeDL(dict(format=options['format'])) as ydl:
+    with public_addresses_only(), yt_dlp.YoutubeDL(dict(format=options['format'])) as ydl:
         filename = f'video_downloaded_{uuid4().hex}'
         ydl.params['outtmpl']['default'] = f'{VIDEO_TMP_DIR}/{filename}.%(ext)s'
         ydl.download(url)

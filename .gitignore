@@ -10,6 +10,8 @@ venv.bak/
 .idea/
 config.json
 poetry.lock
-Pipfile.lockgreek_audio_cache/
+Pipfile.lock
+greek_audio_cache/
 greek_quizzes/
+logs/
 

@@ -1,0 +1,256 @@
+import asyncio
+import json
+import os
+import uuid
+from collections import OrderedDict
+from contextlib import aclosing
+from dataclasses import replace
+from datetime import datetime
+from time import time
+from typing import Any, AsyncGenerator
+
+from lib.agent_loop import run_agent_loop
+from lib.agents import AgentTool
+from lib.llm.anthropic_provider import AnthropicConverter, ClaudeInstance, claude_instance
+from lib.llm.base import RequestDataConverter
+from lib.llm.ollama_provider import OllamaConverter, OllamaInstance, ollama_instance
+from lib.llm.openai_provider import (
+    OpenAIConverter, OpenAIInstance, OpenRouterConverter, OpenRouterInstance, openai_instance, openrouter_instance
+)
+from lib.storage import PROJECT_PATH, write_json
+from lib.structs import AIProvider, ConversationConfig, LLMModel, MessageRole, MessageType, UniversalMessage
+from logger import logger
+
+
+MAX_CACHED_IMAGES = 20
+
+
+class ConversationManager:
+    def __init__(self):
+        self.parent_manager: 'ConversationManager | None' = None
+        self.id = round(time())
+        self.converters: dict[AIProvider, RequestDataConverter] = {
+            AIProvider.OPENAI: OpenAIConverter(self),
+            AIProvider.ANTHROPIC: AnthropicConverter(self),
+            AIProvider.OLLAMA: OllamaConverter(self),
+            AIProvider.OPENROUTER: OpenRouterConverter(self),
+        }
+        self.messages: list[UniversalMessage] = []
+        self.config: ConversationConfig = ConversationConfig()
+        self.user_id: int | None = None
+        self.memory: dict[str, Any] | None = None
+        self.data_cache: OrderedDict[str, str | bytes] = OrderedDict()
+        self.lock = asyncio.Lock()  # one answer at a time
+        self.openai_instance: OpenAIInstance = openai_instance
+        self.claude_instance: ClaudeInstance = claude_instance
+        self.ollama_instance: OllamaInstance = ollama_instance
+        self.openrouter_instance: OpenRouterInstance = openrouter_instance
+        self.last_message_time: float = time()
+
+    def refresh_last_message_time(self) -> None:
+        self.last_message_time = time()
+
+    def is_old_conversation(self, threshold_seconds: int) -> bool:
+        if self.messages and (self.last_message_time + threshold_seconds < time()):
+            return True
+        return False
+
+    def invoke_subagent(self) -> 'ConversationManager':
+        """Creates a new ConversationManager that copies the configuration, has shared memory and a cache"""
+        sub_conversation = ConversationManager()
+        sub_conversation.parent_manager = self
+        sub_conversation.user_id = self.user_id
+        sub_conversation.config = replace(self.config, one_off=False, output_hint=None)
+        sub_conversation.memory = self.memory
+        sub_conversation.data_cache = self.data_cache
+        return sub_conversation
+
+    def set_user_id(self, user_id: int | None):
+        self.user_id = user_id
+
+    def cache_data(self, data: str | bytes) -> str:
+        data_id = uuid.uuid4().hex
+        self.data_cache[data_id] = data
+        while len(self.data_cache) > MAX_CACHED_IMAGES:
+            self.data_cache.popitem(last=False)
+        return data_id
+
+    def get_cached_data(self, data_id: str) -> str | bytes | None:
+        return self.data_cache.get(data_id)
+
+    def set_model(self, model: LLMModel):
+        self.config = replace(self.config, model=model)
+        if model.thinking:
+            self.set_config_param('thinking', True)
+
+    def set_config_param(self, param: str, value: Any):
+        self.config = replace(self.config, **{param: value})
+
+    def get_system_prompt(self) -> str:
+        prompt = "You are a helpful assistant"
+        if self.config.system_prompt:
+            prompt = self.config.system_prompt
+
+        if self.memory is None and self.config.memory:
+            self.load_memory()
+
+        if self.memory and self.config.memory:
+            prompt += "\n\nYour memory:\n"
+            for key, value in self.memory.items():
+                prompt += f"- {key}: {value}\n"
+
+        if self.config.output_hint:
+            prompt += f"\n\n{self.config.output_hint}"
+
+        return prompt
+
+    def get_memory_path(self) -> str:
+        return os.path.join(PROJECT_PATH, 'memory', os.path.basename(f'{self.user_id}_memory.json'))
+
+    def load_memory(self) -> None:
+        if not self.user_id:
+            return
+
+        full_path = self.get_memory_path()
+
+        self.memory = {}
+
+        if not os.path.exists(full_path):
+            return
+
+        try:
+            with open(full_path, 'r') as f:
+                for key, value in json.load(f).items():
+                    self.memory[key] = value
+        except (FileNotFoundError, json.JSONDecodeError):
+            return
+        except Exception as exc:
+            logger.error(f"Error loading memory: {exc}")
+
+    def save_memory(self) -> None:
+        if self.memory is None:
+            self.load_memory()
+
+        if not self.user_id:
+            return
+
+        full_path = self.get_memory_path()
+
+        try:
+            write_json(full_path, self.memory)
+        except Exception as exc:
+            logger.error(f"Error saving memory: {exc}")
+
+    def add_memory(self, key: str, value: Any) -> None:
+        if not self.user_id:
+            return
+
+        self.memory[key] = value
+        self.save_memory()
+
+    def delete_memory(self, key: str) -> None:
+        if not self.user_id:
+            return
+
+        if key in self.memory:
+            del self.memory[key]
+            self.save_memory()
+
+    def add_message(
+        self,
+        role: MessageRole,
+        content: str,
+        content_type: MessageType = MessageType.TEXT,
+        tool_call_id: str | None = None,
+        tool_name: str | None = None,
+        tool_call_params: dict[str, Any] | None = None,
+        image_id: str | None = None
+    ) -> UniversalMessage:
+        self.last_message_time = time()
+
+        # Only a new question starts from scratch: a photo and its caption are two messages of one question,
+        # and calls of the tools are parts of one answer
+        is_question = role == MessageRole.USER and content_type in (MessageType.TEXT, MessageType.IMAGE)
+        if self.config.one_off is True and is_question and not self.has_unanswered_question():
+            self.messages.clear()
+
+        message = UniversalMessage(
+            id=str(uuid.uuid4()),
+            role=role,
+            content=content,
+            content_type=content_type,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            tool_call_params=tool_call_params,
+            image_id=image_id
+        )
+
+        self.messages.append(message)
+        return message
+
+    def clear_conversation(self, older_than: int | None = None) -> None:
+        # regernerate id to keep previous conversation saved
+        self.id = round(time())
+
+        if older_than is None:
+            self.messages.clear()
+            return
+
+        current_time = datetime.now()
+        self.messages = [
+            msg for msg in self.messages
+            if (current_time - msg.timestamp).total_seconds() < older_than
+        ]
+
+    def has_unanswered_question(self) -> bool:
+        if not self.messages:
+            return False
+        last = self.messages[-1]
+        return last.role == MessageRole.USER and last.content_type in (MessageType.TEXT, MessageType.IMAGE)
+
+    def get_valid_messages(self) -> list[UniversalMessage]:
+        """Messages without tool calls which lost their pair, providers reject such conversations"""
+        calls = {x.tool_call_id for x in self.messages if x.content_type == MessageType.TOOL_USE}
+        results = {x.tool_call_id for x in self.messages if x.content_type == MessageType.TOOL_RESULT}
+        paired = calls & results
+        return [
+            x for x in self.messages
+            if x.content_type not in (MessageType.TOOL_USE, MessageType.TOOL_RESULT) or x.tool_call_id in paired
+        ]
+
+    def get_tool(self, tool_name: str) -> AgentTool | None:
+        for tool in self.config.tools or []:
+            if tool.type == 'function' and tool.name == tool_name:
+                return tool
+        return None
+
+    def get_tool_names(self) -> list[str]:
+        return [tool.name for tool in self.config.tools or [] if tool.type == 'function']
+
+    def dump(self) -> dict[str, Any]:
+        return {
+            'messages': [msg for msg in self.messages],
+            'config': self.config,
+        }
+
+    async def make_request(
+        self,
+        extra_params: dict[str, Any]
+    ) -> AsyncGenerator[str|None, None]:
+        if not self.config.model:
+            raise ValueError("Model is not set for the conversation.")
+
+        provider = self.config.model.provider
+        instances = {
+            AIProvider.OPENAI: self.openai_instance,
+            AIProvider.ANTHROPIC: self.claude_instance,
+            AIProvider.OLLAMA: self.ollama_instance,
+            AIProvider.OPENROUTER: self.openrouter_instance,
+        }
+        # System prompt and tools are fixed for the whole turn, reasoning is only valid with the same ones
+        request_data = self.converters[provider].get_request_parameters(extra_params)
+        turn = instances[provider].start_turn(request_data)
+
+        async with aclosing(run_agent_loop(self, turn, extra_params)) as answer:
+            async for chunk in answer:
+                yield chunk

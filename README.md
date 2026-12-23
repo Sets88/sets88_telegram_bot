@@ -8,6 +8,7 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 
 ## 🛠️ Advanced Features
 - **Function Calling & Tools**: LLM models can call functions, generate images, search web
+- **Telegram Features**: Streaming answers with a stop button, rich messages, interactive charts and HTML widgets, each can be turned off per user
 - **Memory System**: AI remembers user preferences and information across conversations
 - **Video Generation**: Google Veo 3.1 models with context-aware audio
 - **Voice Processing**: Speech-to-text with Whisper, multi-modal conversations

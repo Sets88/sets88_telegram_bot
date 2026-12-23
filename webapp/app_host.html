@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<!--
+Trusted page which hosts a user-generated app. The app itself is untrusted: it runs in a sandboxed
+iframe with an opaque origin and gets a token limited to this app instead of the real initData.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Web App</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--tg-theme-bg-color, #fff); }
+iframe { display: block; border: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<script>
+(async () => {
+    const appId = location.pathname.split('/')[2];
+    const webView = window.Telegram?.WebView;
+    const initParams = webView?.initParams || {};
+    const storageKey = `app_storage:${appId}`;
+
+    // Keys which these apps saved directly on our origin before they were sandboxed
+    const LEGACY_STORAGE_KEYS = {
+        '327674226_a3907879-9de7-44ed-a6e5-728d855be2ba': ['cryptotracker_settings'],
+        '327674226_f5dfb805-5afb-4b9c-9aea-3a338bca72ad': ['cryptoFavorites']
+    };
+    const loadStorage = () => {
+        const saved = localStorage.getItem(storageKey);
+        if (saved !== null) return saved;
+        const legacy = (LEGACY_STORAGE_KEYS[appId] || [])
+            .map(key => [key, localStorage.getItem(key)])
+            .filter(([, value]) => value !== null);
+        return legacy.length ? JSON.stringify(Object.fromEntries(legacy)) : '';
+    };
+
+    // What an app may ask Telegram for. Phone, location, clipboard, biometry, writing access,
+    // cloud storage (shared between all apps of the bot) etc. are left out on purpose
+    const APP_EVENTS = new Set([
+        'web_app_ready', 'web_app_expand', 'web_app_close', 'web_app_hide_keyboard',
+        'web_app_request_theme', 'web_app_request_viewport',
+        'web_app_request_safe_area', 'web_app_request_content_safe_area',
+        'web_app_set_header_color', 'web_app_set_background_color', 'web_app_set_bottom_bar_color',
+        'web_app_setup_main_button', 'web_app_setup_secondary_button', 'web_app_setup_back_button',
+        'web_app_setup_settings_button', 'web_app_setup_closing_behavior', 'web_app_setup_swipe_behavior',
+        'web_app_trigger_haptic_feedback', 'web_app_open_popup', 'web_app_open_link', 'web_app_open_tg_link',
+        'web_app_request_fullscreen', 'web_app_exit_fullscreen', 'web_app_toggle_orientation_lock',
+        'web_app_start_accelerometer', 'web_app_stop_accelerometer',
+        'web_app_start_gyroscope', 'web_app_stop_gyroscope',
+        'web_app_start_device_orientation', 'web_app_stop_device_orientation'
+    ]);
+    const TELEGRAM_EVENTS = [
+        'theme_changed', 'viewport_changed', 'safe_area_changed', 'content_safe_area_changed',
+        'visibility_changed', 'main_button_pressed', 'secondary_button_pressed', 'back_button_pressed',
+        'settings_button_pressed', 'popup_closed', 'fullscreen_changed', 'fullscreen_failed',
+        'accelerometer_started', 'accelerometer_stopped', 'accelerometer_changed', 'accelerometer_failed',
+        'gyroscope_started', 'gyroscope_stopped', 'gyroscope_changed', 'gyroscope_failed',
+        'device_orientation_started', 'device_orientation_stopped',
+        'device_orientation_changed', 'device_orientation_failed'
+    ];
+
+    let token = '';
+    if (initParams.tgWebAppData) {
+        try {
+            const response = await fetch(`/api/app-token?app_id=${encodeURIComponent(appId)}`, {
+                method: 'POST',
+                headers: {'X-Telegram-Init-Data': initParams.tgWebAppData}
+            });
+            if (response.ok) token = (await response.json()).token;
+        } catch (error) {
+            console.error('Failed to get app token', error);
+        }
+    }
+
+    const params = new URLSearchParams();
+    if (token) params.set('tgWebAppData', token);
+    for (const name of ['tgWebAppVersion', 'tgWebAppPlatform', 'tgWebAppThemeParams', 'tgWebAppDefaultColors']) {
+        if (initParams[name]) params.set(name, initParams[name]);
+    }
+
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock');
+    frame.setAttribute('allow', 'autoplay; fullscreen; accelerometer; gyroscope');
+
+    window.addEventListener('message', event => {
+        if (event.source !== frame.contentWindow) return;
+
+        // Persistent storage of the app, see APP_STORAGE_SHIM in webapp_server.py
+        if (event.data && typeof event.data.appStorage === 'string') {
+            try { localStorage.setItem(storageKey, event.data.appStorage); } catch (error) {}
+            return;
+        }
+
+        if (typeof event.data !== 'string' || !webView) return;
+        let message;
+        try { message = JSON.parse(event.data); } catch (error) { return; }
+        if (message && APP_EVENTS.has(message.eventType)) {
+            webView.postEvent(message.eventType, false, message.eventData);
+        }
+    });
+
+    for (const eventType of webView ? TELEGRAM_EVENTS : []) {
+        webView.onEvent(eventType, (type, eventData) => {
+            frame.contentWindow?.postMessage(JSON.stringify({eventType, eventData}), '*');
+        });
+    }
+
+    try { frame.name = loadStorage(); } catch (error) {}
+    frame.src = `/apps/${encodeURIComponent(appId)}/frame#${params}`;
+    document.body.appendChild(frame);
+})();
+</script>
+</body>
+</html>

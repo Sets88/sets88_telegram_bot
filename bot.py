@@ -4,14 +4,13 @@ import time
 
 from telebot import ExceptionHandler
 from telebot.types import Message, WebAppInfo
-from telebot.asyncio_storage import StateMemoryStorage
 from telebot import types
 
 from telebot_nav import TeleBotNav
 from config import TELEGRAM_TOKEN
-from config import ALLOWED_USER_IDS
 
 from lib.permissions import is_replicate_available
+from lib.state_storage import SharedStateStorage
 from lib.user_helpers import get_user_display_name
 import config
 import openai_module
@@ -23,6 +22,7 @@ import tools_module
 import greek_learning_module
 import webapp_server
 import webapp_apps_module
+from lib.webapp_auth import is_user_allowed, is_valid_app_id
 from logger import logger
 
 
@@ -31,12 +31,16 @@ class ExceptionH(ExceptionHandler):
         logger.exception(exception)
 
 
+def has_bot_access(user_id: int) -> bool:
+    return is_user_allowed(user_id)
+
+
 async def _open_shared_webapp(botnav: TeleBotNav, message: Message, app_id: str) -> None:
     """Respond to a deep-link that points at a user-generated web app."""
     app_path = os.path.join(
         os.path.dirname(__file__), 'webapp', 'apps', app_id, 'index.html'
     )
-    if not os.path.exists(app_path):
+    if not is_valid_app_id(app_id) or not os.path.exists(app_path):
         await botnav.bot.send_message(message.chat.id, "Web app not found.")
         return
 
@@ -58,7 +62,6 @@ async def start(botnav: TeleBotNav, message: Message) -> None:
     botnav.clean_next_handler(message)
     user = botnav.get_user(message)
     user_id = user.id
-    user_id_str = str(user_id)
     display_name = get_user_display_name(user_id)
 
     logger.info(f'{display_name} (ID: {user_id}) {message.chat.id}')
@@ -71,7 +74,7 @@ async def start(botnav: TeleBotNav, message: Message) -> None:
         await _open_shared_webapp(botnav, message, app_id)
         return
 
-    if ALLOWED_USER_IDS and user_id_str not in ALLOWED_USER_IDS:
+    if not has_bot_access(user_id):
         logger.info(f'{display_name} (ID: {user_id}) {message.chat.id} not allowed')
         await botnav.bot.send_message(message.chat.id, "Build your own bot, here is a source code: https://github.com/Sets88/sets88_telegram_bot")
         return
@@ -107,13 +110,17 @@ async def main() -> None:
 
     await botnav.send_init_commands({'start': '🏁 Start the bot'})
     await botnav.set_global_default_handler(start)
+    botnav.bot.register_stopped_message_generation_handler(
+        llm_module.LLMRouter.stop_generation_handler, func=lambda update: True
+    )
     await botnav.bot.polling(non_stop=True)
 
 
 botnav = TeleBotNav(
     TELEGRAM_TOKEN,
-    state_storage=StateMemoryStorage(),
-    exception_handler=ExceptionH()
+    state_storage=SharedStateStorage(),
+    exception_handler=ExceptionH(),
+    access_checker=has_bot_access
 )
 
 

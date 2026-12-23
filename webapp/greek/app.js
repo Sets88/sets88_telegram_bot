@@ -3,53 +3,38 @@
 // Initialize Telegram WebApp SDK
 const tg = window.Telegram?.WebApp;
 
-if (!tg) {
-    console.error('Telegram WebApp SDK not found!');
-    alert('This app must be opened from Telegram');
-} else {
-    console.log('Telegram WebApp initialized');
-    console.log('initData:', tg.initData ? 'present' : 'missing');
-    tg.expand(); // Expand to full screen
-    tg.ready();
-}
-
 // App State
 const state = {
     learningWords: [],
     learnedWords: [],
     stats: {},
+    level: 'A2',  // Language level, words and sentences are generated for it
+    // Language Greek is learned from. Translations are called "russian" in the API, whatever language they are in
+    language: 'ru',
+    languages: { ru: 'Russian' },  // Code -> name
+
+    wordsView: 'learning',  // or 'learned'
+    wordsQuery: '',
+    wordsTypeFilter: '',
+    wordsShown: 60,
+
+    // Training
+    exerciseType: null,      // 'sentence', 'matching' or 'anki'
+    exerciseSession: 0,      // Changes with every exercise, answers of the server for the old ones are ignored
     currentExercise: null,
     exerciseCount: 0,
-    exerciseType: null,
-    selectedWordType: '', // Word type filter: '' = all, 'noun', 'verb', 'adjective'
-    sentenceTopic: '',   // Topic bias for sentence context: '' = any, 'vacation', 'hospital', etc.
-    fetchWordsTopic: '', // Topic for fetching new words
-    verbFormPreferences: {
-        tenses: ['present'],
-        persons: ['1st']
-    },
-    matchingState: {
-        selectedLeft: null,
-        selectedRight: null,
-        matchedPairs: [],
-        incorrectAttempts: 0
-    },
-    searchQueries: {
-        learning: '',
-        learned: '',
-        listWords: ''
-    },
-    lists: [],  // All unique list names
-    currentList: null,  // Currently selected list for management
-    selectedListForPractice: null,  // List selected for practice
-    ankiState: {
-        words: [],        // Shuffled word list for current session
-        currentIndex: 0,  // Current card index
-        greekRevealed: false,
-        russianRevealed: false
-    },
-    ankiVerbFormPreferences: { tenses: [], persons: [] },
-    matchingVerbFormPreferences: { tenses: [], persons: [] },
+    selectedWordType: '',    // '' = all, 'noun', 'verb', 'adjective'
+    sentenceTopic: '',       // '' = any
+    fetchWordsTopic: '',
+    selectedListForPractice: null,
+    matchingState: {},
+    ankiState: {},
+
+    lists: [],               // All unique list names
+    currentList: null,       // Opened list
+    renamedList: null,
+    detailsRequest: 0,       // The same as exerciseSession, but for the sheet of a word
+
     quizzes: [],
     quizPollTimer: null,
     quizSession: null  // {quizId, title, questions, index, correct, answered}
@@ -64,9 +49,6 @@ const QUIZ_POLL_INTERVAL_MS = 3000;
 async function apiRequest(endpoint, options = {}) {
     const url = `/greek/api/${endpoint}`;
 
-    console.log(`API Request: ${options.method || 'GET'} ${url}`);
-    console.log('initData:', tg?.initData ? 'present' : 'MISSING!');
-
     try {
         const response = await fetch(url, {
             ...options,
@@ -76,8 +58,6 @@ async function apiRequest(endpoint, options = {}) {
                 ...options.headers
             }
         });
-
-        console.log(`API Response: ${response.status} ${response.statusText}`);
 
         if (!response.ok) {
             let errorMsg = 'API request failed';
@@ -90,10 +70,7 @@ async function apiRequest(endpoint, options = {}) {
             throw new Error(errorMsg);
         }
 
-        const data = await response.json();
-        console.log('API Response data:', data);
-        return data;
-
+        return await response.json();
     } catch (error) {
         console.error('API Request failed:', error);
         throw error;
@@ -102,133 +79,165 @@ async function apiRequest(endpoint, options = {}) {
 
 async function loadWords() {
     try {
-        console.log('Loading words...');
         const data = await apiRequest('words');
-        state.learningWords = data.words || [];
-        console.log(`Loaded ${state.learningWords.length} words`);
-        renderLearningWords();
+        state.learningWords = (data.words || []).sort(compareWords);
     } catch (error) {
         console.error('Error loading words:', error);
-        state.learningWords = [];
-        renderLearningWords();
-        throw error; // Re-throw to be caught by initApp
+        notify('Couldn’t load words', { isError: true });
     }
+    renderWords();
 }
 
 async function loadLearnedWords() {
     try {
-        console.log('Loading learned words...');
         const data = await apiRequest('learned');
-        state.learnedWords = data.words || [];
-        console.log(`Loaded ${state.learnedWords.length} learned words`);
-        renderLearnedWords();
+        state.learnedWords = (data.words || []).sort(compareWords);
     } catch (error) {
         console.error('Error loading learned words:', error);
-        state.learnedWords = [];
-        renderLearnedWords();
-        throw error; // Re-throw to be caught by initApp
+        notify('Couldn’t load learned words', { isError: true });
     }
+    renderWords();
 }
 
 async function loadStats() {
     try {
-        console.log('Loading stats...');
-        const data = await apiRequest('stats');
-        state.stats = data;
-        console.log('Stats loaded:', state.stats);
-        renderStats();
+        state.stats = await apiRequest('stats');
     } catch (error) {
         console.error('Error loading stats:', error);
-        state.stats = {
-            total_exercises: 0,
-            total_correct: 0,
-            accuracy: 0,
-            greek_to_russian: {total: 0, correct: 0},
-            russian_to_greek: {total: 0, correct: 0},
-            streak_days: 0
-        };
-        renderStats();
-        throw error; // Re-throw to be caught by initApp
+        notify('Couldn’t load statistics', { isError: true });
     }
+    renderStats();
+    renderHero();
+}
+
+function renderLevel(isSaving = false) {
+    const select = document.getElementById('level-select');
+    select.value = state.level;
+    select.disabled = isSaving;
+    document.getElementById('level-value').textContent = state.level;
+    document.getElementById('fetch-level').textContent = state.level;
+}
+
+function getLanguageName() {
+    return state.languages[state.language] || state.language;
+}
+
+function renderLanguage(isSaving = false) {
+    const select = document.getElementById('language-select');
+    select.innerHTML = Object.entries(state.languages)
+        .sort((a, b) => a[1].localeCompare(b[1]))
+        .map(([code, name]) => `<option value="${escapeHtml(code)}">${escapeHtml(name)}</option>`).join('');
+    select.value = state.language;
+    select.disabled = isSaving;
+
+    const name = getLanguageName();
+    document.getElementById('language-value').textContent = state.language.toUpperCase();
+    document.querySelectorAll('.language-name').forEach(el => { el.textContent = name; });
+    document.getElementById('words-search-input').placeholder = `Search in Greek or ${name}`;
+}
+
+async function loadSettings() {
+    const data = await apiRequest('settings');
+    state.level = data.level;
+    state.language = data.language;
+    state.languages = data.languages;
+    renderLevel();
+    renderLanguage();
+}
+
+async function saveLanguage(language) {
+    const previousName = getLanguageName();
+    document.getElementById('language-select').disabled = true;
+
+    try {
+        await apiRequest('settings', {
+            method: 'POST',
+            body: JSON.stringify({ language })
+        });
+    } catch (error) {
+        console.error('Error saving language:', error);
+        renderLanguage();
+        notify('Couldn’t change the language', { isError: true });
+        return;
+    }
+
+    // Every language has its own words, the old ones must not stay on the screen even if loading fails
+    state.language = language;
+    state.learningWords = [];
+    state.learnedWords = [];
+    state.stats = {};
+    renderLanguage(true);
+    renderWords(true);
+    notify(`Now learning from ${getLanguageName()}. Your ${previousName} words are kept separately.`);
+    await Promise.all([loadWords(), loadLearnedWords(), loadStats()]);
+    renderLanguage();
+}
+
+async function saveLevel(level) {
+    const previousLevel = state.level;
+    state.level = level;
+    renderLevel(true);
+
+    try {
+        await apiRequest('settings', {
+            method: 'POST',
+            body: JSON.stringify({ level })
+        });
+        notify(`New words and sentences will be level ${level}`);
+    } catch (error) {
+        console.error('Error saving level:', error);
+        state.level = previousLevel;
+        notify('Couldn’t save the level', { isError: true });
+    }
+    renderLevel();
 }
 
 async function addCustomWord(wordText) {
+    const errorEl = document.getElementById('add-word-error');
+    const button = document.getElementById('add-custom-word-confirm-btn');
+    if (button.classList.contains('busy')) return;
+
+    errorEl.classList.add('hidden');
+    setBusy(button, true);
     try {
-        const loadingEl = document.getElementById('add-word-loading');
-        const errorEl = document.getElementById('add-word-error');
-
-        // Show loading, hide error
-        loadingEl.classList.remove('hidden');
-        errorEl.classList.add('hidden');
-
         const data = await apiRequest('add-word', {
             method: 'POST',
-            body: JSON.stringify({
-                word: wordText,
-                language: 'auto'
-            })
+            body: JSON.stringify({ word: wordText, language: 'auto' })
         });
-
-        // Hide loading
-        loadingEl.classList.add('hidden');
-
-        if (data.success) {
-            // Reload words list
-            await loadWords();
-            hideAddCustomWordModal();
-            tg.showAlert(`Word added successfully: ${data.word.greek} - ${data.word.russian}`);
-        } else {
-            // Show error
-            errorEl.textContent = data.error || 'Failed to add word';
-            errorEl.classList.remove('hidden');
-        }
+        closeModal('add-custom-word-modal');
+        notify(`Added: ${data.word.greek} — ${data.word.russian}`);
+        await loadWords();
     } catch (error) {
         console.error('Error adding custom word:', error);
-        const loadingEl = document.getElementById('add-word-loading');
-        const errorEl = document.getElementById('add-word-error');
-
-        loadingEl.classList.add('hidden');
-        errorEl.textContent = error.message || 'Failed to add word';
+        errorEl.textContent = error.message || 'Couldn’t add the word';
         errorEl.classList.remove('hidden');
+    } finally {
+        setBusy(button, false);
     }
 }
 
 async function fetchNewWords(count) {
+    const button = document.getElementById('fetch-confirm-btn');
+    if (button.classList.contains('busy')) return;
+
+    setBusy(button, true);
     try {
-        showLoading();
         const data = await apiRequest('fetch-words', {
             method: 'POST',
-            body: JSON.stringify({ count, topic: state.fetchWordsTopic || '' })
+            body: JSON.stringify({ count, topic: state.fetchWordsTopic })
         });
-
-        state.learningWords = data.words || state.learningWords;
+        const added = data.new_words?.length || 0;
+        closeModal('fetch-words-modal');
+        notify(`Added: ${added} ${plural(added, 'word')}`);
         await loadWords();
-        hideLoading();
-        tg.showAlert(`Successfully fetched ${data.new_words?.length || count} new words!`);
     } catch (error) {
         console.error('Error fetching words:', error);
-        hideLoading();
-        tg.showAlert('Failed to fetch new words');
+        notify('Couldn’t find words, please try again', { isError: true });
+    } finally {
+        setBusy(button, false);
     }
 }
 
-function updateSelectedWordType() {
-    const select = document.getElementById('word-type-select');
-    if (select) {
-        state.selectedWordType = select.value;
-        console.log('Selected word type:', state.selectedWordType || 'all');
-
-        // Show/hide verb form section
-        const verbFormSection = document.getElementById('verb-form-section');
-        if (verbFormSection) {
-            if (select.value === 'verb') {
-                verbFormSection.classList.remove('hidden');
-            } else {
-                verbFormSection.classList.add('hidden');
-            }
-        }
-    }
-}
 
 function getVerbFormPreferences() {
     const tenseCheckboxes = document.querySelectorAll('input[name="tense"]:checked');
@@ -244,17 +253,11 @@ function getVerbFormPreferences() {
     };
 }
 
-function getAnkiVerbFormPreferences() {
-    const tenses = Array.from(document.querySelectorAll('input[name="anki-tense"]:checked')).map(cb => cb.value);
-    const persons = Array.from(document.querySelectorAll('input[name="anki-person"]:checked')).map(cb => cb.value);
-    return { tenses, persons };
+function getCardVerbFormPreferences() {
+    const getChecked = name => Array.from(document.querySelectorAll(`input[name="${name}"]:checked`)).map(cb => cb.value);
+    return { tenses: getChecked('card-tense'), persons: getChecked('card-person') };
 }
 
-function getMatchingVerbFormPreferences() {
-    const tenses = Array.from(document.querySelectorAll('input[name="matching-tense"]:checked')).map(cb => cb.value);
-    const persons = Array.from(document.querySelectorAll('input[name="matching-person"]:checked')).map(cb => cb.value);
-    return { tenses, persons };
-}
 
 function filterFormsByPreferences(forms, prefs) {
     const { tenses, persons } = prefs;
@@ -315,28 +318,33 @@ async function resolveWordFormForExercise(word, prefs) {
 }
 
 async function deleteWord(wordId) {
+    const word = findWord(wordId);
+    if (!word || !await confirmAction(`Delete the word “${word.greek}”?`)) return;
+
     try {
         await apiRequest(`words/${wordId}`, { method: 'DELETE' });
+        closeModal('word-details-modal');
+        notify('Word deleted');
         await loadWords();
-        tg.showAlert('Word deleted');
     } catch (error) {
         console.error('Error deleting word:', error);
-        tg.showAlert('Failed to delete word');
+        notify('Couldn’t delete the word', { isError: true });
     }
 }
 
 async function markWordAsLearned(wordId) {
+    const word = findWord(wordId);
     try {
         await apiRequest('mark-learned', {
             method: 'POST',
             body: JSON.stringify({ word_id: wordId })
         });
-        await loadWords();
-        await loadLearnedWords();
-        tg.showAlert('Word marked as learned! 🎉');
+        closeModal('word-details-modal');
+        notify(`“${word?.greek || 'Word'}” learned`, { action: 'Undo', onAction: () => moveToLearning(wordId) });
+        await Promise.all([loadWords(), loadLearnedWords()]);
     } catch (error) {
         console.error('Error marking as learned:', error);
-        tg.showAlert('Failed to mark word as learned');
+        notify('Couldn’t mark the word as learned', { isError: true });
     }
 }
 
@@ -346,12 +354,12 @@ async function moveToLearning(wordId) {
             method: 'POST',
             body: JSON.stringify({ word_id: wordId })
         });
-        await loadWords();
-        await loadLearnedWords();
-        tg.showAlert('Word moved back to learning');
+        closeModal('word-details-modal');
+        notify('The word is back in learning');
+        await Promise.all([loadWords(), loadLearnedWords()]);
     } catch (error) {
         console.error('Error moving to learning:', error);
-        tg.showAlert('Failed to move word');
+        notify('Couldn’t move the word back', { isError: true });
     }
 }
 
@@ -368,59 +376,42 @@ async function editWord(wordId, updates) {
     }
 }
 
-async function getExercise(wordId = null, direction = 'random') {
+async function getExercise() {
+    const session = showExerciseLoading();
     try {
-        // Show loading spinner
-        showExerciseLoading();
-
-        // If practicing a list, select a random word from the list
-        if (state.selectedListForPractice && !wordId) {
-            const words = getWordsByList(state.selectedListForPractice);
-            const listWords = words.learning;  // Only use learning words for practice
-
-            if (listWords.length === 0) {
+        let wordId = null;
+        if (state.selectedListForPractice) {
+            const words = getPracticeWords();
+            if (words.length === 0) {
                 throw new Error('No learning words in this list');
             }
-
-            const randomWord = listWords[Math.floor(Math.random() * listWords.length)];
-            wordId = randomWord.id;
+            wordId = words[Math.floor(Math.random() * words.length)].id;
         }
 
-        let url = 'exercise?';
-        if (wordId) url += `word_id=${wordId}&`;
-        url += `direction=${direction}`;
+        const params = new URLSearchParams({ direction: 'random' });
+        if (wordId) params.set('word_id', wordId);
 
-        // Add word type filter if selected
         if (state.selectedWordType) {
-            url += `&word_type=${state.selectedWordType}`;
-
-            // Add verb form preferences if word type is verb
+            params.set('word_type', state.selectedWordType);
             if (state.selectedWordType === 'verb') {
                 const prefs = getVerbFormPreferences();
-                state.verbFormPreferences = prefs;  // Store in state
-
-                url += `&verb_tenses=${prefs.tenses.join(',')}`;
-                url += `&verb_persons=${prefs.persons.join(',')}`;
+                params.set('verb_tenses', prefs.tenses.join(','));
+                params.set('verb_persons', prefs.persons.join(','));
             }
         }
+        if (state.sentenceTopic) params.set('topic', state.sentenceTopic);
 
-        // Add topic bias if selected
-        if (state.sentenceTopic) {
-            url += `&topic=${encodeURIComponent(state.sentenceTopic)}`;
-        }
+        const data = await apiRequest(`exercise?${params}`);
+        if (session !== state.exerciseSession) return;
 
-        const data = await apiRequest(url);
         state.currentExercise = data;
         state.exerciseCount++;
-
-        // Hide loading spinner and render exercise
-        hideExerciseLoading();
         renderExercise();
     } catch (error) {
         console.error('Error getting exercise:', error);
-        hideExerciseLoading();
-        tg.showAlert('Failed to generate exercise');
+        if (session !== state.exerciseSession) return;
         showMainScreen();
+        notify('Couldn’t create an exercise', { isError: true });
     }
 }
 
@@ -443,87 +434,48 @@ async function validateAnswer(userAnswer) {
     }
 }
 
-async function getMatchingExercise(direction = 'greek_to_russian') {
+async function getMatchingExercise() {
+    const direction = 'greek_to_russian';
+    const session = showExerciseLoading();
     try {
-        showExerciseLoading();
-
         let data;
 
-        // If practicing a list, generate pairs locally from list words
+        // Pairs of a list are made of its words, the server picks from all words
         if (state.selectedListForPractice) {
-            const words = getWordsByList(state.selectedListForPractice);
-            let listWords = words.learning;
-
-            // Apply word type filter if selected
-            if (state.selectedWordType) {
-                listWords = listWords.filter(w => w.word_type === state.selectedWordType);
-            }
-
-            if (listWords.length === 0) {
+            const words = [...getPracticeWords()].sort(() => Math.random() - 0.5);
+            if (words.length === 0) {
                 throw new Error('No learning words in this list');
             }
-
-            // Select 10 words (with repetitions if needed)
-            let selected;
-            if (listWords.length < 10) {
-                selected = [];
-                while (selected.length < 10) {
-                    selected.push(...listWords);
-                }
-                selected = selected.slice(0, 10);
-            } else {
-                const shuffled = [...listWords].sort(() => Math.random() - 0.5);
-                selected = shuffled.slice(0, 10);
-            }
-
+            const selected = Array.from({ length: 10 }, (_, i) => words[i % words.length]);
             data = {
                 exercise_type: 'matching_cards',
-                direction: direction,
+                direction,
                 pairs: selected.map(w => ({ word_id: w.id, greek: w.greek, russian: w.russian }))
             };
         } else {
-            let url = `exercise/matching?direction=${direction}`;
-
-            // Add word type filter if selected
-            if (state.selectedWordType) {
-                url += `&word_type=${state.selectedWordType}`;
-            }
-
-            data = await apiRequest(url);
+            const params = new URLSearchParams({ direction });
+            if (state.selectedWordType) params.set('word_type', state.selectedWordType);
+            data = await apiRequest(`exercise/matching?${params}`);
         }
 
         // Resolve verb forms (cache-first, AI fallback via endpoint)
-        const matchingPrefs = getMatchingVerbFormPreferences();
-        state.matchingVerbFormPreferences = matchingPrefs;
-        if (matchingPrefs.tenses.length > 0 || matchingPrefs.persons.length > 0) {
-            data.pairs = await Promise.all(data.pairs.map(async p => {
-                const wordObj = state.learningWords.find(w => w.id === p.word_id)
-                             || state.learnedWords.find(w => w.id === p.word_id);
-                if (!wordObj) return p;
-                const form = await resolveWordFormForExercise(wordObj, matchingPrefs);
-                return { ...p, greek: form.greek, russian: form.russian };
+        const prefs = getCardVerbFormPreferences();
+        if (prefs.tenses.length > 0 || prefs.persons.length > 0) {
+            data.pairs = await Promise.all(data.pairs.map(async pair => {
+                const word = findWord(pair.word_id);
+                return word ? { ...pair, ...await resolveWordFormForExercise(word, prefs) } : pair;
             }));
         }
+        if (session !== state.exerciseSession) return;
 
         state.currentExercise = data;
-        state.exerciseType = 'matching_cards';
-        state.exerciseCount++;
-
-        // Reset matching state
-        state.matchingState = {
-            selectedLeft: null,
-            selectedRight: null,
-            matchedPairs: [],
-            incorrectAttempts: 0
-        };
-
-        hideExerciseLoading();
+        state.matchingState = { selectedLeft: null, selectedRight: null, matchedPairs: [], incorrectAttempts: 0, locked: false };
         renderMatchingExercise();
     } catch (error) {
         console.error('Error getting matching exercise:', error);
-        hideExerciseLoading();
-        tg.showAlert('Failed to generate matching exercise');
+        if (session !== state.exerciseSession) return;
         showMainScreen();
+        notify('Couldn’t create an exercise', { isError: true });
     }
 }
 
@@ -564,298 +516,137 @@ function buildAnkiDeck(words, limitValue) {
 }
 
 async function startAnkiExercise() {
-    // Get words for this session
-    let words = state.learningWords;
-    if (state.selectedListForPractice) {
-        const listWords = getWordsByList(state.selectedListForPractice);
-        words = listWords.learning;
-    }
+    const limit = document.querySelector('input[name="anki-limit"]:checked').value;
+    const deck = buildAnkiDeck(getPracticeWords(), limit);
+    const prefs = getCardVerbFormPreferences();
+    const session = showExerciseLoading();
 
-    // Apply word type filter if selected
-    if (state.selectedWordType) {
-        words = words.filter(w => w.word_type === state.selectedWordType);
-    }
-
-    if (words.length === 0) {
-        tg.showAlert('No words available');
-        return;
-    }
-
-    const prefs = getAnkiVerbFormPreferences();
-    state.ankiVerbFormPreferences = prefs;
-
-    const limitValue = document.getElementById('anki-word-limit').value;
-    const limited = buildAnkiDeck(words, limitValue);
-
-    state.exerciseType = 'anki_cards';
-    state.exerciseCount = 0;
-    showExerciseScreen();
-    showExerciseLoading();
-
-    const resolved = await Promise.all(limited.map(async w => {
-        const form = await resolveWordFormForExercise(w, prefs);
-        return { ...w, displayGreek: form.greek, displayRussian: form.russian };
+    const words = await Promise.all(deck.map(async word => {
+        const form = await resolveWordFormForExercise(word, prefs);
+        return { ...word, displayGreek: form.greek, displayRussian: form.russian };
     }));
+    if (session !== state.exerciseSession) return;
 
-    hideExerciseLoading();
-
-    state.ankiState = {
-        words: resolved,
-        currentIndex: 0,
-        greekRevealed: false,
-        russianRevealed: false
-    };
-
+    state.ankiState = { words, currentIndex: 0, greekRevealed: false, russianRevealed: false };
     renderAnkiCard();
 }
 
 function renderAnkiCard() {
     const { words, currentIndex } = state.ankiState;
     const word = words[currentIndex];
-    state.exerciseCount++;
 
-    // Update counter
-    let counterText = `${currentIndex + 1} / ${words.length}`;
-    if (state.selectedListForPractice) {
-        counterText += ` - 📋 ${state.selectedListForPractice}`;
-    }
-    document.getElementById('exercise-counter').textContent = counterText;
+    showExerciseView('anki-view');
+    setSessionProgress('exercise', `${currentIndex + 1} / ${words.length}`, currentIndex / words.length);
 
-    // Hide result panel and exercise loading
-    document.getElementById('exercise-result-panel').classList.add('hidden');
-    document.getElementById('exercise-loading').classList.add('hidden');
-    document.getElementById('exercise-content').style.display = 'block';
-
-    // Hide standard exercise divs
-    ['exercise-question', 'exercise-sentence', 'exercise-sentence-clickable',
-     'exercise-translation', 'exercise-options'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) { el.innerHTML = ''; el.style.display = 'none'; }
-    });
-
-    // Hide matching exercise container if present
-    const matchingContainer = document.getElementById('matching-exercise-container');
-    if (matchingContainer) matchingContainer.innerHTML = '';
-
-    // Render anki card
-    const greekText = word.displayGreek || word.greek;
-    const russianText = word.displayRussian || word.russian;
-    const ankiEl = document.getElementById('anki-content');
-    ankiEl.classList.remove('hidden');
-    ankiEl.innerHTML = `
-        <div class="anki-card" data-word-id="${word.id}">
-            <div class="exercise-hint" style="text-align:center; margin-bottom:8px;">
-                💡 Long press the card to see word forms
+    document.getElementById('anki-view').innerHTML = `
+        <div class="anki-card" id="anki-card">
+            <div class="anki-side" id="anki-greek" role="button" tabindex="0" onclick="revealAnkiSide('greek')">
+                <b>Greek</b><span class="muted">Tap to reveal</span>
             </div>
-            <div class="anki-word-row anki-reveal-row" id="anki-greek-row" onclick="revealAnkiGreek()">
-                <div class="anki-hidden-placeholder">
-                    <span class="anki-hidden-lang-label">Greek 🇬🇷</span>
-                    <span class="anki-hidden-hint">• • •</span>
-                </div>
-                <div class="anki-revealed-content hidden">
-                    <span class="anki-greek-text">${greekText}</span>
-                    <button class="btn-speak" onclick="event.stopPropagation(); playSpeech('${greekText.replace(/'/g, "\\'")}', 'greek', this)" title="Произнести">🔊</button>
-                </div>
-            </div>
-            <hr class="anki-divider">
-            <div class="anki-word-row anki-reveal-row" id="anki-russian-row" onclick="revealAnkiRussian()">
-                <div class="anki-hidden-placeholder">
-                    <span class="anki-hidden-lang-label">Russian 🇷🇺</span>
-                    <span class="anki-hidden-hint">• • •</span>
-                </div>
-                <div class="anki-revealed-content hidden">
-                    <span class="anki-russian-text">${russianText}</span>
-                    <button class="btn-speak" onclick="event.stopPropagation(); playSpeech('${russianText.replace(/'/g, "\\'")}', 'russian', this)" title="Произнести">🔊</button>
-                </div>
-            </div>
-            ${word.word_type ? `<span class="anki-word-type-badge">${word.word_type}</span>` : ''}
-        </div>
-
-        <div class="anki-controls">
-            <button id="anki-example-btn" class="btn btn-secondary" onclick="loadAnkiExample()">📖 Example</button>
-            <button class="btn btn-secondary" onclick="showAnkiWordForms()">📋 Forms</button>
-            <button class="btn btn-primary" onclick="nextAnkiCard()">Next →</button>
-        </div>
-        <div id="anki-rating-panel" class="anki-rating-panel hidden">
-            <div class="anki-rating-label">Как ты запомнил слово?</div>
-            <div class="anki-rating-buttons">
-                <button class="anki-rate-btn anki-rate-again" onclick="rateAnkiCard(0)">🔴 Hard</button>
-                <button class="anki-rate-btn anki-rate-good" onclick="rateAnkiCard(3)">🟡 Normal</button>
-                <button class="anki-rate-btn anki-rate-easy" onclick="rateAnkiCard(5)">🟢 Easy</button>
+            <div class="anki-side" id="anki-russian" role="button" tabindex="0" onclick="revealAnkiSide('russian')">
+                <b>${escapeHtml(getLanguageName())}</b><span class="muted">Tap to reveal</span>
             </div>
         </div>
 
-        <div id="anki-example-section" class="anki-example-section hidden">
-            <div id="anki-example-loading" class="anki-example-loading hidden">
-                <div class="loader-small"></div>
-                <span>Loading example...</span>
-            </div>
-            <div id="anki-example-content" class="anki-example-content hidden">
-                <div class="anki-example-sentence-row">
-                    <span id="anki-sentence-text"></span>
-                    <button id="anki-speak-sentence" class="btn-speak" title="Произнести">🔊</button>
-                </div>
-                <div class="anki-example-translation-row">
-                    <span id="anki-translation-text"></span>
-                    <button id="anki-speak-translation" class="btn-speak" title="Произнести">🔊</button>
-                </div>
-                <div class="anki-example-actions">
-                    <button class="btn btn-secondary anki-refresh-btn" onclick="loadAnkiExample()">🔄 New example</button>
-                </div>
+        <div id="anki-rating" class="anki-rating hidden">
+            <p class="hint">How easy was it to recall?</p>
+            <div class="btn-row">
+                <button class="btn rate-hard" onclick="rateAnkiCard(0)">Hard</button>
+                <button class="btn rate-normal" onclick="rateAnkiCard(3)">Good</button>
+                <button class="btn rate-easy" onclick="rateAnkiCard(5)">Easy</button>
             </div>
         </div>
+
+        <div class="anki-tools">
+            <button id="anki-example-btn" class="btn btn-soft" onclick="loadAnkiExample()">Example</button>
+            <button class="btn btn-soft" onclick="showWordDetailsModal(${jsArg(word.id)})">Forms</button>
+            <button class="btn btn-soft" onclick="nextAnkiCard()">Skip</button>
+        </div>
+        <div id="anki-example" class="card anki-example hidden"></div>
+    `;
+    onLongPress(document.getElementById('anki-card'), () => showWordDetailsModal(word.id));
+    window.scrollTo(0, 0);
+}
+
+function revealAnkiSide(side) {
+    const word = state.ankiState.words[state.ankiState.currentIndex];
+    const key = side === 'greek' ? 'greekRevealed' : 'russianRevealed';
+    if (state.ankiState[key]) return;
+    state.ankiState[key] = true;
+
+    const text = side === 'greek' ? word.displayGreek || word.greek : word.displayRussian || word.russian;
+    const el = document.getElementById(`anki-${side}`);
+    el.removeAttribute('role');
+    el.removeAttribute('tabindex');
+    el.innerHTML = `
+        <span class="${side}">${escapeHtml(text)}</span>
+        ${side === 'greek' && word.word_type ? `<span class="muted">${escapeHtml(wordTypeName(word.word_type))}</span>` : ''}
+        ${speakButton(text, side)}
     `;
 
-    // Attach long press to show word forms
-    attachLongPressToAnkiCard();
-}
-
-function revealAnkiGreek() {
-    const row = document.getElementById('anki-greek-row');
-    if (!row) return;
-    row.querySelector('.anki-hidden-placeholder').classList.add('hidden');
-    row.querySelector('.anki-revealed-content').classList.remove('hidden');
-    row.classList.remove('anki-reveal-row');
-    row.onclick = null;
-    state.ankiState.greekRevealed = true;
-    maybeShowRatingPanel();
-}
-
-function revealAnkiRussian() {
-    const row = document.getElementById('anki-russian-row');
-    if (!row) return;
-    row.querySelector('.anki-hidden-placeholder').classList.add('hidden');
-    row.querySelector('.anki-revealed-content').classList.remove('hidden');
-    row.classList.remove('anki-reveal-row');
-    row.onclick = null;
-    state.ankiState.russianRevealed = true;
-    maybeShowRatingPanel();
-}
-
-function maybeShowRatingPanel() {
-    if (!state.ankiState.greekRevealed || !state.ankiState.russianRevealed) return;
-    const panel = document.getElementById('anki-rating-panel');
-    if (panel) panel.classList.remove('hidden');
-}
-
-async function rateAnkiCard(rating) {
-    const { words, currentIndex } = state.ankiState;
-    const word = words[currentIndex];
-    // Update local SRS data so re-sort works within the session
-    const now = new Date();
-    const intervals = { 0: 1, 3: 3, 5: 4 };
-    const days = intervals[rating] || 1;
-    word.srs_next_review = new Date(now.getTime() + days * 86400000).toISOString();
-    try {
-        await apiRequest('anki-rate', {
-            method: 'POST',
-            body: JSON.stringify({ word_id: word.id, rating })
-        });
-    } catch (e) {
-        console.error('SRS rating failed', e);
+    if (state.ankiState.greekRevealed && state.ankiState.russianRevealed) {
+        document.getElementById('anki-rating').classList.remove('hidden');
     }
+}
+
+
+function rateAnkiCard(rating) {
+    const word = state.ankiState.words[state.ankiState.currentIndex];
+    // The deck is shown again after the last card, so the new rating has to be known here as well
+    const days = { 0: 1, 3: 3, 5: 4 }[rating] || 1;
+    word.srs_next_review = new Date(Date.now() + days * 86400000).toISOString();
     nextAnkiCard();
+
+    apiRequest('anki-rate', {
+        method: 'POST',
+        body: JSON.stringify({ word_id: word.id, rating })
+    }).catch(error => {
+        console.error('SRS rating failed', error);
+        notify('The rating wasn’t saved', { isError: true });
+    });
 }
 
 async function loadAnkiExample() {
-    const { words, currentIndex } = state.ankiState;
-    const word = words[currentIndex];
+    const word = state.ankiState.words[state.ankiState.currentIndex];
+    const container = document.getElementById('anki-example');
+    const button = document.getElementById('anki-example-btn');
 
-    const exampleSection = document.getElementById('anki-example-section');
-    const loadingEl = document.getElementById('anki-example-loading');
-    const contentEl = document.getElementById('anki-example-content');
-    const exampleBtn = document.getElementById('anki-example-btn');
-
-    if (!exampleSection) return;
-
-    exampleSection.classList.remove('hidden');
-    loadingEl.classList.remove('hidden');
-    contentEl.classList.add('hidden');
-    if (exampleBtn) exampleBtn.disabled = true;
+    container.classList.remove('hidden');
+    container.innerHTML = '<div class="inline-loading"><div class="loader loader-small"></div><span>Creating an example…</span></div>';
+    button.disabled = true;
 
     try {
         const data = await apiRequest(`exercise?word_id=${word.id}&direction=greek_to_russian`);
-
-        document.getElementById('anki-sentence-text').textContent = data.sentence;
-        document.getElementById('anki-translation-text').textContent = data.sentence_translation;
-
-        const sentenceBtn = document.getElementById('anki-speak-sentence');
-        const translationBtn = document.getElementById('anki-speak-translation');
-        if (sentenceBtn) sentenceBtn.onclick = function() { playSpeech(data.sentence, 'greek', this); };
-        if (translationBtn) translationBtn.onclick = function() { playSpeech(data.sentence_translation, 'russian', this); };
-
-        loadingEl.classList.add('hidden');
-        contentEl.classList.remove('hidden');
+        container.innerHTML = `
+            <p class="greek">${speakButton(data.sentence, 'greek')}${escapeHtml(data.sentence)}</p>
+            <p>${speakButton(data.sentence_translation, 'russian')}${escapeHtml(data.sentence_translation)}</p>
+        `;
+        button.textContent = 'Another one';
     } catch (error) {
         console.error('Error loading anki example:', error);
-        loadingEl.classList.add('hidden');
-        exampleSection.classList.add('hidden');
-        tg.showAlert('Failed to load example');
+        container.classList.add('hidden');
+        // The next card has its own elements
+        if (container.isConnected) notify('Couldn’t create an example', { isError: true });
     } finally {
-        if (exampleBtn) exampleBtn.disabled = false;
+        button.disabled = false;
     }
 }
 
 function nextAnkiCard() {
     const { words, currentIndex } = state.ankiState;
-    const nextIndex = currentIndex + 1;
+    let nextIndex = currentIndex + 1;
+    let nextWords = words;
 
     if (nextIndex >= words.length) {
-        // Reshuffle within SRS buckets and start over
-        state.ankiState.words = buildAnkiDeck(words, 'all');
-        state.ankiState.currentIndex = 0;
-        tg.showAlert(`Round complete! Starting over with ${words.length} words.`);
-    } else {
-        state.ankiState.currentIndex = nextIndex;
+        nextIndex = 0;
+        nextWords = buildAnkiDeck(words, 'all');
+        notify('All cards done, starting over');
     }
 
-    state.ankiState.greekRevealed = false;
-    state.ankiState.russianRevealed = false;
+    state.ankiState = { words: nextWords, currentIndex: nextIndex, greekRevealed: false, russianRevealed: false };
     renderAnkiCard();
 }
 
-function showAnkiWordForms() {
-    const { words, currentIndex } = state.ankiState;
-    const word = words[currentIndex];
-    if (word && word.id) {
-        showWordDetailsModal(word.id);
-    }
-}
-
-function attachLongPressToAnkiCard() {
-    const card = document.querySelector('.anki-card');
-    if (!card) return;
-
-    let pressTimer = null;
-
-    const startPress = (e) => {
-        if (e.target.closest('.btn-speak') || e.target.closest('.anki-controls')) return;
-        pressTimer = setTimeout(() => {
-            const wordId = card.dataset.wordId;
-            if (wordId) {
-                showWordDetailsModal(wordId);
-                if (tg.HapticFeedback) {
-                    tg.HapticFeedback.impactOccurred('medium');
-                }
-            }
-        }, 500);
-    };
-
-    const cancelPress = () => {
-        if (pressTimer) {
-            clearTimeout(pressTimer);
-            pressTimer = null;
-        }
-    };
-
-    card.addEventListener('touchstart', startPress, { passive: true });
-    card.addEventListener('touchend', cancelPress);
-    card.addEventListener('touchmove', cancelPress);
-    card.addEventListener('touchcancel', cancelPress);
-    card.addEventListener('mousedown', startPress);
-    card.addEventListener('mouseup', cancelPress);
-    card.addEventListener('mouseleave', cancelPress);
-}
 
 async function validateMatchingResults(results) {
     try {
@@ -1109,27 +900,12 @@ async function deleteList(listName) {
 
 function detectLanguage(text) {
     /**
-     * Detect if text is Greek or Russian
-     * Returns: 'greek', 'russian', or 'unknown'
+     * Returns 'greek', 'translation' (any other letters) or 'unknown'
      */
-    const greekRegex = /[\u0370-\u03FF\u1F00-\u1FFF]/; // Greek characters
-    const russianRegex = /[\u0400-\u04FF]/; // Cyrillic characters
-
-    const hasGreek = greekRegex.test(text);
-    const hasRussian = russianRegex.test(text);
-
-    if (hasGreek && !hasRussian) {
-        return 'greek';
-    } else if (hasRussian && !hasGreek) {
-        return 'russian';
-    } else if (hasGreek && hasRussian) {
-        // Mixed - count which has more characters
-        const greekCount = (text.match(greekRegex) || []).length;
-        const russianCount = (text.match(russianRegex) || []).length;
-        return greekCount > russianCount ? 'greek' : 'russian';
-    } else {
-        return 'unknown';
-    }
+    const letters = text.match(/\p{L}/gu) || [];
+    if (letters.length === 0) return 'unknown';
+    const greek = letters.filter(letter => /\p{Script=Greek}/u.test(letter));
+    return greek.length > letters.length / 2 ? 'greek' : 'translation';
 }
 
 async function getWordDetails(wordId) {
@@ -1159,17 +935,14 @@ async function getWordFormsByText(greekWord, russianWord = '', wordType = 'unkno
     }
 }
 
-async function translateRussianToGreek(russianWord) {
+async function translateToGreek(text) {
     try {
-        const data = await apiRequest('translate-russian', {
+        return await apiRequest('translate', {
             method: 'POST',
-            body: JSON.stringify({
-                russian: russianWord
-            })
+            body: JSON.stringify({ text })
         });
-        return data;
     } catch (error) {
-        console.error('Error translating Russian to Greek:', error);
+        console.error('Error translating to Greek:', error);
         throw error;
     }
 }
@@ -1213,557 +986,247 @@ async function speakText(text, language = 'auto') {
 }
 
 async function playSpeech(text, language = 'auto', buttonElement = null) {
-    try {
-        // Disable button and show loading state
-        if (buttonElement) {
-            buttonElement.disabled = true;
-            buttonElement.classList.add('loading');
-        }
-
-        // Request speech audio
-        const result = await speakText(text, language);
-
-        let audioUrl;
-        let needsCleanup = false;
-
-        if (result.type === 'blob') {
-            // Create object URL from blob (words)
-            audioUrl = URL.createObjectURL(result.data);
-            needsCleanup = true;
-        } else if (result.type === 'url') {
-            // Use remote URL directly (sentences)
-            audioUrl = result.data;
-            needsCleanup = false;
-        } else {
-            throw new Error('Unknown audio result type');
-        }
-
-        // Create and play audio
-        const audio = new Audio(audioUrl);
-
-        audio.onended = () => {
-            // Re-enable button when audio finishes
-            if (buttonElement) {
-                buttonElement.disabled = false;
-                buttonElement.classList.remove('loading');
-            }
-            // Clean up object URL if needed
-            if (needsCleanup) {
-                URL.revokeObjectURL(audioUrl);
-            }
-        };
-
-        audio.onerror = (error) => {
-            console.error('Error playing audio:', error);
-            if (buttonElement) {
-                buttonElement.disabled = false;
-                buttonElement.classList.remove('loading');
-            }
-            // Clean up object URL if needed
-            if (needsCleanup) {
-                URL.revokeObjectURL(audioUrl);
-            }
-            tg.showAlert('Failed to play audio');
-        };
-
-        await audio.play();
-    } catch (error) {
-        console.error('Error playing speech:', error);
+    let objectUrl = null;
+    const finish = () => {
         if (buttonElement) {
             buttonElement.disabled = false;
             buttonElement.classList.remove('loading');
         }
-        tg.showAlert('Failed to generate speech');
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+    };
+
+    if (buttonElement) {
+        buttonElement.disabled = true;
+        buttonElement.classList.add('loading');
+    }
+
+    try {
+        // Words come as a file, sentences as a link
+        const result = await speakText(text, language);
+        if (result.type === 'blob') objectUrl = URL.createObjectURL(result.data);
+
+        const audio = new Audio(objectUrl || result.data);
+        audio.onended = finish;
+        audio.onerror = finish;
+        await audio.play();
+    } catch (error) {
+        console.error('Error playing speech:', error);
+        finish();
+        notify('Couldn’t play the audio', { isError: true });
     }
 }
 
-function attachLongPressHandlers() {
-    const wordCards = document.querySelectorAll('.word-card');
+function onLongPress(element, callback) {
+    let timer = null;
+    let isPressed = false;
 
-    wordCards.forEach(card => {
-        let pressTimer = null;
-        let isLongPress = false;
+    const start = (e) => {
+        isPressed = false;
+        if (e.target.closest('.icon-btn')) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+            isPressed = true;
+            tg?.HapticFeedback?.impactOccurred('medium');
+            callback();
+        }, 500);
+    };
+    const cancel = () => clearTimeout(timer);
 
-        const startPress = (e) => {
-            // Don't trigger on button clicks
-            if (e.target.closest('.word-actions')) {
-                return;
-            }
-
-            isLongPress = false;
-            pressTimer = setTimeout(() => {
-                isLongPress = true;
-                const wordId = card.dataset.wordId;
-                if (wordId) {
-                    showWordDetailsModal(wordId);
-                    // Haptic feedback
-                    if (tg.HapticFeedback) {
-                        tg.HapticFeedback.impactOccurred('medium');
-                    }
-                }
-            }, 500); // 500ms for long press
-        };
-
-        const cancelPress = () => {
-            if (pressTimer) {
-                clearTimeout(pressTimer);
-                pressTimer = null;
-            }
-        };
-
-        // Touch events
-        card.addEventListener('touchstart', startPress, { passive: true });
-        card.addEventListener('touchend', cancelPress);
-        card.addEventListener('touchmove', cancelPress);
-        card.addEventListener('touchcancel', cancelPress);
-
-        // Mouse events (for desktop testing)
-        card.addEventListener('mousedown', startPress);
-        card.addEventListener('mouseup', cancelPress);
-        card.addEventListener('mouseleave', cancelPress);
-    });
+    element.addEventListener('pointerdown', start);
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(name => element.addEventListener(name, cancel));
+    element.addEventListener('touchmove', cancel, { passive: true });
+    element.addEventListener('contextmenu', e => e.preventDefault());
+    // Releasing the finger must not count as an answer
+    element.addEventListener('click', (e) => {
+        if (!isPressed) return;
+        isPressed = false;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+    }, true);
 }
 
-function attachLongPressToSentenceWords() {
-    const sentenceWords = document.querySelectorAll('.sentence-word');
 
-    sentenceWords.forEach(wordEl => {
-        let pressTimer = null;
-
-        const startPress = (e) => {
-            // Prevent triggering click during long press
-            e.stopPropagation();
-
-            pressTimer = setTimeout(() => {
-                const wordId = wordEl.dataset.wordId;
-                const wordText = wordEl.dataset.word;
-
-                if (wordId) {
-                    // We have word_id, show details directly
-                    showWordDetailsModal(wordId);
-                } else if (wordText) {
-                    // Try to find word by text in current exercise
-                    showWordDetailsModalByText(wordText);
-                }
-
-                // Haptic feedback
-                if (tg.HapticFeedback) {
-                    tg.HapticFeedback.impactOccurred('medium');
-                }
-            }, 500); // 500ms for long press
-        };
-
-        const cancelPress = () => {
-            if (pressTimer) {
-                clearTimeout(pressTimer);
-                pressTimer = null;
-            }
-        };
-
-        // Touch events
-        wordEl.addEventListener('touchstart', startPress, { passive: false });
-        wordEl.addEventListener('touchend', cancelPress);
-        wordEl.addEventListener('touchmove', cancelPress);
-        wordEl.addEventListener('touchcancel', cancelPress);
-
-        // Mouse events (for desktop testing)
-        wordEl.addEventListener('mousedown', startPress);
-        wordEl.addEventListener('mouseup', cancelPress);
-        wordEl.addEventListener('mouseleave', cancelPress);
-    });
+// Several words may be opened one after another, only the last one is shown
+function openWordDetails(word) {
+    renderWordDetailsHead(word);
+    document.getElementById('word-forms-list').innerHTML = '';
+    document.getElementById('word-details-actions').innerHTML = '';
+    document.getElementById('word-details-loading').classList.remove('hidden');
+    openModal('word-details-modal');
+    return ++state.detailsRequest;
 }
 
-function attachLongPressToMatchingCards() {
-    const matchingCards = document.querySelectorAll('.matching-card');
+function renderWordDetailsHead({ greek, russian, word_type, note }) {
+    document.getElementById('word-details-greek').textContent = greek || '…';
+    document.getElementById('word-details-russian').textContent = russian || '';
+    document.getElementById('word-details-meta').textContent = [wordTypeName(word_type), note].filter(Boolean).join(' · ');
 
-    matchingCards.forEach(card => {
-        let pressTimer = null;
+    const speak = document.getElementById('word-details-speak');
+    speak.classList.toggle('hidden', !greek);
+    speak.onclick = () => playSpeech(greek, 'greek', speak);
+}
 
-        const startPress = (e) => {
-            e.stopPropagation();
+function renderAddWordAction(greek) {
+    document.getElementById('word-details-actions').innerHTML = `
+        <button class="btn btn-primary btn-wide" onclick="addWordFromDetails(${jsArg(greek)}, this)">Add to learning</button>
+    `;
+}
 
-            // Don't trigger on already matched cards
-            if (card.classList.contains('matched')) {
-                return;
-            }
+function failWordDetails(request, error) {
+    console.error('Error loading word details:', error);
+    if (request !== state.detailsRequest) return;
+    document.getElementById('word-details-loading').classList.add('hidden');
+    document.getElementById('word-forms-list').innerHTML = '<p class="muted">Couldn’t load the word forms</p>';
+}
 
-            pressTimer = setTimeout(() => {
-                const wordId = card.dataset.id;
-                if (wordId) {
-                    showWordDetailsModal(wordId);
+const FORM_LABELS = {
+    'lemma': 'Base form', 'base form': 'Base form', 'participle': 'Participle',
+    'present': 'Present', 'aorist': 'Past (aorist)', 'future': 'Future',
+    'imperative singular': 'Imperative, singular', 'imperative plural': 'Imperative, plural'
+};
+const FORM_LABEL_WORDS = {
+    masculine: 'masculine', feminine: 'feminine', neuter: 'neuter',
+    nominative: 'nominative', genitive: 'genitive', accusative: 'accusative', vocative: 'vocative',
+    singular: 'singular', plural: 'plural'
+};
 
-                    // Haptic feedback
-                    if (tg.HapticFeedback) {
-                        tg.HapticFeedback.impactOccurred('medium');
-                    }
-                }
-            }, 500);
-        };
+function translateFormLabel(label) {
+    const known = FORM_LABELS[label.toLowerCase()];
+    if (known) return known;
+    const words = label.toLowerCase().split(/\s+/).map(word => FORM_LABEL_WORDS[word]);
+    if (!words.every(Boolean)) return label;
+    const text = words.join(', ');
+    return text[0].toUpperCase() + text.slice(1);
+}
 
-        const cancelPress = () => {
-            if (pressTimer) {
-                clearTimeout(pressTimer);
-                pressTimer = null;
-            }
-        };
+function renderWordForms(forms) {
+    document.getElementById('word-details-loading').classList.add('hidden');
 
-        // Touch events
-        card.addEventListener('touchstart', startPress, { passive: false });
-        card.addEventListener('touchend', cancelPress);
-        card.addEventListener('touchmove', cancelPress);
-        card.addEventListener('touchcancel', cancelPress);
-
-        // Mouse events
-        card.addEventListener('mousedown', startPress);
-        card.addEventListener('mouseup', cancelPress);
-        card.addEventListener('mouseleave', cancelPress);
-    });
+    const visible = (forms || []).filter(form => form.greek && form.label !== 'Word type');
+    let lastGroup = '';
+    document.getElementById('word-forms-list').innerHTML = visible.map(form => {
+        // "Present / εγώ" is a row of the "Present" group
+        const [first, ...rest] = String(form.label || '').split(' / ');
+        const group = rest.length ? translateFormLabel(first) : '';
+        const label = rest.length ? rest.join(' / ') : translateFormLabel(first);
+        const title = group && group !== lastGroup ? `<div class="forms-title">${escapeHtml(group)}</div>` : '';
+        lastGroup = group;
+        return `
+            ${title}
+            <div class="form-row">
+                <div class="form-label">${escapeHtml(label)}</div>
+                <div class="form-value"><span class="greek" lang="el">${escapeHtml(form.greek)}</span><small>${escapeHtml(form.russian)}</small></div>
+                ${speakButton(form.greek, 'greek')}
+            </div>
+        `;
+    }).join('') || '<p class="muted">No forms found for this word</p>';
 }
 
 async function showWordDetailsModal(wordId) {
-    const modal = document.getElementById('word-details-modal');
-    const loading = document.getElementById('word-details-loading');
-    const content = document.getElementById('word-details-content');
-
-    // Find word in state
-    let word = state.learningWords.find(w => w.id === wordId);
-    if (!word) {
-        word = state.learnedWords.find(w => w.id === wordId);
-    }
-
+    const word = findWord(wordId);
     if (!word) {
         console.error('Word not found:', wordId);
         return;
     }
 
-    // Show modal
-    modal.classList.remove('hidden');
+    const request = openWordDetails({ ...word, note: word.level });
 
-    // Set basic info
-    document.getElementById('word-details-title').textContent = 'Word Details';
-    document.getElementById('word-details-greek').textContent = word.greek;
-    document.getElementById('word-details-russian').textContent = word.russian;
-    document.getElementById('word-details-type').textContent = word.word_type || 'unknown';
-
-    // Hide "Add to Learning" button (word is already in list)
-    document.getElementById('word-details-add-button-section').classList.add('hidden');
-
-    // Show loading
-    loading.classList.remove('hidden');
-    content.style.opacity = '0.5';
+    // During an exercise the word must not disappear
+    if (isScreenActive('main-screen')) {
+        const isLearned = state.learnedWords.includes(word);
+        const id = jsArg(word.id);
+        document.getElementById('word-details-actions').innerHTML = `
+            <div class="btn-row">
+                ${isLearned ? '' : `<button class="btn btn-danger" onclick="deleteWord(${id})">Delete</button>`}
+                <button class="btn btn-soft" onclick="showEditWordModal(${id})">Edit</button>
+                ${isLearned
+                    ? `<button class="btn btn-primary" onclick="moveToLearning(${id})">Learn again</button>`
+                    : `<button class="btn btn-primary" onclick="markWordAsLearned(${id})">Learned</button>`}
+            </div>
+        `;
+    }
 
     try {
-        // Fetch word forms from API
         const details = await getWordDetails(wordId);
-
-        // Hide loading
-        loading.classList.add('hidden');
-        content.style.opacity = '1';
-
-        // Display word forms
-        if (details.forms && details.forms.length > 0) {
-            const formsSection = document.getElementById('word-forms-section');
-            const formsList = document.getElementById('word-forms-list');
-
-            formsSection.classList.remove('hidden');
-
-            formsList.innerHTML = details.forms.map(form => `
-                <div class="word-form-item">
-                    <div class="word-form-label">${form.label}:</div>
-                    <div class="word-form-value">
-                        <div class="word-form-greek-container">
-                            <span class="word-form-greek">${form.greek}</span>
-                            ${form.greek ? `<button class="btn-speak-small" onclick="playSpeech('${form.greek.replace(/'/g, "\\'")}', 'greek', this)" title="Произнести">🔊</button>` : ''}
-                        </div>
-                        <span class="word-form-russian">${form.russian}</span>
-                    </div>
-                </div>
-            `).join('');
-        } else {
-            document.getElementById('word-forms-section').classList.add('hidden');
-        }
+        if (request === state.detailsRequest) renderWordForms(details.forms);
     } catch (error) {
-        console.error('Error loading word details:', error);
-        loading.classList.add('hidden');
-        content.style.opacity = '1';
-        tg.showAlert('Failed to load word details');
+        failWordDetails(request, error);
     }
 }
 
 async function showWordDetailsModalByText(wordText) {
-    // Detect language first
-    const language = detectLanguage(wordText);
-    console.log(`Detected language for "${wordText}": ${language}`);
-
-    // Try to find word in learning or learned lists by matching text
-    const normalizeText = (text) => text.toLowerCase().trim();
-    const normalizedSearch = normalizeText(wordText);
-
-    // Search in learning words
-    let word = state.learningWords.find(w =>
-        normalizeText(w.greek).includes(normalizedSearch) ||
-        normalizeText(w.russian).includes(normalizedSearch)
+    const search = wordText.toLowerCase().trim();
+    // Whole words only: short ones like "a" are a part of almost everything
+    const isFound = text => text === search || text.split(/[^\p{L}\p{M}'’-]+/u).includes(search);
+    const word = [...state.learningWords, ...state.learnedWords].find(w =>
+        isFound(w.greek.toLowerCase()) || isFound(w.russian.toLowerCase())
     );
-
-    // If not found, search in learned words
-    if (!word) {
-        word = state.learnedWords.find(w =>
-            normalizeText(w.greek).includes(normalizedSearch) ||
-            normalizeText(w.russian).includes(normalizedSearch)
-        );
-    }
+    const language = detectLanguage(wordText);
 
     if (word) {
-        // Found word in user's lists, show details using word_id
         await showWordDetailsModal(word.id);
-    } else if (language === 'russian') {
-        // Russian word not in user's list - translate to Greek first
-        console.log(`Russian word "${wordText}" not found in lists, translating to Greek first`);
-        await showWordDetailsModalForRussianWord(wordText);
+    } else if (language === 'translation') {
+        await showWordDetailsModalForTranslation(wordText);
     } else if (language === 'greek') {
-        // Greek word not in user's list - get forms directly
-        console.log(`Greek word "${wordText}" not found in lists, requesting forms for arbitrary word`);
         await showWordDetailsModalForArbitraryWord(wordText);
-    } else {
-        // Unknown language
-        if (tg.showAlert) {
-            tg.showAlert('Could not detect word language');
-        }
     }
 }
 
-async function showWordDetailsModalForRussianWord(russianWord) {
-    const modal = document.getElementById('word-details-modal');
-    const loading = document.getElementById('word-details-loading');
-    const content = document.getElementById('word-details-content');
-
-    // Show modal
-    modal.classList.remove('hidden');
-
-    // Set basic info
-    document.getElementById('word-details-title').innerHTML = '🔍 Translating <span style="font-size: 12px; font-weight: normal; color: #999;">(Russian word)</span>';
-    document.getElementById('word-details-greek').textContent = '(translating...)';
-    document.getElementById('word-details-russian').textContent = russianWord;
-    document.getElementById('word-details-type').textContent = 'translating...';
-
-    // Show loading
-    loading.classList.remove('hidden');
-    content.style.opacity = '0.5';
-
+async function showWordDetailsModalForTranslation(text) {
+    const request = openWordDetails({ russian: text, note: 'translating…' });
     try {
-        // First, translate Russian to Greek
-        const translation = await translateRussianToGreek(russianWord);
+        const translation = await translateToGreek(text);
+        if (request !== state.detailsRequest) return;
+        if (!translation.greek) throw new Error('Translation failed');
 
-        if (!translation.greek) {
-            throw new Error('Translation failed');
-        }
+        renderWordDetailsHead({ ...translation, russian: text, note: 'not in your words' });
+        renderAddWordAction(translation.greek);
 
-        // Update with Greek translation
-        document.getElementById('word-details-greek').textContent = translation.greek;
-        document.getElementById('word-details-type').textContent = translation.word_type || 'unknown';
-        document.getElementById('word-details-title').innerHTML = '🔍 Word Forms <span style="font-size: 12px; font-weight: normal; color: #999;">(translated from Russian)</span>';
-
-        // Show "Add to Learning" button
-        const addButtonSection = document.getElementById('word-details-add-button-section');
-        const addButton = document.getElementById('word-details-add-button');
-        addButtonSection.classList.remove('hidden');
-        // Reset button state
-        addButton.disabled = false;
-        addButton.textContent = '➕ Добавить в изучаемые';
-        // Temporarily use translation.greek, will update after fetching forms
-        addButton.onclick = () => addWordFromDetails(translation.greek);
-
-        // Now fetch word forms for the Greek word
-        const details = await getWordFormsByText(translation.greek, russianWord, translation.word_type);
-
-        // Hide loading
-        loading.classList.add('hidden');
-        content.style.opacity = '1';
-
-        // Update button to use lemma (base form) from word forms
-        const lemmaToAdd = details.lemma || translation.greek;
-        addButton.onclick = () => addWordFromDetails(lemmaToAdd);
-
-        // Display word forms
-        if (details.forms && details.forms.length > 0) {
-            const formsSection = document.getElementById('word-forms-section');
-            const formsList = document.getElementById('word-forms-list');
-
-            formsSection.classList.remove('hidden');
-
-            // Skip first item if it's just the word type info
-            const formsToDisplay = details.forms[0] && details.forms[0].label === 'Word type'
-                ? details.forms.slice(1)
-                : details.forms;
-
-            formsList.innerHTML = formsToDisplay.map(form => `
-                <div class="word-form-item">
-                    <div class="word-form-label">${form.label}:</div>
-                    <div class="word-form-value">
-                        <div class="word-form-greek-container">
-                            <span class="word-form-greek">${form.greek}</span>
-                            ${form.greek ? `<button class="btn-speak-small" onclick="playSpeech('${form.greek.replace(/'/g, "\\'")}', 'greek', this)" title="Произнести">🔊</button>` : ''}
-                        </div>
-                        <span class="word-form-russian">${form.russian}</span>
-                    </div>
-                </div>
-            `).join('');
-        } else {
-            document.getElementById('word-forms-section').classList.add('hidden');
-        }
+        const details = await getWordFormsByText(translation.greek, text, translation.word_type);
+        if (request !== state.detailsRequest) return;
+        renderAddWordAction(details.lemma || translation.greek);
+        renderWordForms(details.forms);
     } catch (error) {
-        console.error('Error processing Russian word:', error);
-        loading.classList.add('hidden');
-        content.style.opacity = '1';
-        tg.showAlert('Failed to translate or load word forms');
+        failWordDetails(request, error);
     }
 }
 
 async function showWordDetailsModalForArbitraryWord(greekWord) {
-    const modal = document.getElementById('word-details-modal');
-    const loading = document.getElementById('word-details-loading');
-    const content = document.getElementById('word-details-content');
-
-    // Show modal
-    modal.classList.remove('hidden');
-
-    // Set basic info (we don't know translation yet)
-    document.getElementById('word-details-title').innerHTML = '🔍 Word Forms <span style="font-size: 12px; font-weight: normal; color: #999;">(not in your list)</span>';
-    document.getElementById('word-details-greek').textContent = greekWord;
-    document.getElementById('word-details-russian').textContent = '(analyzing...)';
-    document.getElementById('word-details-type').textContent = 'analyzing...';
-
-    // Show "Add to Learning" button
-    const addButtonSection = document.getElementById('word-details-add-button-section');
-    const addButton = document.getElementById('word-details-add-button');
-    addButtonSection.classList.remove('hidden');
-    // Reset button state
-    addButton.disabled = false;
-    addButton.textContent = '➕ Добавить в изучаемые';
-    // Temporarily use greekWord, will update after fetching forms
-    addButton.onclick = () => addWordFromDetails(greekWord);
-
-    // Show loading
-    loading.classList.remove('hidden');
-    content.style.opacity = '0.5';
-
+    const note = 'not in your words';
+    const request = openWordDetails({ greek: greekWord, note });
+    renderAddWordAction(greekWord);
     try {
-        // Fetch word forms from API (for arbitrary word)
         const details = await getWordFormsByText(greekWord);
-
-        // Hide loading
-        loading.classList.add('hidden');
-        content.style.opacity = '1';
-
-        // Update button to use lemma (base form) instead of input word
-        const lemmaToAdd = details.lemma || greekWord;
-        addButton.onclick = () => addWordFromDetails(lemmaToAdd);
-
-        // Update info with results
-        let wordTypeDisplay = details.word_type || 'unknown';
-
-        // Check if first form contains word type info
-        if (details.forms && details.forms.length > 0 && details.forms[0].label === 'Word type') {
-            wordTypeDisplay = details.forms[0].russian;
-            document.getElementById('word-details-russian').textContent = '(analyzing from context)';
-        } else {
-            document.getElementById('word-details-russian').textContent = details.russian || '(not in your list)';
-        }
-
-        document.getElementById('word-details-type').textContent = wordTypeDisplay;
-
-        // Display word forms
-        if (details.forms && details.forms.length > 0) {
-            const formsSection = document.getElementById('word-forms-section');
-            const formsList = document.getElementById('word-forms-list');
-
-            formsSection.classList.remove('hidden');
-
-            // Skip first item if it's just the word type info
-            const formsToDisplay = details.forms[0].label === 'Word type'
-                ? details.forms.slice(1)
-                : details.forms;
-
-            formsList.innerHTML = formsToDisplay.map(form => `
-                <div class="word-form-item">
-                    <div class="word-form-label">${form.label}:</div>
-                    <div class="word-form-value">
-                        <div class="word-form-greek-container">
-                            <span class="word-form-greek">${form.greek}</span>
-                            ${form.greek ? `<button class="btn-speak-small" onclick="playSpeech('${form.greek.replace(/'/g, "\\'")}', 'greek', this)" title="Произнести">🔊</button>` : ''}
-                        </div>
-                        <span class="word-form-russian">${form.russian}</span>
-                    </div>
-                </div>
-            `).join('');
-        } else {
-            document.getElementById('word-forms-section').classList.add('hidden');
-            // Show message if no forms available
-            const formsSection = document.getElementById('word-forms-section');
-            formsSection.classList.remove('hidden');
-            document.getElementById('word-forms-list').innerHTML = `
-                <div class="empty-state-text" style="padding: 20px;">
-                    Could not determine word forms. This might not be a valid Greek word.
-                </div>
-            `;
-        }
+        if (request !== state.detailsRequest) return;
+        renderWordDetailsHead({
+            greek: greekWord, russian: details.russian || details.lemma_russian, word_type: details.word_type, note
+        });
+        renderAddWordAction(details.lemma || greekWord);
+        renderWordForms(details.forms);
     } catch (error) {
-        console.error('Error loading word forms for arbitrary word:', error);
-        loading.classList.add('hidden');
-        content.style.opacity = '1';
-        tg.showAlert('Failed to load word forms');
+        failWordDetails(request, error);
     }
 }
 
-async function addWordFromDetails(greekWord) {
+async function addWordFromDetails(greekWord, button) {
+    setBusy(button, true);
     try {
-        const addButton = document.getElementById('word-details-add-button');
-        const originalText = addButton.textContent;
-
-        // Show loading state
-        addButton.disabled = true;
-        addButton.textContent = 'Добавление...';
-
-        // Add word using existing API
         const data = await apiRequest('add-word', {
             method: 'POST',
-            body: JSON.stringify({
-                word: greekWord,
-                language: 'greek'
-            })
+            body: JSON.stringify({ word: greekWord, language: 'greek' })
         });
-
-        if (data.success) {
-            // Reload words list
-            await loadWords();
-
-            // Show success message
-            tg.showAlert(`Слово добавлено: ${data.word.greek} - ${data.word.russian}`);
-
-            // Close modal
-            hideWordDetailsModal();
-        } else {
-            // Show error
-            tg.showAlert(data.error || 'Не удалось добавить слово');
-            addButton.disabled = false;
-            addButton.textContent = originalText;
-        }
+        closeModal('word-details-modal');
+        notify(`Added: ${data.word.greek} — ${data.word.russian}`);
+        await loadWords();
     } catch (error) {
         console.error('Error adding word from details:', error);
-        tg.showAlert('Ошибка при добавлении слова');
-
-        // Restore button state
-        const addButton = document.getElementById('word-details-add-button');
-        addButton.disabled = false;
-        addButton.textContent = '➕ Добавить в изучаемые';
+        notify(error.message || 'Couldn’t add the word', { isError: true });
+    } finally {
+        setBusy(button, false);
     }
 }
 
-function hideWordDetailsModal() {
-    document.getElementById('word-details-modal').classList.add('hidden');
-    document.getElementById('word-forms-section').classList.add('hidden');
-    document.getElementById('word-details-add-button-section').classList.add('hidden');
-}
 
 // ========== UI Rendering Functions ==========
 
@@ -1773,7 +1236,7 @@ function stripAccents(str) {
 
 function filterWords(words, searchQuery) {
     /**
-     * Filter words by search query (searches in both Greek and Russian)
+     * Filter words by search query (searches in both Greek and translations)
      * @param {Array} words - Array of word objects
      * @param {string} searchQuery - Search query string
      * @returns {Array} Filtered array of words
@@ -1786,194 +1249,180 @@ function filterWords(words, searchQuery) {
 
     return words.filter(word => {
         const greekMatch = stripAccents(word.greek.toLowerCase()).includes(query);
-        const russianMatch = word.russian.toLowerCase().includes(query);
+        const russianMatch = stripAccents(word.russian.toLowerCase()).includes(query);
         return greekMatch || russianMatch;
     });
 }
 
-function renderLearningWords() {
-    const container = document.getElementById('learning-words-list');
+const WORD_TYPES = {
+    noun: 'noun', verb: 'verb', adjective: 'adjective', adverb: 'adverb', pronoun: 'pronoun',
+    preposition: 'preposition', conjunction: 'conjunction', interjection: 'interjection', numeral: 'numeral',
+    particle: 'particle', phrase: 'phrase', other: 'other'
+};
 
-    if (state.learningWords.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">📚</div>
-                <div class="empty-state-text">No words yet. Fetch some new words!</div>
-            </div>
-        `;
-        document.getElementById('practice-btn').disabled = true;
-        return;
-    }
-
-    // Filter words by search query
-    const filteredWords = filterWords(state.learningWords, state.searchQueries.learning);
-
-    // Show empty state if no words match search
-    if (filteredWords.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">🔍</div>
-                <div class="empty-state-text">No words found matching your search.</div>
-            </div>
-        `;
-        return;
-    }
-
-    document.getElementById('practice-btn').disabled = false;
-
-    filteredWords.sort((a, b) => a.greek.localeCompare(b.greek, 'el', { sensitivity: 'base' }));
-
-    container.innerHTML = filteredWords.map(word => {
-        const accuracy = word.exercise_count > 0
-            ? Math.round((word.correct_count / word.exercise_count) * 100)
-            : 0;
-
-        return `
-            <div class="word-card" data-word-id="${word.id}">
-                <div class="word-content">
-                    <div class="word-greek">
-                        🇬🇷 ${word.greek}
-                        <button class="btn-speak" onclick="playSpeech('${word.greek.replace(/'/g, "\\'")}', 'greek', this)" title="Speak Greek">🔊</button>
-                    </div>
-                    <div class="word-russian">🇷🇺 ${word.russian}</div>
-                    ${word.exercise_count > 0 ? `
-                        <div class="word-stats">
-                            ${word.correct_count}/${word.exercise_count} correct (${accuracy}%)
-                        </div>
-                    ` : ''}
-                </div>
-                <div class="word-actions">
-                    <button class="btn btn-secondary" onclick="showEditWordModal('${word.id}')" title="Edit">✎</button>
-                    <button class="btn btn-success" onclick="markWordAsLearned('${word.id}')" title="Mark as learned">✓</button>
-                    <button class="btn btn-danger" onclick="deleteWord('${word.id}')" title="Delete">✕</button>
-                </div>
-            </div>
-        `;
-    }).join('');
-
-    // Add long press handlers to word cards
-    attachLongPressHandlers();
+function wordTypeName(type) {
+    if (!type || type === 'unknown') return '';
+    return WORD_TYPES[type.toLowerCase()] || type;
 }
 
-function renderLearnedWords() {
-    const container = document.getElementById('learned-words-list');
+const greekCollator = new Intl.Collator('el', { sensitivity: 'base' });
 
-    if (state.learnedWords.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">🎓</div>
-                <div class="empty-state-text">No learned words yet. Keep practicing!</div>
-            </div>
-        `;
-        return;
-    }
-
-    // Filter words by search query
-    const filteredWords = filterWords(state.learnedWords, state.searchQueries.learned);
-
-    // Show empty state if no words match search
-    if (filteredWords.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">🔍</div>
-                <div class="empty-state-text">No words found matching your search.</div>
-            </div>
-        `;
-        return;
-    }
-
-    filteredWords.sort((a, b) => a.greek.localeCompare(b.greek, 'el', { sensitivity: 'base' }));
-
-    container.innerHTML = filteredWords.map(word => {
-        const accuracy = word.total_exercises > 0
-            ? Math.round((word.total_correct / word.total_exercises) * 100)
-            : 0;
-
-        return `
-            <div class="word-card" data-word-id="${word.id}">
-                <div class="word-content">
-                    <div class="word-greek">
-                        🇬🇷 ${word.greek}
-                        <button class="btn-speak" onclick="playSpeech('${word.greek.replace(/'/g, "\\'")}', 'greek', this)" title="Speak Greek">🔊</button>
-                    </div>
-                    <div class="word-russian">🇷🇺 ${word.russian}</div>
-                    <div class="word-stats">
-                        ${word.total_correct}/${word.total_exercises} correct (${accuracy}%)
-                    </div>
-                </div>
-                <div class="word-actions">
-                    <button class="btn btn-secondary" onclick="showEditWordModal('${word.id}')" title="Edit">✎</button>
-                    <button class="btn btn-primary" onclick="moveToLearning('${word.id}')" title="Move to learning">↺</button>
-                </div>
-            </div>
-        `;
-    }).join('');
-
-    // Add long press handlers to word cards
-    attachLongPressHandlers();
+function compareWords(a, b) {
+    return greekCollator.compare(a.greek, b.greek);
 }
+
+function findWord(wordId) {
+    return state.learningWords.find(w => w.id === wordId) || state.learnedWords.find(w => w.id === wordId);
+}
+
+function renderHero() {
+    const count = state.learningWords.length;
+    document.getElementById('hero-count').textContent = count.toLocaleString('en');
+    document.getElementById('hero-caption').textContent = `${plural(count, 'word')} to learn`;
+    document.getElementById('practice-btn').disabled = count === 0;
+
+    const days = state.stats.streak_days || 0;
+    const streak = document.getElementById('hero-streak');
+    streak.classList.toggle('hidden', days === 0);
+    streak.innerHTML = `${icon('flame')}${days}-day streak`;
+}
+
+const WORDS_PAGE = 60;
+const WORD_FILTERS = [['', 'All'], ['noun', 'Nouns'], ['verb', 'Verbs'], ['adjective', 'Adjectives'], ['rest', 'Other']];
+
+function getVisibleWords() {
+    const words = state.wordsView === 'learned' ? state.learnedWords : state.learningWords;
+    const type = state.wordsTypeFilter;
+    const mainTypes = ['noun', 'verb', 'adjective'];
+    return filterWords(words, state.wordsQuery).filter(word =>
+        !type || (type === 'rest' ? !mainTypes.includes(word.word_type) : word.word_type === type)
+    );
+}
+
+function renderWordRow(word) {
+    const isLearned = state.wordsView === 'learned';
+    const total = (isLearned ? word.total_exercises : word.exercise_count) || 0;
+    const correct = (isLearned ? word.total_correct : word.correct_count) || 0;
+    const id = jsArg(word.id);
+    return `
+        <div class="row" role="button" tabindex="0" onclick="showWordDetailsModal(${id})">
+            <div class="row-main">
+                <div class="row-greek" lang="el">${escapeHtml(word.greek)}</div>
+                <div class="row-russian">${escapeHtml(word.russian)}</div>
+                ${total > 0 ? `<div class="row-meta">${correct} of ${total} correct</div>` : ''}
+            </div>
+            ${speakButton(word.greek, 'greek')}
+            ${isLearned
+                ? `<button class="icon-btn" onclick="event.stopPropagation(); moveToLearning(${id})" aria-label="Learn again">${icon('back')}</button>`
+                : `<button class="icon-btn good" onclick="event.stopPropagation(); markWordAsLearned(${id})" aria-label="Mark as learned">${icon('check')}</button>`}
+        </div>
+    `;
+}
+
+// There may be thousands of words, so the rest of them appear while scrolling
+function renderWords(isNewQuery = false) {
+    if (isNewQuery) state.wordsShown = WORDS_PAGE;
+    renderHero();
+
+    document.getElementById('learning-count').textContent = state.learningWords.length;
+    document.getElementById('learned-count').textContent = state.learnedWords.length;
+    document.querySelectorAll('#words-view button').forEach(button => {
+        button.classList.toggle('active', button.dataset.view === state.wordsView);
+    });
+    document.getElementById('words-type-chips').innerHTML = WORD_FILTERS.map(([type, title]) => `
+        <button class="chip ${type === state.wordsTypeFilter ? 'active' : ''}" data-type="${type}">${title}</button>
+    `).join('');
+
+    const container = document.getElementById('words-list');
+    const words = getVisibleWords();
+    const isEmpty = (state.wordsView === 'learned' ? state.learnedWords : state.learningWords).length === 0;
+
+    if (words.length === 0) {
+        if (!isEmpty) {
+            container.innerHTML = emptyState('search', 'Nothing found', 'Try another search or part of speech');
+        } else if (state.wordsView === 'learned') {
+            container.innerHTML = emptyState('check', 'Nothing here yet', 'Tick the words you already know');
+        } else {
+            container.innerHTML = emptyState('book', 'No words yet', 'Find words on a topic or add your own');
+        }
+        return;
+    }
+
+    container.innerHTML = `<div class="rows">${words.slice(0, state.wordsShown).map(renderWordRow).join('')}</div>`;
+    if (words.length > state.wordsShown) {
+        const more = document.createElement('button');
+        more.className = 'btn btn-wide muted';
+        more.textContent = 'Show more';
+        more.onclick = showMoreWords;
+        container.append(more);
+        moreWordsObserver.disconnect();
+        moreWordsObserver.observe(more);
+    }
+}
+
+function showMoreWords() {
+    const words = getVisibleWords();
+    const rows = document.querySelector('#words-list .rows');
+    const more = rows?.nextElementSibling;
+    if (!more) return;
+
+    rows.insertAdjacentHTML('beforeend', words.slice(state.wordsShown, state.wordsShown + WORDS_PAGE).map(renderWordRow).join(''));
+    state.wordsShown += WORDS_PAGE;
+    // Observed again, because it may be still visible
+    moreWordsObserver.disconnect();
+    if (state.wordsShown >= words.length) {
+        more.remove();
+    } else {
+        moreWordsObserver.observe(more);
+    }
+}
+
+const moreWordsObserver = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) showMoreWords();
+}, { rootMargin: '600px' });
+
 
 function renderStats() {
     const container = document.getElementById('stats-content');
+    const stats = state.stats;
+    const learning = state.learningWords.length;
+    const learned = state.learnedWords.length;
 
-    if (state.stats.total_exercises === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">📊</div>
-                <div class="empty-state-text">No statistics yet. Start practicing!</div>
+    const meter = (title, value, total, details) => {
+        const percent = total > 0 ? Math.round(100 * value / total) : 0;
+        return `
+            <div class="card">
+                <div class="meter-head"><span>${title}</span><span>${percent}%</span></div>
+                <div class="progress"><div style="width: ${percent}%"></div></div>
+                <div class="row-meta" style="margin-top: 8px">${details}</div>
             </div>
         `;
+    };
+    const direction = (title, data) => meter(
+        title, data?.correct || 0, data?.total || 0, `${data?.correct || 0} of ${data?.total || 0} correct`
+    );
+    const words = meter('Words learned', learned, learning + learned, `${learned} learned, ${learning} to learn`);
+
+    if (!stats.total_exercises) {
+        container.innerHTML = words + emptyState('chart', 'No exercises yet', 'Your accuracy will appear after the first practice');
         return;
     }
 
-    const grAccuracy = state.stats.greek_to_russian?.total > 0
-        ? Math.round((state.stats.greek_to_russian.correct / state.stats.greek_to_russian.total) * 100)
-        : 0;
-
-    const rgAccuracy = state.stats.russian_to_greek?.total > 0
-        ? Math.round((state.stats.russian_to_greek.correct / state.stats.russian_to_greek.total) * 100)
-        : 0;
-
+    const days = stats.streak_days || 0;
     container.innerHTML = `
-        <div class="stat-card">
-            <div class="stat-title">Overall Accuracy</div>
-            <div class="stat-value">${Math.round((state.stats.accuracy || 0) * 100)}%</div>
-            <div class="stat-details">
-                ${state.stats.total_correct}/${state.stats.total_exercises} exercises
+        <div class="tiles">
+            <div class="card">
+                <div class="tile-value">${Math.round((stats.accuracy || 0) * 100)}%</div>
+                <div class="muted">correct answers</div>
+            </div>
+            <div class="card">
+                <div class="tile-value">${days}</div>
+                <div class="muted">day streak</div>
             </div>
         </div>
-
-        <div class="stat-card">
-            <div class="stat-title">Words Progress</div>
-            <div class="stat-value">${state.learningWords.length} / ${state.learnedWords.length}</div>
-            <div class="stat-details">
-                Learning / Learned
-            </div>
-        </div>
-
-        <div class="stat-card">
-            <div class="stat-title">🇬🇷 → 🇷🇺 Greek to Russian</div>
-            <div class="stat-value">${grAccuracy}%</div>
-            <div class="stat-details">
-                ${state.stats.greek_to_russian?.correct || 0}/${state.stats.greek_to_russian?.total || 0} exercises
-            </div>
-        </div>
-
-        <div class="stat-card">
-            <div class="stat-title">🇷🇺 → 🇬🇷 Russian to Greek</div>
-            <div class="stat-value">${rgAccuracy}%</div>
-            <div class="stat-details">
-                ${state.stats.russian_to_greek?.correct || 0}/${state.stats.russian_to_greek?.total || 0} exercises
-            </div>
-        </div>
-
-        ${state.stats.streak_days > 0 ? `
-            <div class="stat-card">
-                <div class="stat-title">🔥 Streak</div>
-                <div class="stat-value">${state.stats.streak_days}</div>
-                <div class="stat-details">days</div>
-            </div>
-        ` : ''}
+        ${words}
+        ${direction(`Greek to ${getLanguageName()}`, stats.greek_to_russian)}
+        ${direction(`${getLanguageName()} to Greek`, stats.russian_to_greek)}
     `;
 }
 
@@ -1981,322 +1430,165 @@ function renderLists() {
     const container = document.getElementById('lists-container');
 
     if (state.lists.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">📋</div>
-                <div class="empty-state-text">No custom lists yet. Create one to organize your words!</div>
-            </div>
-        `;
+        container.innerHTML = emptyState('list', 'No lists yet', 'Group words by topic to practice them separately');
         return;
     }
 
-    container.innerHTML = state.lists.map(listName => {
+    container.innerHTML = `<div class="stack">${state.lists.map(listName => {
         const stats = getListStats(listName);
+        const percent = stats.total ? Math.round(100 * stats.learned / stats.total) : 0;
         return `
-            <div class="list-card" onclick="openManageListModal('${listName.replace(/'/g, "\\'")}')">
-                <div class="list-card-header">
-                    <div class="list-name">📋 ${listName}</div>
-                </div>
-                <div class="list-count">
-                    ${stats.total} words (${stats.learning} learning, ${stats.learned} learned)
-                </div>
-            </div>
+            <button class="card" onclick="openManageListModal(${jsArg(listName)})">
+                <div class="card-head"><div class="card-title">${escapeHtml(listName)}</div>${icon('chevron')}</div>
+                <div class="muted">${stats.total} ${plural(stats.total, 'word')}, ${stats.learned} learned</div>
+                <div class="progress"><div style="width: ${percent}%"></div></div>
+            </button>
         `;
-    }).join('');
+    }).join('')}</div>`;
+}
+
+function renderListRow(word, note, button) {
+    return `
+        <div class="row">
+            <div class="row-main">
+                <div class="row-greek" lang="el">${escapeHtml(word.greek)}</div>
+                <div class="row-russian">${escapeHtml(word.russian)}</div>
+                ${note ? `<div class="row-meta">${note}</div>` : ''}
+            </div>
+            ${button}
+        </div>
+    `;
 }
 
 function renderManageListModal(listName) {
-    const words = getWordsByList(listName);
-    const allWords = [...words.learning, ...words.learned];
+    const { learning, learned } = getWordsByList(listName);
+    const count = learning.length + learned.length;
 
-    // Update title
-    document.getElementById('manage-list-title').textContent = `Manage List: ${listName}`;
-    document.getElementById('list-word-count').textContent = allWords.length;
+    document.getElementById('manage-list-title').textContent = listName;
+    document.getElementById('manage-list-count').textContent = `${count} ${plural(count, 'word')}`;
+    document.getElementById('practice-list-btn').disabled = learning.length === 0;
 
-    // Render words in list
-    const listWordsContainer = document.getElementById('list-words-container');
-    if (allWords.length === 0) {
-        listWordsContainer.innerHTML = `
-            <div class="empty-state-text" style="padding: 20px;">
-                No words in this list yet.
-            </div>
-        `;
-    } else {
-        listWordsContainer.innerHTML = allWords.map(word => {
-            const isLearned = words.learned.includes(word);
-            return `
-                <div class="word-card">
-                    <div class="word-content">
-                        <div class="word-greek">🇬🇷 ${word.greek}</div>
-                        <div class="word-russian">🇷🇺 ${word.russian}</div>
-                        ${isLearned ? '<div class="word-stats">✅ Learned</div>' : ''}
-                    </div>
-                    <div class="word-actions">
-                        <button class="btn btn-danger" onclick="removeWordFromListUI('${word.id}', '${listName.replace(/'/g, "\\'")}')">Remove</button>
-                    </div>
-                </div>
-            `;
-        }).join('');
-    }
+    const row = (word, note) => renderListRow(word, note, `
+        <button class="icon-btn" onclick="removeWordFromListUI(${jsArg(word.id)}, ${jsArg(listName)})" aria-label="Remove from list">${icon('close')}</button>
+    `);
+    document.getElementById('list-words-container').innerHTML = count === 0
+        ? '<p class="muted">No words in this list yet, add some below</p>'
+        : `<div class="rows">${learning.map(w => row(w)).join('')}${learned.map(w => row(w, 'learned')).join('')}</div>`;
 
-    // Render available words to add
     renderAvailableWordsForList(listName);
 }
 
-function renderAvailableWordsForList(listName, searchQuery = '') {
-    const words = getWordsByList(listName);
-    const wordsInList = new Set([...words.learning, ...words.learned].map(w => w.id));
+const AVAILABLE_WORDS_LIMIT = 50;
 
-    // Get all words not in list
-    let availableWords = [
-        ...state.learningWords.filter(w => !wordsInList.has(w.id)),
-        ...state.learnedWords.filter(w => !wordsInList.has(w.id))
-    ];
-
-    // Filter by search (accent-insensitive)
-    availableWords = filterWords(availableWords, searchQuery);
-
-    availableWords.sort((a, b) => a.greek.localeCompare(b.greek, 'el', { sensitivity: 'base' }));
-
+function renderAvailableWordsForList(listName) {
+    const query = document.getElementById('add-to-list-search').value;
+    const words = filterWords([...state.learningWords, ...state.learnedWords], query)
+        .filter(word => !word.lists?.includes(listName))
+        .sort(compareWords);
     const container = document.getElementById('available-words-container');
 
-    if (availableWords.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state-text" style="padding: 20px;">
-                ${searchQuery ? 'No matching words found.' : 'All words are already in this list.'}
-            </div>
-        `;
+    if (words.length === 0) {
+        container.innerHTML = `<p class="muted">${query ? 'Nothing found' : 'All words are already in this list'}</p>`;
         return;
     }
 
-    container.innerHTML = availableWords.map(word => {
-        return `
-            <div class="word-card">
-                <div class="word-content">
-                    <div class="word-greek">🇬🇷 ${word.greek}</div>
-                    <div class="word-russian">🇷🇺 ${word.russian}</div>
-                </div>
-                <div class="word-actions">
-                    <button class="btn btn-success" onclick="addWordToListUI('${word.id}', '${listName.replace(/'/g, "\\'")}')">+ Add</button>
-                </div>
-            </div>
-        `;
-    }).join('');
+    const rows = words.slice(0, AVAILABLE_WORDS_LIMIT).map(word => renderListRow(word, '', `
+        <button class="icon-btn good" onclick="addWordToListUI(${jsArg(word.id)}, ${jsArg(listName)})" aria-label="Add to list">${icon('plus')}</button>
+    `)).join('');
+    const rest = words.length - AVAILABLE_WORDS_LIMIT;
+    container.innerHTML = `
+        <div class="rows">${rows}</div>
+        ${rest > 0 ? `<p class="hint" style="margin-top: 12px">${rest} more, use search to find the one you need</p>` : ''}
+    `;
 }
 
 function renderMatchingExercise() {
-    const ex = state.currentExercise;
+    const { pairs } = state.currentExercise;
+    const right = [...pairs].sort(() => Math.random() - 0.5);
 
-    document.getElementById('exercise-loading').classList.add('hidden');
-    document.getElementById('exercise-content').style.display = 'block';
-
-    // Hide anki content, restore standard divs
-    document.getElementById('anki-content').classList.add('hidden');
-    ['exercise-question', 'exercise-sentence', 'exercise-sentence-clickable',
-     'exercise-translation', 'exercise-options'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.style.display = '';
-    });
-
-    // Update counter (with list name if practicing a list)
-    let counterText = `Exercise ${state.exerciseCount}`;
-    if (state.selectedListForPractice) {
-        counterText += ` - 📋 ${state.selectedListForPractice}`;
-    }
-    document.getElementById('exercise-counter').textContent = counterText;
-
-    // Prepare pairs for matching
-    const pairs = ex.pairs;
-    const direction = ex.direction;
-
-    // Shuffle left and right columns
-    const leftItems = pairs.map(p => ({
-        id: p.word_id,
-        text: direction === 'greek_to_russian' ? p.greek : p.russian
-    }));
-
-    const rightItems = [...pairs].map(p => ({
-        id: p.word_id,
-        text: direction === 'greek_to_russian' ? p.russian : p.greek
-    })).sort(() => Math.random() - 0.5);
-
-    // Build HTML
-    const questionText = direction === 'greek_to_russian'
-        ? 'Match Greek words with Russian translations:'
-        : 'Match Russian words with Greek translations:';
-
-    document.getElementById('exercise-question').innerHTML = `
-        ${questionText}
-        <div class="exercise-hint">
-            💡 Long press any card to see word forms
-            <span style="margin-left: 10px;">🔊 Click speaker icon to hear pronunciation</span>
+    const card = (pair, side, language) => `
+        <div class="matching-card ${language}" data-id="${escapeHtml(pair.word_id)}" data-side="${side}">
+            <span>${escapeHtml(pair[language])}</span>
+            ${language === 'greek' ? speakButton(pair.greek, 'greek') : ''}
         </div>
     `;
-    document.getElementById('exercise-sentence').style.display = 'none';
-    document.getElementById('exercise-sentence-clickable').style.display = 'none';
-    document.getElementById('exercise-translation').style.display = 'none';
-    document.getElementById('exercise-options').style.display = 'none';
-    document.getElementById('exercise-result-panel').classList.add('hidden');
 
-    // Create matching container
-    const contentDiv = document.getElementById('exercise-content');
-    const leftLanguage = direction === 'greek_to_russian' ? 'greek' : 'russian';
-    const rightLanguage = direction === 'greek_to_russian' ? 'russian' : 'greek';
-
-    let matchingHTML = `
-        <div class="matching-progress">
-            Matched: <span id="matched-count">0</span> / ${pairs.length}
-        </div>
+    showExerciseView('matching-view');
+    setSessionProgress('exercise', `0 / ${pairs.length}`, 0);
+    document.getElementById('matching-view').innerHTML = `
+        <div class="task"><div class="task-label">Match each word with its translation</div></div>
         <div class="matching-container">
-            <div class="matching-column" id="left-column">
-                ${leftItems.map(item => `
-                    <div class="matching-card" data-id="${item.id}" data-side="left">
-                        <div class="matching-card-text">${item.text}</div>
-                        <button class="btn-speak-small" onclick="event.stopPropagation(); playSpeech('${item.text.replace(/'/g, "\\'")}', '${leftLanguage}', this)" title="Speak">🔊</button>
-                    </div>
-                `).join('')}
-            </div>
-            <div class="matching-column" id="right-column">
-                ${rightItems.map(item => `
-                    <div class="matching-card" data-id="${item.id}" data-side="right">
-                        <div class="matching-card-text">${item.text}</div>
-                        <button class="btn-speak-small" onclick="event.stopPropagation(); playSpeech('${item.text.replace(/'/g, "\\'")}', '${rightLanguage}', this)" title="Speak">🔊</button>
-                    </div>
-                `).join('')}
-            </div>
+            ${pairs.map((pair, i) => card(pair, 'left', 'greek') + card(right[i], 'right', 'russian')).join('')}
         </div>
+        <p class="hint" style="margin-top: 16px">Hold a card to see the word forms</p>
     `;
-
-    // Find or create matching container
-    let matchingContainer = document.getElementById('matching-exercise-container');
-    if (!matchingContainer) {
-        matchingContainer = document.createElement('div');
-        matchingContainer.id = 'matching-exercise-container';
-        const question = document.getElementById('exercise-question');
-        question.parentNode.insertBefore(matchingContainer, question.nextSibling);
-    }
-    matchingContainer.innerHTML = matchingHTML;
-
-    // Add click handlers
-    document.querySelectorAll('.matching-card').forEach(card => {
-        card.addEventListener('click', () => handleMatchingCardClick(card));
+    document.querySelectorAll('.matching-card').forEach(el => {
+        onLongPress(el, () => showWordDetailsModal(el.dataset.id));
+        el.addEventListener('click', () => handleMatchingCardClick(el));
     });
-
-    // Add long press handlers to matching cards
-    attachLongPressToMatchingCards();
-
-    showExerciseScreen();
+    window.scrollTo(0, 0);
 }
 
 function handleMatchingCardClick(card) {
-    if (card.classList.contains('matched')) return;
+    const matching = state.matchingState;
+    if (matching.locked || card.classList.contains('matched')) return;
 
-    const side = card.dataset.side;
-    const cardId = card.dataset.id;
+    const key = card.dataset.side === 'left' ? 'selectedLeft' : 'selectedRight';
+    matching[key]?.classList.remove('selected');
+    matching[key] = card;
+    card.classList.add('selected');
 
-    // Deselect previous selection on the same side
-    if (side === 'left') {
-        if (state.matchingState.selectedLeft) {
-            state.matchingState.selectedLeft.classList.remove('selected');
-        }
-        state.matchingState.selectedLeft = card;
-        card.classList.add('selected');
-    } else {
-        if (state.matchingState.selectedRight) {
-            state.matchingState.selectedRight.classList.remove('selected');
-        }
-        state.matchingState.selectedRight = card;
-        card.classList.add('selected');
+    const { selectedLeft, selectedRight } = matching;
+    if (!selectedLeft || !selectedRight) return;
+
+    const cards = [selectedLeft, selectedRight];
+    const isCorrect = selectedLeft.dataset.id === selectedRight.dataset.id;
+    tg?.HapticFeedback?.notificationOccurred(isCorrect ? 'success' : 'error');
+    matching.selectedLeft = null;
+    matching.selectedRight = null;
+
+    if (!isCorrect) {
+        matching.incorrectAttempts++;
+        matching.locked = true;
+        cards.forEach(el => el.classList.add('incorrect'));
+        setTimeout(() => {
+            cards.forEach(el => el.classList.remove('incorrect', 'selected'));
+            matching.locked = false;
+        }, 500);
+        return;
     }
 
-    // Check if both sides are selected
-    if (state.matchingState.selectedLeft && state.matchingState.selectedRight) {
-        const leftId = state.matchingState.selectedLeft.dataset.id;
-        const rightId = state.matchingState.selectedRight.dataset.id;
+    cards.forEach(el => {
+        el.classList.remove('selected');
+        el.classList.add('matched');
+    });
+    matching.matchedPairs.push({ word_id: selectedLeft.dataset.id, is_correct: true });
 
-        if (leftId === rightId) {
-            // Correct match
-            state.matchingState.selectedLeft.classList.add('matched');
-            state.matchingState.selectedRight.classList.add('matched');
-            state.matchingState.selectedLeft.classList.remove('selected');
-            state.matchingState.selectedRight.classList.remove('selected');
-
-            state.matchingState.matchedPairs.push({
-                word_id: leftId,
-                is_correct: true
-            });
-
-            // Haptic feedback
-            if (tg.HapticFeedback) {
-                tg.HapticFeedback.notificationOccurred('success');
-            }
-
-            // Update progress
-            document.getElementById('matched-count').textContent = state.matchingState.matchedPairs.length;
-
-            // Check if all pairs matched
-            if (state.matchingState.matchedPairs.length === state.currentExercise.pairs.length) {
-                setTimeout(() => showMatchingComplete(), 500);
-            }
-
-            state.matchingState.selectedLeft = null;
-            state.matchingState.selectedRight = null;
-        } else {
-            // Incorrect match
-            state.matchingState.selectedLeft.classList.add('incorrect');
-            state.matchingState.selectedRight.classList.add('incorrect');
-            state.matchingState.incorrectAttempts++;
-
-            // Haptic feedback
-            if (tg.HapticFeedback) {
-                tg.HapticFeedback.notificationOccurred('error');
-            }
-
-            // Remove incorrect styling after animation
-            setTimeout(() => {
-                if (state.matchingState.selectedLeft) {
-                    state.matchingState.selectedLeft.classList.remove('incorrect', 'selected');
-                }
-                if (state.matchingState.selectedRight) {
-                    state.matchingState.selectedRight.classList.remove('incorrect', 'selected');
-                }
-                state.matchingState.selectedLeft = null;
-                state.matchingState.selectedRight = null;
-            }, 500);
-        }
-    }
+    const done = matching.matchedPairs.length;
+    const total = state.currentExercise.pairs.length;
+    setSessionProgress('exercise', `${done} / ${total}`, done / total);
+    if (done === total) showMatchingComplete();
 }
 
-async function showMatchingComplete() {
-    const totalPairs = state.currentExercise.pairs.length;
-    const accuracy = Math.round((totalPairs / (totalPairs + state.matchingState.incorrectAttempts)) * 100);
+function showMatchingComplete() {
+    const total = state.currentExercise.pairs.length;
+    const mistakes = state.matchingState.incorrectAttempts;
 
-    // Send results to backend
-    await validateMatchingResults(state.matchingState.matchedPairs);
+    validateMatchingResults(state.matchingState.matchedPairs);
+    showResultPanel(
+        true,
+        'All pairs matched',
+        mistakes === 0 ? 'No mistakes' : `Mistakes: ${mistakes}, accuracy ${Math.round(100 * total / (total + mistakes))}%`
+    );
+}
 
-    // Show completion screen
-    const matchingContainer = document.getElementById('matching-exercise-container');
-    matchingContainer.innerHTML = `
-        <div class="matching-complete">
-            <div class="matching-complete-icon">🎉</div>
-            <div class="matching-complete-text">All pairs matched!</div>
-            <div class="matching-complete-stats">
-                Accuracy: ${accuracy}%<br>
-                Incorrect attempts: ${state.matchingState.incorrectAttempts}
-            </div>
-        </div>
-    `;
-
-    // Show result panel for matching exercise
-    const resultPanel = document.getElementById('exercise-result-panel');
-    const wordInfo = document.getElementById('result-word-info');
-    const resultFeedback = document.getElementById('result-feedback');
-
-    wordInfo.innerHTML = `<div style="text-align: center; font-weight: 600;">Упражнение завершено!</div>`;
-    resultFeedback.textContent = `Точность: ${accuracy}%. Неправильных попыток: ${state.matchingState.incorrectAttempts}`;
-    resultFeedback.className = 'result-feedback success';
-
-    resultPanel.classList.remove('hidden');
+function showResultPanel(isGood, verdict, text, wordId = null) {
+    const verdictEl = document.getElementById('result-verdict');
+    verdictEl.textContent = verdict;
+    verdictEl.className = `verdict ${isGood ? 'good' : 'bad'}`;
+    document.getElementById('result-word-info').textContent = text;
+    document.getElementById('result-mark-learned-btn').classList.toggle('hidden', !wordId);
+    document.getElementById('exercise-result-panel').classList.remove('hidden');
 }
 
 function parseSentenceWords(sentence, correctAnswer, wordId) {
@@ -2311,10 +1603,15 @@ function parseSentenceWords(sentence, correctAnswer, wordId) {
      */
     const words = sentence.split(/\s+/); // Split by whitespace
 
-    // Check if correct answer is a multi-word phrase
-    const correctAnswerWords = correctAnswer.split(/\s+/).map(word =>
-        word.replace(/[.,!?;:»«"""'()—–\-\[\]]/g, '').toLowerCase()
-    );
+    // Punctuation inside of a word belongs to it: "don't", "l'eau"
+    const clean = word => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '');
+    const correctAnswerWords = correctAnswer.trim().split(/\s+/).map(word => clean(word).toLowerCase());
+    const hasExactWord = words.some(word => clean(word).toLowerCase() === correctAnswerWords[0]);
+    // The answer may be only a part of a word: "eau" in "l'eau"
+    const isSameWord = (word, answer) => {
+        const text = clean(word).toLowerCase();
+        return text === answer || (!hasExactWord && text.split(/['’-]/).includes(answer));
+    };
     const isMultiWord = correctAnswerWords.length > 1;
 
     // If multi-word, find the starting index in the sentence
@@ -2323,8 +1620,7 @@ function parseSentenceWords(sentence, correctAnswer, wordId) {
         for (let i = 0; i <= words.length - correctAnswerWords.length; i++) {
             let match = true;
             for (let j = 0; j < correctAnswerWords.length; j++) {
-                const cleanWord = words[i + j].replace(/[.,!?;:»«"""'()—–\-\[\]]/g, '').toLowerCase();
-                if (cleanWord !== correctAnswerWords[j]) {
+                if (!isSameWord(words[i + j], correctAnswerWords[j])) {
                     match = false;
                     break;
                 }
@@ -2344,7 +1640,8 @@ function parseSentenceWords(sentence, correctAnswer, wordId) {
         }
 
         // Clean up punctuation for comparison but keep it for display
-        const cleanWord = word.replace(/[.,!?;:»«"""'()—–\-\[\]]/g, '');
+        const cleanWord = clean(word);
+        if (!cleanWord) return escapeHtml(word); // A dash is not an answer
 
         // Check if this is the start of a multi-word phrase
         if (isMultiWord && index === multiWordStartIndex) {
@@ -2352,254 +1649,91 @@ function parseSentenceWords(sentence, correctAnswer, wordId) {
             const phraseWords = words.slice(index, index + correctAnswerWords.length);
             const phraseText = phraseWords.join(' ');
             const phraseClean = correctAnswer; // Use the correct answer for comparison
-            const wordIdAttr = `data-word-id="${wordId}"`;
-            return `<span class="sentence-word" data-word="${phraseClean}" data-index="${index}" ${wordIdAttr}>${phraseText}</span>`;
+            const wordIdAttr = `data-word-id="${escapeHtml(wordId)}"`;
+            return `<span class="sentence-word" data-word="${escapeHtml(phraseClean)}" data-index="${index}" ${wordIdAttr}>${escapeHtml(phraseText)}</span>`;
         }
 
         // Regular single word
-        const isTargetWord = cleanWord.toLowerCase() === correctAnswer.toLowerCase();
-        const wordIdAttr = isTargetWord ? `data-word-id="${wordId}"` : '';
-        return `<span class="sentence-word" data-word="${cleanWord}" data-index="${index}" ${wordIdAttr}>${word}</span>`;
+        const isTargetWord = !isMultiWord && isSameWord(word, correctAnswerWords[0]);
+        const wordIdAttr = isTargetWord ? `data-word-id="${escapeHtml(wordId)}"` : '';
+        return `<span class="sentence-word" data-word="${escapeHtml(isTargetWord ? correctAnswer : cleanWord)}" data-index="${index}" ${wordIdAttr}>${escapeHtml(word)}</span>`;
     }).filter(html => html !== '');
 
-    return htmlParts.join('');
+    return htmlParts.join(' ');
 }
 
 function renderExercise() {
     const ex = state.currentExercise;
+    const isGreek = ex.direction === 'greek_to_russian';
+    const language = isGreek ? 'greek' : 'russian';
+    const translationLanguage = isGreek ? 'russian' : 'greek';
 
-    // Make sure content is visible and loading is hidden
-    document.getElementById('exercise-loading').classList.add('hidden');
-    document.getElementById('exercise-content').style.display = 'block';
-
-    // Hide anki content, restore standard divs
-    document.getElementById('anki-content').classList.add('hidden');
-    ['exercise-question', 'exercise-sentence', 'exercise-sentence-clickable',
-     'exercise-translation', 'exercise-options'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.style.display = '';
-    });
-
-    // Update counter (with list name if practicing a list)
-    let counterText = `Exercise ${state.exerciseCount}`;
-    if (state.selectedListForPractice) {
-        counterText += ` - 📋 ${state.selectedListForPractice}`;
-    }
-    document.getElementById('exercise-counter').textContent = counterText;
-
-    // Build question text
-    let questionText = '';
-    if (ex.direction === 'greek_to_russian') {
-        questionText = 'Click on the Greek word that means:';
-    } else {
-        questionText = 'Click on the Russian word that means:';
-    }
-
-    // Determine what to ask for
-    let targetWord = '';
-    if (ex.direction === 'greek_to_russian') {
-        targetWord = ex.translated_word; // Russian word
-    } else {
-        targetWord = ex.translated_word; // Greek word
-    }
-
-    // Determine language for speak button
-    const sentenceLanguage = ex.direction === 'greek_to_russian' ? 'greek' : 'russian';
-    const translationLanguage = ex.direction === 'greek_to_russian' ? 'russian' : 'greek';
+    showExerciseView('sentence-view');
+    setSessionProgress('exercise', `#${state.exerciseCount}`);
 
     document.getElementById('exercise-question').innerHTML = `
-        ${questionText}<br><strong>"${targetWord}"</strong>
-        <div class="exercise-hint">
-            💡 Long press any word to see its forms (even if not in your list)
-            <button class="btn-speak" onclick="playSpeech('${ex.sentence.replace(/'/g, "\\'")}', '${sentenceLanguage}', this)" title="Speak sentence">🔊 Play sentence</button>
-        </div>
+        <div class="task-label">Find the ${isGreek ? 'Greek' : escapeHtml(getLanguageName())} word in the text</div>
+        <div class="task-word ${translationLanguage}">${escapeHtml(ex.translated_word)}</div>
     `;
 
-    // Hide the non-interactive sentence, show clickable version
-    document.getElementById('exercise-sentence').style.display = 'none';
-
-    // Hide matching container if exists
-    const matchingContainer = document.getElementById('matching-exercise-container');
-    if (matchingContainer) {
-        matchingContainer.innerHTML = '';
-    }
-
-    // Show sentence clickable
-    document.getElementById('exercise-sentence-clickable').style.display = 'flex';
-    document.getElementById('exercise-translation').style.display = 'block';
-
-    // Render clickable sentence words
-    const clickableContainer = document.getElementById('exercise-sentence-clickable');
-    clickableContainer.innerHTML = parseSentenceWords(ex.sentence, ex.correct_answer, ex.word_id);
-
-    // Add click handlers to words
-    document.querySelectorAll('.sentence-word').forEach(wordEl => {
-        wordEl.addEventListener('click', () => handleWordClick(wordEl));
+    const sentence = document.getElementById('exercise-sentence');
+    sentence.className = `sentence ${language}`;
+    sentence.innerHTML = speakButton(ex.sentence, language) + parseSentenceWords(ex.sentence, ex.correct_answer, ex.word_id);
+    sentence.querySelectorAll('.sentence-word').forEach(el => {
+        onLongPress(el, () => el.dataset.wordId ? showWordDetailsModal(el.dataset.wordId) : showWordDetailsModalByText(el.dataset.word));
+        el.addEventListener('click', () => handleWordClick(el));
     });
 
-    // Add long press handlers to words
-    attachLongPressToSentenceWords();
-
-    // Display translation with speak button
-    document.getElementById('exercise-translation').innerHTML = `
-        <span>Translation: ${ex.sentence_translation}</span>
-        <button class="btn-speak" onclick="playSpeech('${ex.sentence_translation.replace(/'/g, "\\'")}', '${translationLanguage}', this)" title="Speak translation">🔊</button>
-    `;
-
-    // Hide button options and result panel
-    document.getElementById('exercise-options').style.display = 'none';
-    document.getElementById('exercise-result-panel').classList.add('hidden');
-
-    showExerciseScreen();
+    const translation = document.getElementById('exercise-translation');
+    translation.className = `translation ${translationLanguage}`;
+    translation.innerHTML = speakButton(ex.sentence_translation, translationLanguage) + escapeHtml(ex.sentence_translation);
+    window.scrollTo(0, 0);
 }
 
 async function handleWordClick(wordElement) {
-    // Disable all word elements
+    if (wordElement.classList.contains('disabled')) return;
+
+    const ex = state.currentExercise;
+    const session = state.exerciseSession;
     const allWords = document.querySelectorAll('.sentence-word');
     allWords.forEach(word => word.classList.add('disabled'));
 
-    const selectedWord = wordElement.dataset.word;
-
     try {
-        const result = await validateAnswer(selectedWord);
+        const result = await validateAnswer(wordElement.dataset.word);
+        if (session !== state.exerciseSession) return;
 
-        // Highlight correct/incorrect
-        if (result.correct) {
-            wordElement.classList.add('correct');
-        } else {
-            wordElement.classList.add('incorrect');
-            // Also highlight the correct word (normalize for comparison)
-            const normalizeForComparison = (text) => {
-                return text.replace(/[.,!?;:»«"""'()—–\-\[\]]/g, '').trim().toLowerCase();
-            };
-            const correctNormalized = normalizeForComparison(result.correct_answer);
+        wordElement.classList.add(result.correct ? 'correct' : 'incorrect');
+        if (!result.correct) {
+            const normalize = text => text.replace(/[.,!?;:»«"""'()—–\-\[\]]/g, '').trim().toLowerCase();
+            const correct = normalize(result.correct_answer);
             allWords.forEach(word => {
-                if (normalizeForComparison(word.dataset.word) === correctNormalized) {
-                    word.classList.add('correct');
-                }
+                if (normalize(word.dataset.word) === correct) word.classList.add('correct');
             });
         }
+        tg?.HapticFeedback?.notificationOccurred(result.correct ? 'success' : 'error');
 
-        // Get word information
-        const ex = state.currentExercise;
-        let greekWord = '';
-        let russianWord = '';
-
-        if (ex.direction === 'greek_to_russian') {
-            greekWord = ex.correct_answer;
-            russianWord = ex.translated_word;
-        } else {
-            greekWord = ex.translated_word;
-            russianWord = ex.correct_answer;
-        }
-
-        // Show result panel with word info
-        const resultPanel = document.getElementById('exercise-result-panel');
-        const wordInfo = document.getElementById('result-word-info');
-        const resultFeedback = document.getElementById('result-feedback');
-
-        // Set word information
-        wordInfo.innerHTML = `
-            <div class="word-pair">
-                <span class="word-greek">${greekWord}</span>
-                <span class="word-separator">→</span>
-                <span class="word-russian">${russianWord}</span>
-            </div>
-        `;
-
-        // Set feedback
-        resultFeedback.textContent = result.explanation;
-        resultFeedback.className = 'result-feedback ' + (result.correct ? 'success' : 'error');
-
-        // Show panel
-        resultPanel.classList.remove('hidden');
-
-        // Vibrate on correct answer
-        if (result.correct && tg.HapticFeedback) {
-            tg.HapticFeedback.notificationOccurred('success');
-        }
-
+        const pair = [ex.correct_answer, String(ex.translated_word)];
+        if (ex.direction !== 'greek_to_russian') pair.reverse();
+        showResultPanel(result.correct, result.correct ? 'Correct' : 'Incorrect', pair.join(' — '), ex.word_id);
     } catch (error) {
         console.error('Error validating answer:', error);
-        tg.showAlert('Failed to validate answer');
+        notify('Couldn’t check the answer', { isError: true });
         allWords.forEach(word => word.classList.remove('disabled'));
     }
 }
 
-async function handleOptionClick(selectedOption) {
-    const optionButtons = document.querySelectorAll('.option-btn');
-    optionButtons.forEach(btn => btn.disabled = true);
-
-    try {
-        const result = await validateAnswer(selectedOption);
-
-        // Highlight correct/incorrect
-        optionButtons.forEach(btn => {
-            if (btn.textContent === result.correct_answer) {
-                btn.classList.add('correct');
-            } else if (btn.textContent === selectedOption && !result.correct) {
-                btn.classList.add('incorrect');
-            }
-        });
-
-        // Get word information (if available)
-        const ex = state.currentExercise;
-        let greekWord = '';
-        let russianWord = '';
-
-        if (ex && ex.direction) {
-            if (ex.direction === 'greek_to_russian') {
-                greekWord = ex.correct_answer || '';
-                russianWord = ex.translated_word || '';
-            } else {
-                greekWord = ex.translated_word || '';
-                russianWord = ex.correct_answer || '';
-            }
-        }
-
-        // Show result panel with word info
-        const resultPanel = document.getElementById('exercise-result-panel');
-        const wordInfo = document.getElementById('result-word-info');
-        const resultFeedback = document.getElementById('result-feedback');
-
-        // Set word information if available
-        if (greekWord && russianWord) {
-            wordInfo.innerHTML = `
-                <div class="word-pair">
-                    <span class="word-greek">${greekWord}</span>
-                    <span class="word-separator">→</span>
-                    <span class="word-russian">${russianWord}</span>
-                </div>
-            `;
-        } else {
-            wordInfo.innerHTML = '';
-        }
-
-        // Set feedback
-        resultFeedback.textContent = result.explanation;
-        resultFeedback.className = 'result-feedback ' + (result.correct ? 'success' : 'error');
-
-        // Show panel
-        resultPanel.classList.remove('hidden');
-
-        // Vibrate on correct answer
-        if (result.correct && tg.HapticFeedback) {
-            tg.HapticFeedback.notificationOccurred('success');
-        }
-
-    } catch (error) {
-        console.error('Error validating answer:', error);
-        tg.showAlert('Failed to validate answer');
-        optionButtons.forEach(btn => btn.disabled = false);
-    }
-}
 
 // ========== Quiz ==========
 
+const HTML_ESCAPES = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'};
+
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text == null ? '' : String(text);
-    return div.innerHTML;
+    return String(text ?? '').replace(/[&<>"']/g, char => HTML_ESCAPES[char]);
+}
+
+// String literal for inline handlers: onclick="fn(${jsArg(value)})"
+function jsArg(text) {
+    return escapeHtml(JSON.stringify(String(text ?? '')));
 }
 
 async function loadQuizzes() {
@@ -2610,60 +1744,54 @@ async function loadQuizzes() {
         syncQuizPolling();
     } catch (error) {
         console.error('Error loading quizzes:', error);
-        state.quizzes = [];
         renderQuizzes();
         stopQuizPolling();
+        notify('Couldn’t load quizzes', { isError: true });
     }
 }
 
 function renderQuizzes() {
     const container = document.getElementById('quiz-list');
-    if (!container) return;
 
     if (state.quizzes.length === 0) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">📝</div>
-                <div class="empty-state-text">No quizzes yet. Paste some material to create one!</div>
-            </div>
-        `;
+        container.innerHTML = emptyState('quiz', 'No quizzes yet', 'Paste your notes or an article to get questions about it');
         return;
     }
 
     container.innerHTML = state.quizzes.map(quiz => {
-        const created = quiz.created_at ? new Date(quiz.created_at).toLocaleDateString() : '';
-        const title = escapeHtml(quiz.title);
-        const deleteBtn = `<button class="quiz-delete-btn" onclick="deleteQuiz('${quiz.id}')">🗑</button>`;
+        const id = jsArg(quiz.id);
+        const questions = `${quiz.question_count} ${plural(quiz.question_count, 'question')}`;
+        const meta = [
+            questions,
+            quiz.created_at ? new Date(quiz.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '',
+            quiz.has_translation ? `translation: ${quiz.target_language}` : ''
+        ].filter(Boolean).join(' · ');
 
         let body;
         if (quiz.status === 'generating') {
             const done = quiz.chunks_done || 0;
             const total = quiz.chunks_total || 1;
-            const percent = Math.round(100 * done / total);
             body = `
-                <div class="quiz-progress"><div class="quiz-progress-bar" style="width: ${percent}%"></div></div>
-                <div class="quiz-card-status generating">⏳ Generating… ${done}/${total} · ${quiz.question_count} questions so far</div>
+                <div class="progress"><div style="width: ${Math.round(100 * done / total)}%"></div></div>
+                <div class="row-meta status-warn" style="margin-top: 8px">Creating questions, ${done} of ${total} done</div>
             `;
         } else if (quiz.status === 'failed') {
-            body = `<div class="quiz-card-status failed">❌ ${escapeHtml(quiz.error || 'Generation failed')}</div>`;
+            body = `<div class="row-meta status-bad" style="margin-top: 8px">${escapeHtml(quiz.error || 'Couldn’t create questions')}</div>`;
         } else {
-            const score = quiz.last_score !== null && quiz.last_score !== undefined
-                ? `<div class="quiz-card-score">Last: ${quiz.last_score}/${quiz.last_total} · Best: ${quiz.best_score} · ${quiz.attempts} attempt(s)</div>`
-                : '';
+            const hasScore = quiz.last_score !== null && quiz.last_score !== undefined;
             body = `
-                ${score}
-                <button class="btn btn-success btn-large" onclick="startQuiz('${quiz.id}')">Start Quiz</button>
+                ${hasScore ? `<div class="row-meta">Last score ${quiz.last_score} of ${quiz.last_total}, best ${quiz.best_score}</div>` : ''}
+                <button class="btn btn-soft btn-wide" onclick="startQuiz(${id})">${hasScore ? 'Try again' : 'Start'}</button>
             `;
         }
 
         return `
-            <div class="quiz-card">
-                <div class="quiz-card-header">
-                    <div class="quiz-card-title">📄 ${title}</div>
-                    ${deleteBtn}
+            <div class="card">
+                <div class="card-head">
+                    <div class="card-title">${escapeHtml(quiz.title)}</div>
+                    <button class="icon-btn" onclick="deleteQuiz(${id})" aria-label="Delete quiz">${icon('trash')}</button>
                 </div>
-                <div class="quiz-card-meta">${quiz.question_count} questions · ${created}</div>
-                ${quiz.has_translation ? `<div class="quiz-card-langs">🌐 + ${escapeHtml(QUIZ_LANG_NAMES[quiz.target_language] || quiz.target_language)}</div>` : ''}
+                <div class="muted">${escapeHtml(meta)}</div>
                 ${body}
             </div>
         `;
@@ -2692,69 +1820,57 @@ function showCreateQuizModal() {
     document.getElementById('quiz-content-input').value = '';
     document.getElementById('create-quiz-error').classList.add('hidden');
     updateQuizCharCounter();
-    document.getElementById('create-quiz-modal').classList.remove('hidden');
+    openModal('create-quiz-modal');
 }
 
-function hideCreateQuizModal() {
-    document.getElementById('create-quiz-modal').classList.add('hidden');
-}
 
 function updateQuizCharCounter() {
     const length = document.getElementById('quiz-content-input').value.length;
     const counter = document.getElementById('quiz-char-counter');
-    const confirmBtn = document.getElementById('create-quiz-confirm-btn');
-    const tooBig = length > QUIZ_MAX_SOURCE_CHARS;
+    const isTooBig = length > QUIZ_MAX_SOURCE_CHARS;
 
-    counter.textContent = `${length.toLocaleString()} / ${QUIZ_MAX_SOURCE_CHARS.toLocaleString()} characters`;
-    counter.classList.toggle('over', tooBig);
-    confirmBtn.disabled = tooBig || length === 0;
+    counter.textContent = `${length.toLocaleString('en')} of ${QUIZ_MAX_SOURCE_CHARS.toLocaleString('en')} characters`;
+    counter.classList.toggle('over', isTooBig);
+    document.getElementById('create-quiz-confirm-btn').disabled = isTooBig || length === 0;
 }
 
 async function createQuiz() {
-    const title = document.getElementById('quiz-title-input').value.trim();
-    const content = document.getElementById('quiz-content-input').value;
-    const targetLanguage = document.getElementById('quiz-language-select').value;
     const errorEl = document.getElementById('create-quiz-error');
-    const confirmBtn = document.getElementById('create-quiz-confirm-btn');
+    const button = document.getElementById('create-quiz-confirm-btn');
+    if (button.classList.contains('busy')) return;
 
     errorEl.classList.add('hidden');
-    confirmBtn.disabled = true;
-
+    setBusy(button, true);
     try {
         await apiRequest('quizzes', {
             method: 'POST',
-            body: JSON.stringify({ title, content, target_language: targetLanguage })
+            body: JSON.stringify({
+                title: document.getElementById('quiz-title-input').value.trim(),
+                content: document.getElementById('quiz-content-input').value,
+                target_language: document.getElementById('quiz-language-select').value
+            })
         });
-
-        hideCreateQuizModal();
+        closeModal('create-quiz-modal');
         await loadQuizzes();
-
     } catch (error) {
         console.error('Error creating quiz:', error);
         errorEl.textContent = error.message;
         errorEl.classList.remove('hidden');
     } finally {
-        confirmBtn.disabled = false;
+        setBusy(button, false);
     }
 }
 
 async function deleteQuiz(quizId) {
-    const confirmed = await new Promise(resolve => {
-        if (tg?.showConfirm) {
-            tg.showConfirm('Delete this quiz?', resolve);
-        } else {
-            resolve(confirm('Delete this quiz?'));
-        }
-    });
-
-    if (!confirmed) return;
+    const quiz = state.quizzes.find(x => x.id === quizId);
+    if (!await confirmAction(`Delete the quiz “${quiz?.title || ''}”?`)) return;
 
     try {
         await apiRequest(`quizzes/${quizId}`, { method: 'DELETE' });
         await loadQuizzes();
     } catch (error) {
         console.error('Error deleting quiz:', error);
-        tg?.showAlert('Failed to delete quiz: ' + error.message);
+        notify('Couldn’t delete the quiz', { isError: true });
     }
 }
 
@@ -2765,7 +1881,7 @@ async function startQuiz(quizId) {
         const data = await apiRequest(`quizzes/${quizId}/session`);
 
         if (!data.questions || data.questions.length === 0) {
-            tg?.showAlert('This quiz has no questions yet');
+            notify('This quiz has no questions yet', { isError: true });
             return;
         }
 
@@ -2782,13 +1898,12 @@ async function startQuiz(quizId) {
         };
 
         document.getElementById('quiz-summary').classList.add('hidden');
-        document.getElementById('quiz-content').style.display = 'block';
+        document.getElementById('quiz-content').classList.remove('hidden');
         showScreen('quiz-screen');
         renderQuizQuestion();
-
     } catch (error) {
         console.error('Error starting quiz:', error);
-        tg?.showAlert('Failed to start quiz: ' + error.message);
+        notify('Couldn’t start the quiz', { isError: true });
     }
 }
 
@@ -2823,27 +1938,23 @@ function renderQuizLangToggle() {
     const session = state.quizSession;
     const toggle = document.getElementById('quiz-lang-toggle');
     const question = quizCurrentQuestion();
+    const isAvailable = Boolean(question?.question_translated);
 
-    if (!session || !question || !question.question_translated) {
-        toggle.classList.add('hidden');
-        return;
-    }
+    toggle.classList.toggle('hidden', !isAvailable);
+    if (!isAvailable) return;
 
-    const target = QUIZ_LANG_NAMES[session.targetLanguage] || session.targetLanguage || 'Перевод';
-    toggle.textContent = session.showTranslation ? '🌐 Оригинал' : `🌐 ${target}`;
-    toggle.classList.remove('hidden');
+    const target = QUIZ_LANG_NAMES[session.targetLanguage] || session.targetLanguage || 'Translation';
+    toggle.innerHTML = `${icon('globe')}${session.showTranslation ? 'Original' : escapeHtml(target)}`;
 }
 
 function renderQuizVerdict() {
     const session = state.quizSession;
     if (!session || !session.answered) return;
 
-    const question = quizCurrentQuestion();
-    const text = quizActiveText(question);
-
-    document.getElementById('quiz-verdict').innerHTML = session.lastCorrect
-        ? '<span class="quiz-verdict-correct">✅ Правильно</span>'
-        : `<span class="quiz-verdict-incorrect">❌ Неправильно</span> — ${escapeHtml(text.options[question.correct_index])}`;
+    const text = quizActiveText(quizCurrentQuestion());
+    const verdict = document.getElementById('quiz-verdict');
+    verdict.textContent = session.lastCorrect ? 'Correct' : 'Incorrect';
+    verdict.className = `verdict ${session.lastCorrect ? 'good' : 'bad'}`;
     document.getElementById('quiz-explanation').textContent = text.explanation;
 }
 
@@ -2876,22 +1987,22 @@ function renderQuizQuestion() {
     const session = state.quizSession;
     if (!session) return;
 
-    const question = session.questions[session.index];
     session.answered = false;
     session.lastCorrect = null;
 
-    const text = quizActiveText(question);
+    const text = quizActiveText(quizCurrentQuestion());
+    const total = session.questions.length;
 
-    document.getElementById('quiz-counter').textContent = `${session.index + 1} / ${session.questions.length}`;
+    setSessionProgress('quiz', `${session.index + 1} / ${total}`, session.index / total);
     document.getElementById('quiz-title').textContent = session.title;
     document.getElementById('quiz-question').textContent = text.question;
-
     document.getElementById('quiz-options').innerHTML = text.options.map((option, i) => `
-        <button class="option-btn" data-index="${i}" onclick="handleQuizOptionClick(${i})">${escapeHtml(option)}</button>
+        <button class="option-btn" onclick="handleQuizOptionClick(${i})">${escapeHtml(option)}</button>
     `).join('');
 
     document.getElementById('quiz-result-panel').classList.add('hidden');
     renderQuizLangToggle();
+    window.scrollTo(0, 0);
 }
 
 function handleQuizOptionClick(selectedIndex) {
@@ -2925,7 +2036,7 @@ function handleQuizOptionClick(selectedIndex) {
     renderQuizVerdict();
 
     const isLast = session.index === session.questions.length - 1;
-    document.getElementById('quiz-next-btn').textContent = isLast ? 'Результат' : 'Далее';
+    document.getElementById('quiz-next-btn').textContent = isLast ? 'Show result' : 'Next';
     document.getElementById('quiz-result-panel').classList.remove('hidden');
 }
 
@@ -2949,16 +2060,17 @@ async function finishQuiz() {
     const total = session.questions.length;
     const percent = Math.round(100 * session.correct / total);
 
+    setSessionProgress('quiz', `${total} / ${total}`, 1);
     document.getElementById('quiz-result-panel').classList.add('hidden');
-    document.getElementById('quiz-content').style.display = 'none';
-    document.getElementById('quiz-lang-toggle').classList.add('hidden');
+    document.getElementById('quiz-content').classList.add('hidden');
 
     const summary = document.getElementById('quiz-summary');
     summary.innerHTML = `
-        <div class="quiz-summary-score">${session.correct} / ${total}</div>
-        <div class="quiz-summary-percent">${percent}% правильных ответов</div>
-        <button class="btn btn-success btn-large" onclick="startQuiz('${session.quizId}')">Пройти снова</button>
-        <button class="btn btn-secondary btn-large" onclick="exitQuiz()">К списку квизов</button>
+        <div class="finish-mark">${icon('check').replace('class="icon"', 'class="icon" style="width:100%;height:100%"')}</div>
+        <div class="quiz-score">${session.correct} of ${total}</div>
+        <p class="muted">${percent}% correct answers</p>
+        <button class="btn btn-primary" onclick="startQuiz(${jsArg(session.quizId)})">Try again</button>
+        <button class="btn btn-soft" onclick="exitQuiz()">Back to quizzes</button>
     `;
     summary.classList.remove('hidden');
 
@@ -2969,93 +2081,133 @@ async function finishQuiz() {
         });
     } catch (error) {
         console.error('Error recording quiz result:', error);
+        notify('The result wasn’t saved', { isError: true });
     }
 }
 
 function exitQuiz() {
     state.quizSession = null;
-    document.getElementById('quiz-summary').classList.add('hidden');
     document.getElementById('quiz-result-panel').classList.add('hidden');
-    document.getElementById('quiz-lang-toggle').classList.add('hidden');
-    document.getElementById('quiz-content').style.display = 'block';
     showScreen('main-screen');
     loadQuizzes();
 }
 
 // ========== Screen Management ==========
 
+function icon(name) {
+    return `<svg class="icon"><use href="#i-${name}"/></svg>`;
+}
+
+function speakButton(text, language) {
+    return `<button class="icon-btn" onclick="event.stopPropagation(); playSpeech(${jsArg(text)}, '${language}', this)" aria-label="Pronounce">${icon('sound')}</button>`;
+}
+
+function emptyState(iconName, title, text) {
+    return `<div class="empty-state">${icon(iconName)}<b>${title}</b>${text}</div>`;
+}
+
+function plural(count, word) {
+    return count === 1 ? word : `${word}s`;
+}
+
+function setBusy(button, isBusy) {
+    button.classList.toggle('busy', isBusy);
+}
+
+let toastTimer = null;
+
+function notify(text, { isError = false, action = null, onAction = null } = {}) {
+    const toast = document.getElementById('toast');
+    toast.textContent = text;
+    toast.className = `toast ${isError ? 'error' : ''}`;
+    if (action) {
+        const button = document.createElement('button');
+        button.textContent = action;
+        button.onclick = () => {
+            toast.classList.add('hidden');
+            onAction();
+        };
+        toast.append(button);
+    }
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.add('hidden'), action || isError ? 5000 : 2800);
+}
+
+function confirmAction(text) {
+    return new Promise(resolve => {
+        if (tg?.isVersionAtLeast?.('6.2')) {
+            tg.showConfirm(text, resolve);
+        } else {
+            resolve(confirm(text));
+        }
+    });
+}
+
 function showScreen(screenId) {
     document.querySelectorAll('.screen').forEach(screen => {
-        screen.classList.remove('active');
+        screen.classList.toggle('active', screen.id === screenId);
     });
-    document.getElementById(screenId).classList.add('active');
+    window.scrollTo(0, 0);
+    syncNavigation();
 }
 
-function showLoading() {
-    showScreen('loading-screen');
+function isScreenActive(screenId) {
+    return document.getElementById(screenId).classList.contains('active');
 }
 
-function hideLoading() {
-    showScreen('main-screen');
-}
 
 function showMainScreen() {
-    showScreen('main-screen');
-    // Reset list practice mode
+    state.exerciseSession++;  // An exercise which is still loading must not open itself
     state.selectedListForPractice = null;
-    // Hide result panel
     document.getElementById('exercise-result-panel').classList.add('hidden');
-    // Restore standard exercise divs (in case anki was active)
-    document.getElementById('anki-content').classList.add('hidden');
-    ['exercise-question', 'exercise-sentence', 'exercise-sentence-clickable',
-     'exercise-translation', 'exercise-options'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.style.display = '';
-    });
-    // Clear matching exercise container
-    const matchingContainer = document.getElementById('matching-exercise-container');
-    if (matchingContainer) matchingContainer.innerHTML = '';
+    showScreen('main-screen');
+    loadWords();
+    loadStats();
 }
 
-function showExerciseScreen() {
-    showScreen('exercise-screen');
+
+const EXERCISE_VIEWS = ['exercise-loading', 'sentence-view', 'matching-view', 'anki-view'];
+
+function showExerciseView(viewId) {
+    EXERCISE_VIEWS.forEach(id => document.getElementById(id).classList.toggle('hidden', id !== viewId));
+    document.getElementById('exercise-result-panel').classList.add('hidden');
 }
 
 function showExerciseLoading() {
-    showScreen('exercise-screen');
-    document.getElementById('exercise-loading').classList.remove('hidden');
-    document.getElementById('exercise-content').style.display = 'none';
+    if (!isScreenActive('exercise-screen')) {
+        setSessionProgress('exercise', '');
+        showScreen('exercise-screen');
+    }
+    showExerciseView('exercise-loading');
+    return ++state.exerciseSession;
 }
 
-function hideExerciseLoading() {
-    document.getElementById('exercise-loading').classList.add('hidden');
-    document.getElementById('exercise-content').style.display = 'block';
+function setSessionProgress(name, text, share = null) {
+    const progress = document.getElementById(`${name}-progress`);
+    progress.style.visibility = share === null ? 'hidden' : '';
+    progress.firstElementChild.style.width = `${Math.round(100 * (share || 0))}%`;
+    document.getElementById(`${name}-counter`).textContent = text;
 }
+
 
 // ========== Tab Management ==========
 
 function switchTab(tabName) {
-    // Update tab buttons
     document.querySelectorAll('.tab').forEach(tab => {
-        tab.classList.remove('active');
+        tab.classList.toggle('active', tab.dataset.tab === tabName);
     });
-    document.querySelector(`.tab[data-tab="${tabName}"]`).classList.add('active');
-
-    // Update tab panels
     document.querySelectorAll('.tab-panel').forEach(panel => {
-        panel.classList.remove('active');
+        panel.classList.toggle('active', panel.id === `${tabName}-tab`);
     });
-    document.getElementById(`${tabName}-tab`).classList.add('active');
+    window.scrollTo(0, 0);
 
     // Stop polling when leaving the quiz tab
     if (tabName !== 'quiz') {
         stopQuizPolling();
     }
 
-    // Load data for the tab
-    if (tabName === 'learning') {
+    if (tabName === 'words') {
         loadWords();
-    } else if (tabName === 'learned') {
         loadLearnedWords();
     } else if (tabName === 'lists') {
         state.lists = getAllListNames();
@@ -3069,762 +2221,517 @@ function switchTab(tabName) {
 
 // ========== Modal Management ==========
 
-function showFetchWordsModal() {
-    console.log('showFetchWordsModal called');
-    const modal = document.getElementById('fetch-words-modal');
-    console.log('Modal element:', modal);
-    console.log('Modal classList before:', modal.classList.toString());
+function openModal(modalId) {
+    const modal = document.getElementById(modalId);
+    // The last opened one is above the others
+    document.body.append(modal);
     modal.classList.remove('hidden');
-    console.log('Modal classList after:', modal.classList.toString());
+    syncNavigation();
 }
 
-function hideFetchWordsModal() {
-    document.getElementById('fetch-words-modal').classList.add('hidden');
+function closeModal(modalId) {
+    document.getElementById(modalId).classList.add('hidden');
+    if (modalId === 'word-details-modal') state.detailsRequest++;
+    if (modalId === 'manage-list-modal') state.currentList = null;
+    syncNavigation();
 }
 
-function showExerciseTypeModal() {
-    // Check if practicing a list or all words
-    let wordsToCheck = state.learningWords;
-    if (state.selectedListForPractice) {
-        const listWords = getWordsByList(state.selectedListForPractice);
-        wordsToCheck = listWords.learning;
+function getTopModal() {
+    return Array.from(document.querySelectorAll('.modal:not(.hidden)')).pop();
+}
+
+// "Back" of Telegram closes a sheet first, then an exercise
+function goBack() {
+    const modal = getTopModal();
+    if (modal) {
+        closeModal(modal.id);
+    } else if (isScreenActive('exercise-screen')) {
+        showMainScreen();
+    } else if (isScreenActive('quiz-screen')) {
+        exitQuiz();
+    }
+}
+
+function syncNavigation() {
+    const hasModal = Boolean(getTopModal());
+    document.body.classList.toggle('locked', hasModal);
+    if (!tg?.isVersionAtLeast?.('6.1')) return;
+    if (hasModal || isScreenActive('exercise-screen') || isScreenActive('quiz-screen')) {
+        tg.BackButton.show();
+    } else {
+        tg.BackButton.hide();
+    }
+}
+
+
+function getPracticeWords() {
+    const words = state.selectedListForPractice
+        ? getWordsByList(state.selectedListForPractice).learning
+        : state.learningWords;
+    return state.selectedWordType ? words.filter(w => w.word_type === state.selectedWordType) : words;
+}
+
+function getPracticeMode() {
+    return document.querySelector('input[name="practice-mode"]:checked').value;
+}
+
+function renderPracticeOptions() {
+    const mode = getPracticeMode();
+    state.selectedWordType = document.querySelector('input[name="word-type"]:checked').value;
+
+    document.querySelectorAll('#practice-modal [data-mode]').forEach(el => {
+        el.classList.toggle('hidden', !el.dataset.mode.split(' ').includes(mode));
+    });
+    document.getElementById('sentence-verb-forms').classList.toggle('hidden', state.selectedWordType !== 'verb');
+    if (state.selectedWordType && state.selectedWordType !== 'verb') {
+        document.getElementById('card-verb-forms').classList.add('hidden');
     }
 
-    // Check if user has at least 10 words for matching exercise
-    const hasEnoughWords = wordsToCheck.length >= 10;
-
-    const startMatchingBtn = document.getElementById('start-matching-exercise-btn');
-    if (startMatchingBtn) {
-        startMatchingBtn.disabled = !hasEnoughWords;
-        startMatchingBtn.style.opacity = hasEnoughWords ? '1' : '0.5';
+    const count = getPracticeWords().length;
+    let problem = '';
+    if (count === 0) {
+        problem = 'No words to learn for this part of speech';
+    } else if (mode === 'matching' && count < 10) {
+        problem = `Pairs need 10 words, you have ${count}`;
     }
-
-    document.getElementById('exercise-type-modal').classList.remove('hidden');
+    const hint = document.getElementById('practice-hint');
+    hint.textContent = problem;
+    hint.classList.toggle('hidden', !problem);
+    document.getElementById('start-practice-btn').disabled = Boolean(problem);
 }
 
-function hideExerciseTypeModal() {
-    document.getElementById('exercise-type-modal').classList.add('hidden');
-    // Collapse all exercise panels
-    document.getElementById('sentence-context-settings').classList.add('hidden');
-    document.getElementById('sentence-context-arrow').textContent = '▼';
-    document.getElementById('matching-cards-settings').classList.add('hidden');
-    document.getElementById('matching-cards-arrow').textContent = '▼';
-    document.getElementById('anki-cards-settings').classList.add('hidden');
-    document.getElementById('anki-cards-arrow').textContent = '▼';
+function showPracticeModal(listName = null) {
+    state.selectedListForPractice = listName;
+    const nameEl = document.getElementById('practice-list-name');
+    nameEl.textContent = listName ? `List “${listName}”` : '';
+    nameEl.classList.toggle('hidden', !listName);
+    renderPracticeOptions();
+    openModal('practice-modal');
 }
+
+function startPractice() {
+    state.exerciseType = getPracticeMode();
+    state.exerciseCount = 0;
+    closeModal('practice-modal');
+    if (state.exerciseType === 'anki') {
+        startAnkiExercise();
+    } else {
+        nextExercise();
+    }
+}
+
+function nextExercise() {
+    if (state.exerciseType === 'matching') {
+        getMatchingExercise();
+    } else {
+        getExercise();
+    }
+}
+
 
 function showAddCustomWordModal() {
-    const modal = document.getElementById('add-custom-word-modal');
-    const input = document.getElementById('custom-word-input');
-    const errorEl = document.getElementById('add-word-error');
-    const loadingEl = document.getElementById('add-word-loading');
-
-    // Reset modal state
-    input.value = '';
-    errorEl.classList.add('hidden');
-    loadingEl.classList.add('hidden');
-    // Show modal
-    modal.classList.remove('hidden');
-
-    // Focus input
-    setTimeout(() => input.focus(), 100);
+    document.getElementById('custom-word-input').value = '';
+    document.getElementById('add-word-error').classList.add('hidden');
+    openModal('add-custom-word-modal');
+    document.getElementById('custom-word-input').focus();
 }
 
-function hideAddCustomWordModal() {
-    document.getElementById('add-custom-word-modal').classList.add('hidden');
-}
 
-function showCreateListModal() {
-    const modal = document.getElementById('create-list-modal');
+// The same sheet creates a list and renames the opened one
+function showListNameModal(listName = null) {
     const input = document.getElementById('list-name-input');
-
-    input.value = '';
-    modal.classList.remove('hidden');
-    setTimeout(() => input.focus(), 100);
+    document.getElementById('list-name-title').textContent = listName ? 'Rename list' : 'New list';
+    document.getElementById('list-name-confirm-btn').textContent = listName ? 'Save' : 'Create';
+    document.getElementById('list-name-error').classList.add('hidden');
+    input.value = listName || '';
+    state.renamedList = listName;
+    openModal('list-name-modal');
+    input.focus();
 }
 
-function hideCreateListModal() {
-    document.getElementById('create-list-modal').classList.add('hidden');
-}
 
-async function createListFromModal() {
-    const input = document.getElementById('list-name-input');
-    const listName = input.value.trim();
+async function saveListName() {
+    const name = document.getElementById('list-name-input').value.trim();
+    const button = document.getElementById('list-name-confirm-btn');
+    const errorEl = document.getElementById('list-name-error');
+    const oldName = state.renamedList;
+    if (button.classList.contains('busy')) return;
 
-    if (!listName) {
-        tg.showAlert('Please enter a list name');
-        return;
+    let error = '';
+    if (!name) {
+        error = 'Enter a name';
+    } else if (name !== oldName && state.lists.includes(name)) {
+        error = 'A list with this name already exists';
+    } else if (oldName && name !== oldName) {
+        // A list exists only in its words, so all of them have to be updated
+        const isEmpty = getListStats(oldName).total === 0;
+        setBusy(button, true);
+        if (!isEmpty && !await renameList(oldName, name)) error = 'Couldn’t rename the list';
+        setBusy(button, false);
     }
 
-    if (state.lists.includes(listName)) {
-        tg.showAlert('A list with this name already exists');
-        return;
+    errorEl.textContent = error;
+    errorEl.classList.toggle('hidden', !error);
+    if (error) return;
+
+    if (!state.lists.includes(name)) {
+        state.lists = [...state.lists.filter(x => x !== oldName), name].sort();
     }
-
-    // Just add to state - list will be created when first word is added
-    state.lists.push(listName);
-    state.lists.sort();
-
-    hideCreateListModal();
     renderLists();
-    tg.showAlert(`List "${listName}" created!`);
+    closeModal('list-name-modal');
+    openManageListModal(name);
 }
 
 function openManageListModal(listName) {
     state.currentList = listName;
-
-    const modal = document.getElementById('manage-list-modal');
-    modal.classList.remove('hidden');
-
+    document.getElementById('add-to-list-search').value = '';
     renderManageListModal(listName);
+    openModal('manage-list-modal');
 }
 
-function hideManageListModal() {
-    document.getElementById('manage-list-modal').classList.add('hidden');
-    state.currentList = null;
-}
 
 async function addWordToListUI(wordId, listName) {
-    const success = await addWordToList(wordId, listName);
-
-    if (success) {
-        // Refresh modal view
+    if (await addWordToList(wordId, listName)) {
         renderManageListModal(listName);
     } else {
-        tg.showAlert('Failed to add word to list');
+        notify('Couldn’t add the word to the list', { isError: true });
     }
 }
 
 async function removeWordFromListUI(wordId, listName) {
-    const success = await removeWordFromList(wordId, listName);
-
-    if (success) {
-        // Refresh modal view
+    if (await removeWordFromList(wordId, listName)) {
         renderManageListModal(listName);
-
-        // If list is now empty, remove it from state
-        const stats = getListStats(listName);
-        if (stats.total === 0) {
-            state.lists = state.lists.filter(l => l !== listName);
-            hideManageListModal();
-            renderLists();
-        }
     } else {
-        tg.showAlert('Failed to remove word from list');
+        notify('Couldn’t remove the word from the list', { isError: true });
     }
 }
 
-async function renameListUI() {
-    if (!state.currentList) return;
-
-    const newName = prompt(`Enter new name for list "${state.currentList}":`, state.currentList);
-
-    if (!newName || newName.trim() === '') {
-        return;
-    }
-
-    const trimmedName = newName.trim();
-
-    if (trimmedName === state.currentList) {
-        return;
-    }
-
-    if (state.lists.includes(trimmedName)) {
-        tg.showAlert('A list with this name already exists');
-        return;
-    }
-
-    const success = await renameList(state.currentList, trimmedName);
-
-    if (success) {
-        tg.showAlert(`List renamed to "${trimmedName}"`);
-        state.currentList = trimmedName;
-        hideManageListModal();
-        renderLists();
-    } else {
-        tg.showAlert('Failed to rename list');
-    }
-}
 
 async function deleteListUI() {
-    if (!state.currentList) return;
+    const listName = state.currentList;
+    if (!listName || !await confirmAction(`Delete the list “${listName}”? The words themselves will stay.`)) return;
 
-    const confirmed = confirm(`Are you sure you want to delete the list "${state.currentList}"? Words will not be deleted, only removed from this list.`);
-
-    if (!confirmed) return;
-
-    const success = await deleteList(state.currentList);
-
-    if (success) {
-        tg.showAlert('List deleted');
-        hideManageListModal();
-        renderLists();
+    if (await deleteList(listName)) {
+        closeModal('manage-list-modal');
+        notify('List deleted');
     } else {
-        tg.showAlert('Failed to delete list');
+        notify('Couldn’t delete the list', { isError: true });
     }
 }
 
 function practiceListUI() {
-    if (!state.currentList) return;
-
-    const stats = getListStats(state.currentList);
-
-    if (stats.total === 0) {
-        tg.showAlert('This list has no words');
-        return;
-    }
-
-    state.selectedListForPractice = state.currentList;
-    hideManageListModal();
-    showExerciseTypeModal();
+    const listName = state.currentList;
+    closeModal('manage-list-modal');
+    showPracticeModal(listName);
 }
 
 function showEditWordModal(wordId) {
-    // Find word in learning or learned
-    let word = state.learningWords.find(w => w.id === wordId);
-    if (!word) {
-        word = state.learnedWords.find(w => w.id === wordId);
-    }
-
+    const word = findWord(wordId);
     if (!word) {
         console.error('Word not found:', wordId);
         return;
     }
 
-    // Populate form
+    const type = word.word_type || '';
+    const types = { '': 'not set', ...WORD_TYPES };
+    // A type invented by the model must not be lost when something else is changed
+    if (!(type in types)) types[type] = type;
+
+    const select = document.getElementById('edit-word-type');
+    select.innerHTML = Object.entries(types).map(([value, title]) =>
+        `<option value="${escapeHtml(value)}">${escapeHtml(title)}</option>`
+    ).join('');
+    select.value = type;
     document.getElementById('edit-word-greek').value = word.greek;
     document.getElementById('edit-word-russian').value = word.russian;
-    document.getElementById('edit-word-type').value = word.word_type || '';
     document.getElementById('edit-word-error').classList.add('hidden');
+    document.getElementById('edit-word-modal').dataset.wordId = wordId;
 
-    // Store word ID in modal for later use
-    const modal = document.getElementById('edit-word-modal');
-    modal.dataset.wordId = wordId;
-    modal.classList.remove('hidden');
-
-    // Focus first input
-    setTimeout(() => document.getElementById('edit-word-greek').focus(), 100);
+    closeModal('word-details-modal');
+    openModal('edit-word-modal');
 }
 
-function hideEditWordModal() {
-    const modal = document.getElementById('edit-word-modal');
-    modal.classList.add('hidden');
-    delete modal.dataset.wordId;
-}
 
 async function saveEditedWord() {
-    const modal = document.getElementById('edit-word-modal');
-    const wordId = modal.dataset.wordId;
-
-    if (!wordId) {
-        console.error('No word ID in modal');
-        return;
-    }
-
+    const wordId = document.getElementById('edit-word-modal').dataset.wordId;
+    const button = document.getElementById('edit-word-save-btn');
+    const errorEl = document.getElementById('edit-word-error');
     const greek = document.getElementById('edit-word-greek').value.trim();
     const russian = document.getElementById('edit-word-russian').value.trim();
-    const wordType = document.getElementById('edit-word-type').value;
-    const errorEl = document.getElementById('edit-word-error');
+    if (button.classList.contains('busy')) return;
 
-    // Validate
+    errorEl.classList.add('hidden');
     if (!greek || !russian) {
-        errorEl.textContent = 'Both Greek and Russian fields are required';
+        errorEl.textContent = 'Enter both the word and its translation';
         errorEl.classList.remove('hidden');
         return;
     }
 
+    setBusy(button, true);
     try {
-        // Update word
-        const updates = {
-            greek: greek,
-            russian: russian,
-            word_type: wordType
-        };
-
-        await editWord(wordId, updates);
-
-        // Reload words
-        await loadWords();
-        await loadLearnedWords();
-
-        // Update lists if on lists tab
-        if (state.currentList) {
-            renderManageListModal(state.currentList);
-        }
-
-        hideEditWordModal();
-        tg.showAlert('Word updated successfully!');
+        await editWord(wordId, { greek, russian, word_type: document.getElementById('edit-word-type').value });
+        closeModal('edit-word-modal');
+        notify('Word saved');
+        await Promise.all([loadWords(), loadLearnedWords()]);
     } catch (error) {
         console.error('Error saving word:', error);
-        errorEl.textContent = error.message || 'Failed to save word';
+        errorEl.textContent = 'Couldn’t save the word';
         errorEl.classList.remove('hidden');
+    } finally {
+        setBusy(button, false);
     }
+}
+
+// ========== Initialization ==========
+
+function showStartError(title, text, details = '') {
+    document.getElementById('error-title').textContent = title;
+    document.getElementById('error-text').textContent = text;
+    document.getElementById('error-details').textContent = [
+        details,
+        `Telegram SDK: ${tg ? 'yes' : 'no'}`,
+        `initData: ${tg?.initData ? `yes, ${tg.initData.length} characters` : 'no'}`,
+        `Platform: ${tg?.platform || 'unknown'}, version ${tg?.version || 'unknown'}`,
+        `Browser: ${navigator.userAgent}`,
+        `Address: ${window.location.origin}${window.location.pathname}`
+    ].filter(Boolean).join('\n');
+    showScreen('error-screen');
+}
+
+async function initApp() {
+    showScreen('loading-screen');
+
+    try {
+        const response = await fetch('/greek/api/health');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+        console.error('API health check failed:', error);
+        showStartError('Can’t reach the server', 'Check your internet connection and try again', error.message);
+        return;
+    }
+
+    if (!tg?.initData) {
+        showStartError('Open the app from Telegram', 'Tap the “Greek Learning” button in the bot chat. The app doesn’t work from a direct link.');
+        return;
+    }
+
+    await Promise.all([
+        loadWords(),
+        loadLearnedWords(),
+        loadStats(),
+        loadSettings().catch(error => console.error('Failed to load settings:', error))
+    ]);
+    showScreen('main-screen');
 }
 
 // ========== Event Listeners ==========
 
-document.addEventListener('DOMContentLoaded', () => {
-    // Tab switching
-    document.querySelectorAll('.tab').forEach(tab => {
-        tab.addEventListener('click', () => {
-            switchTab(tab.dataset.tab);
-        });
-    });
+const TOPICS = [
+    ['', 'Any'], ['vacation', 'Vacation'], ['hospital', 'Hospital'], ['home', 'Home'], ['family', 'Family'], ['work', 'Work'],
+    ['school', 'School'], ['food', 'Food'], ['shopping', 'Shopping'], ['travel', 'Travel'], ['nature', 'Nature'],
+    ['sports', 'Sports'], ['friends', 'Friends'], ['weather', 'Weather'], ['city', 'City'], ['health issues', 'Health'],
+    ['public transport', 'Transport'], ['police station', 'Police'], ['theatre, ballet, cinema, library', 'Culture'],
+    ['tourist office', 'Tourism']
+];
 
-    // Quiz: new quiz button - use event delegation to handle dynamic content
-    document.addEventListener('click', (e) => {
-        if (e.target.id === 'new-quiz-btn' || e.target.closest('#new-quiz-btn')) {
-            e.preventDefault();
-            e.stopPropagation();
-            showCreateQuizModal();
-        }
-    });
-
-    // Quiz: create quiz modal
-    document.getElementById('quiz-content-input').addEventListener('input', updateQuizCharCounter);
-    document.getElementById('create-quiz-confirm-btn').addEventListener('click', createQuiz);
-    document.getElementById('create-quiz-cancel-btn').addEventListener('click', hideCreateQuizModal);
-
-    // Quiz: session screen
-    document.getElementById('quiz-next-btn').addEventListener('click', nextQuizQuestion);
-    document.getElementById('exit-quiz-btn').addEventListener('click', exitQuiz);
-    document.getElementById('quiz-lang-toggle').addEventListener('click', toggleQuizLanguage);
-
-    // Fetch words button - use event delegation to handle dynamic content
-    document.addEventListener('click', (e) => {
-        if (e.target.id === 'fetch-words-btn' || e.target.closest('#fetch-words-btn')) {
-            console.log('Fetch words button clicked!');
-            e.preventDefault();
-            e.stopPropagation();
-            showFetchWordsModal();
-        }
-    });
-
-    // Fetch words modal
-    document.getElementById('fetch-confirm-btn').addEventListener('click', async () => {
-        const count = parseInt(document.getElementById('fetch-count-input').value);
-        if (count >= 1 && count <= 600) {
-            hideFetchWordsModal();
-            await fetchNewWords(count);
-        }
-    });
-
-    document.getElementById('fetch-cancel-btn').addEventListener('click', hideFetchWordsModal);
-
-    // Add custom word button - use event delegation
-    document.addEventListener('click', (e) => {
-        if (e.target.id === 'add-custom-word-btn' || e.target.closest('#add-custom-word-btn')) {
-            console.log('Add custom word button clicked!');
-            e.preventDefault();
-            e.stopPropagation();
-            showAddCustomWordModal();
-        }
-    });
-
-    // Add custom word modal
-    document.getElementById('add-custom-word-confirm-btn').addEventListener('click', async () => {
-        const wordText = document.getElementById('custom-word-input').value.trim();
-        if (wordText) {
-            await addCustomWord(wordText);
-        }
-    });
-
-    document.getElementById('add-custom-word-cancel-btn').addEventListener('click', hideAddCustomWordModal);
-
-    // Allow Enter key to submit
-    document.getElementById('custom-word-input').addEventListener('keypress', async (e) => {
-        if (e.key === 'Enter') {
-            const wordText = e.target.value.trim();
-            if (wordText) {
-                await addCustomWord(wordText);
-            }
-        }
-    });
-
-    // Close modals when clicking outside
-    document.getElementById('fetch-words-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'fetch-words-modal') {
-            hideFetchWordsModal();
-        }
-    });
-
-    document.getElementById('exercise-type-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'exercise-type-modal') {
-            hideExerciseTypeModal();
-        }
-    });
-
-    document.getElementById('word-details-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'word-details-modal') {
-            hideWordDetailsModal();
-        }
-    });
-
-    document.getElementById('word-details-close').addEventListener('click', hideWordDetailsModal);
-
-    document.getElementById('add-custom-word-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'add-custom-word-modal') {
-            hideAddCustomWordModal();
-        }
-    });
-
-    // Word type filter dropdown
-    const wordTypeSelect = document.getElementById('word-type-select');
-    if (wordTypeSelect) {
-        wordTypeSelect.addEventListener('change', () => {
-            updateSelectedWordType();
-        });
-    }
-
-    // Search inputs
-    const learningSearchInput = document.getElementById('learning-search-input');
-    if (learningSearchInput) {
-        learningSearchInput.addEventListener('input', (e) => {
-            state.searchQueries.learning = e.target.value;
-            renderLearningWords();
-        });
-    }
-
-    const learnedSearchInput = document.getElementById('learned-search-input');
-    if (learnedSearchInput) {
-        learnedSearchInput.addEventListener('input', (e) => {
-            state.searchQueries.learned = e.target.value;
-            renderLearnedWords();
-        });
-    }
-
-    // Lists management
-    document.getElementById('create-list-btn').addEventListener('click', showCreateListModal);
-
-    document.getElementById('create-list-cancel-btn').addEventListener('click', hideCreateListModal);
-
-    document.getElementById('create-list-confirm-btn').addEventListener('click', createListFromModal);
-
-    document.getElementById('list-name-input').addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') {
-            createListFromModal();
-        }
-    });
-
-    document.getElementById('manage-list-close').addEventListener('click', hideManageListModal);
-
-    document.getElementById('manage-list-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'manage-list-modal') {
-            hideManageListModal();
-        }
-    });
-
-    document.getElementById('rename-list-btn').addEventListener('click', renameListUI);
-
-    document.getElementById('delete-list-btn').addEventListener('click', deleteListUI);
-
-    document.getElementById('practice-list-btn').addEventListener('click', practiceListUI);
-
-    document.getElementById('create-list-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'create-list-modal') {
-            hideCreateListModal();
-        }
-    });
-
-    const addToListSearch = document.getElementById('add-to-list-search');
-    if (addToListSearch) {
-        addToListSearch.addEventListener('input', (e) => {
-            if (state.currentList) {
-                renderAvailableWordsForList(state.currentList, e.target.value);
-            }
-        });
-    }
-
-    // Edit word modal
-    document.getElementById('edit-word-cancel-btn').addEventListener('click', hideEditWordModal);
-
-    document.getElementById('edit-word-save-btn').addEventListener('click', saveEditedWord);
-
-    document.getElementById('edit-word-modal').addEventListener('click', (e) => {
-        if (e.target.id === 'edit-word-modal') {
-            hideEditWordModal();
-        }
-    });
-
-    // Allow Enter to save in edit modal
-    ['edit-word-greek', 'edit-word-russian'].forEach(inputId => {
-        document.getElementById(inputId).addEventListener('keypress', (e) => {
-            if (e.key === 'Enter') {
-                saveEditedWord();
-            }
-        });
-    });
-
-    // Exercise type modal - Sentence Context toggle
-    document.getElementById('sentence-context-toggle').addEventListener('click', () => {
-        const settings = document.getElementById('sentence-context-settings');
-        const arrow = document.getElementById('sentence-context-arrow');
-        const isHidden = settings.classList.contains('hidden');
-        if (isHidden) {
-            settings.classList.remove('hidden');
-            arrow.textContent = '▲';
-        } else {
-            settings.classList.add('hidden');
-            arrow.textContent = '▼';
-        }
-    });
-
-    // Start sentence exercise button
-    document.getElementById('start-sentence-exercise-btn').addEventListener('click', () => {
-        // Collapse panel and reset arrow
-        document.getElementById('sentence-context-settings').classList.add('hidden');
-        document.getElementById('sentence-context-arrow').textContent = '▼';
-        hideExerciseTypeModal();
-        state.exerciseCount = 0;
-        state.exerciseType = 'sentence_context';
-        getExercise();
-    });
-
-    // Topic chip selection (sentence exercise)
-    document.getElementById('topic-chips').addEventListener('click', (e) => {
-        const chip = e.target.closest('.topic-chip');
-        if (!chip) return;
-        document.querySelectorAll('#topic-chips .topic-chip').forEach(c => c.classList.remove('active'));
-        chip.classList.add('active');
-        state.sentenceTopic = chip.dataset.topic;
-        const customInput = document.getElementById('custom-topic-input');
-        customInput.value = '';
-        customInput.classList.remove('active');
-    });
-
-    // Custom topic input (sentence exercise)
-    document.getElementById('custom-topic-input').addEventListener('input', (e) => {
-        const val = e.target.value.trim();
-        document.querySelectorAll('#topic-chips .topic-chip').forEach(c => c.classList.remove('active'));
-        if (val) {
-            e.target.classList.add('active');
-            state.sentenceTopic = val;
-        } else {
-            e.target.classList.remove('active');
-            state.sentenceTopic = '';
-            document.querySelector('#topic-chips .topic-chip[data-topic=""]').classList.add('active');
-        }
-    });
-
-    // Topic chip selection (fetch words modal)
-    document.getElementById('fetch-topic-chips').addEventListener('click', (e) => {
-        const chip = e.target.closest('.topic-chip');
-        if (!chip) return;
-        document.querySelectorAll('#fetch-topic-chips .topic-chip').forEach(c => c.classList.remove('active'));
-        chip.classList.add('active');
-        state.fetchWordsTopic = chip.dataset.topic;
-    });
-
-
-    // Matching Cards panel toggle
-    document.getElementById('matching-cards-toggle').addEventListener('click', () => {
-        const settings = document.getElementById('matching-cards-settings');
-        const arrow = document.getElementById('matching-cards-arrow');
-        const isHidden = settings.classList.contains('hidden');
-        settings.classList.toggle('hidden', !isHidden);
-        arrow.textContent = isHidden ? '▲' : '▼';
-    });
-
-    // Start Matching Exercise
-    document.getElementById('start-matching-exercise-btn').addEventListener('click', () => {
-        hideExerciseTypeModal();
-        state.exerciseCount = 0;
-        state.exerciseType = 'matching_cards';
-        getMatchingExercise();
-    });
-
-    // Anki Cards panel toggle
-    document.getElementById('anki-cards-toggle').addEventListener('click', () => {
-        const settings = document.getElementById('anki-cards-settings');
-        const arrow = document.getElementById('anki-cards-arrow');
-        const isHidden = settings.classList.contains('hidden');
-        settings.classList.toggle('hidden', !isHidden);
-        arrow.textContent = isHidden ? '▲' : '▼';
-    });
-
-    // Start Anki Exercise
-    document.getElementById('start-anki-exercise-btn').addEventListener('click', () => {
-        hideExerciseTypeModal();
-        startAnkiExercise();
-    });
-
-    document.getElementById('exercise-type-cancel-btn').addEventListener('click', hideExerciseTypeModal);
-
-    // Practice button - use event delegation
-    document.addEventListener('click', (e) => {
-        if (e.target.id === 'practice-btn' || e.target.closest('#practice-btn')) {
-            if (state.learningWords.length > 0) {
-                e.preventDefault();
-                e.stopPropagation();
-                // Reset list practice mode when practicing from main screen
-                state.selectedListForPractice = null;
-                showExerciseTypeModal();
-            }
-        }
-    });
-
-    // Exercise screen buttons
-    document.getElementById('exit-exercise-btn').addEventListener('click', showMainScreen);
-
-    // Result panel buttons (new fixed bottom panel)
-    document.getElementById('result-next-btn').addEventListener('click', () => {
-        if (state.exerciseType === 'matching_cards') {
-            getMatchingExercise();
-        } else {
-            getExercise();
-        }
-    });
-
-    document.getElementById('result-mark-learned-btn').addEventListener('click', async () => {
-        await markWordAsLearned(state.currentExercise.word_id);
-
-        if (state.learningWords.length > 0) {
-            getExercise();
-        } else {
-            tg.showAlert('Все слова изучены! 🎉');
-            showMainScreen();
-        }
-    });
-
-    // Initialize app
-    initApp();
-});
-
-// ========== Initialization ==========
-
-async function initApp() {
-    console.log('=== Initializing Greek Learning App ===');
-
-    // Create debug info panel
-    let debugInfo = `
-        <div style="background: #f0f0f0; padding: 10px; margin: 10px; border-radius: 5px; font-size: 12px; text-align: left;">
-            <strong>Debug Info:</strong><br>
-            Telegram: ${window.Telegram ? '✓' : '✗'}<br>
-            WebApp: ${tg ? '✓' : '✗'}<br>
-            initData: ${tg?.initData ? '✓ (length: ' + tg.initData.length + ')' : '✗'}<br>
-            Platform: ${tg?.platform || 'unknown'}<br>
-            Version: ${tg?.version || 'unknown'}<br>
-            User Agent: ${navigator.userAgent.substring(0, 50)}...<br>
-            Current URL: ${window.location.href}<br>
-        </div>
+function setupTopics(containerId, onChange) {
+    const container = document.getElementById(containerId);
+    container.innerHTML = `
+        <div class="chips">${TOPICS.map(([value, title]) => `
+            <button type="button" class="chip" data-topic="${escapeHtml(value)}">${title}</button>
+        `).join('')}</div>
+        <input type="text" class="input" placeholder="Or your own topic" autocomplete="off">
     `;
+    const input = container.querySelector('input');
+    const select = (topic) => {
+        container.querySelectorAll('.chip').forEach(chip => {
+            chip.classList.toggle('active', chip.dataset.topic === topic);
+        });
+        onChange(topic);
+    };
 
-    showLoading();
+    container.addEventListener('click', (e) => {
+        const chip = e.target.closest('.chip');
+        if (!chip) return;
+        input.value = '';
+        select(chip.dataset.topic);
+    });
+    input.addEventListener('input', () => select(input.value.trim()));
+    select('');
+}
 
-    // Check API health first
+// Without it the app would ask the same questions before every training
+const PRACTICE_STORAGE_KEY = 'greek_practice';
+
+function savePracticeOptions() {
+    const checked = Array.from(document.querySelectorAll('#practice-modal input:checked')).map(el => [el.name, el.value]);
     try {
-        console.log('Checking API health...');
-        const healthResponse = await fetch('/greek/api/health');
-        const health = await healthResponse.json();
-        console.log('API Health:', health);
-        debugInfo += `<div style="background: #e0ffe0; padding: 10px; margin: 10px; border-radius: 5px; font-size: 12px;">API Health: ✓</div>`;
+        localStorage.setItem(PRACTICE_STORAGE_KEY, JSON.stringify(checked));
     } catch (error) {
-        console.error('API health check failed:', error);
-        hideLoading();
-        document.getElementById('main-screen').innerHTML = `
-            ${debugInfo}
-            <div class="empty-state">
-                <div class="empty-state-icon">🔌</div>
-                <div class="empty-state-text">
-                    Cannot connect to API server.<br>
-                    Error: ${error.message}
-                </div>
-                <button onclick="initApp()" class="btn btn-primary mt-20">Retry</button>
-            </div>
-        `;
-        return;
-    }
-
-    // Check if Telegram WebApp is available
-    if (!tg || !tg.initData) {
-        console.error('Telegram WebApp not available or initData missing');
-        console.error('tg:', tg);
-        console.error('tg?.initData:', tg?.initData);
-        console.error('window.Telegram:', window.Telegram);
-
-        hideLoading();
-
-        // Show detailed diagnostic info
-        let diagnosticInfo = '';
-        if (!window.Telegram) {
-            diagnosticInfo = 'Telegram object not found - SDK script may not have loaded';
-        } else if (!tg) {
-            diagnosticInfo = 'Telegram.WebApp not initialized';
-        } else if (!tg.initData) {
-            diagnosticInfo = 'initData is empty - app may not have been opened from Telegram bot button';
-        }
-
-        document.getElementById('main-screen').innerHTML = `
-            ${debugInfo}
-            <div class="empty-state" style="margin-top: 20px;">
-                <div class="empty-state-icon">⚠️</div>
-                <div class="empty-state-text">
-                    <strong>This app must be opened from Telegram.</strong><br><br>
-                    Problem: <span style="color: red;">${diagnosticInfo}</span><br><br>
-                    <small>Please open this app using the button in the Telegram bot, not by typing the URL directly.</small>
-                </div>
-                <button onclick="initApp()" class="btn btn-primary mt-20">Retry</button>
-            </div>
-        `;
-        return;
-    }
-
-    try {
-        console.log('Loading initial data...');
-        await Promise.all([
-            loadWords().catch(e => {
-                console.error('Failed to load words:', e);
-                return null;
-            }),
-            loadLearnedWords().catch(e => {
-                console.error('Failed to load learned words:', e);
-                return null;
-            }),
-            loadStats().catch(e => {
-                console.error('Failed to load stats:', e);
-                return null;
-            })
-        ]);
-
-        console.log('App initialized successfully');
-        hideLoading();
-
-    } catch (error) {
-        console.error('Error initializing app:', error);
-        hideLoading();
-
-        // Show error message in UI
-        document.getElementById('main-screen').innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-icon">❌</div>
-                <div class="empty-state-text">
-                    Failed to load app: ${error.message}<br>
-                    Please check console for details.
-                </div>
-                <button onclick="initApp()" class="btn btn-primary mt-20">Retry</button>
-            </div>
-        `;
-
-        if (tg?.showAlert) {
-            tg.showAlert('Failed to initialize app: ' + error.message);
-        }
+        console.warn('Practice options are not saved', error);
     }
 }
 
-// Make initApp available globally for retry button
-window.initApp = initApp;
+function restorePracticeOptions() {
+    try {
+        const checked = JSON.parse(localStorage.getItem(PRACTICE_STORAGE_KEY));
+        if (!Array.isArray(checked)) return;
+        const keys = new Set(checked.map(([name, value]) => `${name}=${value}`));
+        document.querySelectorAll('#practice-modal input[type="checkbox"], #practice-modal input[type="radio"]').forEach(el => {
+            // A radio group must not be left without a choice
+            if (el.type === 'checkbox') el.checked = keys.has(`${el.name}=${el.value}`);
+            else if (keys.has(`${el.name}=${el.value}`)) el.checked = true;
+        });
+    } catch (error) {
+        console.warn('Practice options are not restored', error);
+    }
+}
 
-// Make functions available globally
-window.deleteWord = deleteWord;
-window.markWordAsLearned = markWordAsLearned;
-window.moveToLearning = moveToLearning;
-window.handleOptionClick = handleOptionClick;
-window.openManageListModal = openManageListModal;
-window.addWordToListUI = addWordToListUI;
-window.removeWordFromListUI = removeWordFromListUI;
-window.showEditWordModal = showEditWordModal;
-window.playSpeech = playSpeech;
-window.startQuiz = startQuiz;
-window.deleteQuiz = deleteQuiz;
-window.handleQuizOptionClick = handleQuizOptionClick;
-window.exitQuiz = exitQuiz;
+function applyTheme() {
+    document.documentElement.dataset.theme = tg?.colorScheme || 'light';
+}
+
+function setupTelegram() {
+    applyTheme();
+    if (!tg) return;
+    tg.ready();
+    tg.expand();
+    tg.onEvent?.('themeChanged', applyTheme);
+    if (tg.isVersionAtLeast?.('6.1')) {
+        tg.setHeaderColor('secondary_bg_color');
+        tg.setBackgroundColor('secondary_bg_color');
+        tg.BackButton.onClick(goBack);
+    }
+    // Scrolling a sheet down must not collapse the app
+    if (tg.isVersionAtLeast?.('7.7')) tg.disableVerticalSwipes();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const on = (id, event, handler) => document.getElementById(id).addEventListener(event, handler);
+    const onEnter = (id, handler) => on(id, 'keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) handler();
+    });
+
+    setupTelegram();
+
+    document.querySelectorAll('.tab').forEach(tab => {
+        tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+    });
+
+    // Sheets
+    document.querySelectorAll('.modal').forEach(modal => {
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal || e.target.closest('[data-close]')) closeModal(modal.id);
+        });
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') goBack();
+        // Rows are not buttons, because they have buttons inside
+        if (e.key === 'Enter' && e.target.matches('[role="button"]')) e.target.click();
+    });
+
+    // Words
+    on('level-select', 'change', (e) => saveLevel(e.target.value));
+    on('language-select', 'change', (e) => saveLanguage(e.target.value));
+    on('practice-btn', 'click', () => showPracticeModal());
+    on('fetch-words-btn', 'click', () => openModal('fetch-words-modal'));
+    on('add-custom-word-btn', 'click', showAddCustomWordModal);
+    on('words-search-input', 'input', (e) => {
+        state.wordsQuery = e.target.value;
+        renderWords(true);
+    });
+    on('words-view', 'click', (e) => {
+        const button = e.target.closest('button');
+        if (!button) return;
+        state.wordsView = button.dataset.view;
+        renderWords(true);
+    });
+    on('words-type-chips', 'click', (e) => {
+        const chip = e.target.closest('.chip');
+        if (!chip) return;
+        const scroll = e.currentTarget.scrollLeft;
+        state.wordsTypeFilter = chip.dataset.type;
+        renderWords(true);
+        document.getElementById('words-type-chips').scrollLeft = scroll;
+    });
+
+    // Fetch words
+    const countInput = document.getElementById('fetch-count-input');
+    const syncCount = () => document.querySelectorAll('#fetch-count-chips .chip').forEach(chip => {
+        chip.classList.toggle('active', chip.dataset.count === countInput.value);
+    });
+    on('fetch-count-chips', 'click', (e) => {
+        const chip = e.target.closest('.chip');
+        if (!chip) return;
+        countInput.value = chip.dataset.count;
+        syncCount();
+    });
+    countInput.addEventListener('input', syncCount);
+    setupTopics('fetch-topics', topic => { state.fetchWordsTopic = topic; });
+    on('fetch-confirm-btn', 'click', () => {
+        const count = parseInt(countInput.value);
+        if (count >= 1 && count <= 600) {
+            fetchNewWords(count);
+        } else {
+            notify('Enter a number from 1 to 600', { isError: true });
+        }
+    });
+
+    // Add and edit a word
+    const submitWord = () => {
+        const text = document.getElementById('custom-word-input').value.trim();
+        if (text) addCustomWord(text);
+    };
+    on('add-custom-word-confirm-btn', 'click', submitWord);
+    onEnter('custom-word-input', submitWord);
+    on('edit-word-save-btn', 'click', saveEditedWord);
+    onEnter('edit-word-greek', saveEditedWord);
+    onEnter('edit-word-russian', saveEditedWord);
+
+    // Lists
+    on('create-list-btn', 'click', () => showListNameModal());
+    on('list-name-confirm-btn', 'click', saveListName);
+    onEnter('list-name-input', saveListName);
+    on('rename-list-btn', 'click', () => {
+        const listName = state.currentList;
+        closeModal('manage-list-modal');
+        showListNameModal(listName);
+    });
+    on('delete-list-btn', 'click', deleteListUI);
+    on('practice-list-btn', 'click', practiceListUI);
+    on('add-to-list-search', 'input', () => renderAvailableWordsForList(state.currentList));
+
+    // Practice
+    setupTopics('sentence-topics', topic => { state.sentenceTopic = topic; });
+    restorePracticeOptions();
+    on('practice-modal', 'change', () => {
+        renderPracticeOptions();
+        savePracticeOptions();
+    });
+    on('start-practice-btn', 'click', startPractice);
+    on('exit-exercise-btn', 'click', showMainScreen);
+    on('result-next-btn', 'click', nextExercise);
+    on('result-mark-learned-btn', 'click', async (e) => {
+        setBusy(e.target, true);
+        await markWordAsLearned(state.currentExercise.word_id);
+        setBusy(e.target, false);
+        if (!isScreenActive('exercise-screen')) return;
+
+        if (getPracticeWords().length > 0) {
+            nextExercise();
+        } else {
+            showMainScreen();
+            notify('All words for this practice are learned');
+        }
+    });
+
+    // Quizzes
+    on('new-quiz-btn', 'click', showCreateQuizModal);
+    on('quiz-content-input', 'input', updateQuizCharCounter);
+    on('create-quiz-confirm-btn', 'click', createQuiz);
+    on('quiz-next-btn', 'click', nextQuizQuestion);
+    on('exit-quiz-btn', 'click', exitQuiz);
+    on('quiz-lang-toggle', 'click', toggleQuizLanguage);
+
+    initApp();
+});

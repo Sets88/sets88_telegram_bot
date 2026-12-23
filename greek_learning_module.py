@@ -48,77 +48,19 @@ async def start_greek(botnav: TeleBotNav, message: Message) -> None:
 
 # ========== Web App Server & API ==========
 
-import hmac
-import hashlib
-import json
 import random
 import asyncio
-from urllib.parse import parse_qs, unquote
 from aiohttp import web
 import os
 
+from lib.languages import STUDY_LANGUAGES
+from lib.user_settings import GREEK_LEVELS, get_settings, set_setting
+from lib.webapp_auth import is_user_allowed, validate_init_data
 from lib.quiz import QuizManager, MAX_SOURCE_CHARS, SESSION_SIZE, DEFAULT_LANGUAGE
 
 
 # Strong references to background quiz-generation tasks so they are not garbage collected
 _BACKGROUND_TASKS: set = set()
-
-
-def validate_telegram_init_data(init_data: str, bot_token: str) -> dict | None:
-    """
-    Validate Telegram WebApp initData using HMAC-SHA256
-    Returns user data if valid, None otherwise
-    """
-    try:
-        # Parse query string
-        parsed = parse_qs(init_data)
-
-        # Get hash from params
-        if 'hash' not in parsed:
-            logger.error("No hash in initData")
-            return None
-
-        received_hash = parsed['hash'][0]
-
-        # Build data_check_string (all params except hash, sorted alphabetically)
-        data_check_pairs = []
-        for key in sorted(parsed.keys()):
-            if key == 'hash':
-                continue
-            value = parsed[key][0]
-            data_check_pairs.append(f"{key}={value}")
-
-        data_check_string = '\n'.join(data_check_pairs)
-
-        # Compute secret key: HMAC_SHA256(bot_token, "WebAppData")
-        secret_key = hmac.new(
-            b"WebAppData",
-            bot_token.encode(),
-            hashlib.sha256
-        ).digest()
-
-        # Compute expected hash: HMAC_SHA256(data_check_string, secret_key)
-        expected_hash = hmac.new(
-            secret_key,
-            data_check_string.encode(),
-            hashlib.sha256
-        ).hexdigest()
-
-        # Compare hashes
-        if expected_hash != received_hash:
-            logger.error(f"Hash mismatch: expected {expected_hash}, got {received_hash}")
-            return None
-
-        # Extract and return user data
-        if 'user' in parsed:
-            user_data = json.loads(unquote(parsed['user'][0]))
-            return user_data
-
-        return None
-
-    except Exception as exc:
-        logger.exception(f"Error validating Telegram initData: {exc}")
-        return None
 
 
 class GreekWebApp:
@@ -154,9 +96,12 @@ class GreekWebApp:
         self.app.router.add_get('/greek/api/word-details/{word_id}', self.get_word_details)
         self.app.router.add_get('/greek/api/word-forms-cached/{word_id}', self.get_word_forms_cached)
         self.app.router.add_post('/greek/api/word-forms', self.get_word_forms_by_text)
-        self.app.router.add_post('/greek/api/translate-russian', self.translate_russian_to_greek)
+        self.app.router.add_post('/greek/api/translate', self.translate_to_greek)
         self.app.router.add_post('/greek/api/speak', self.generate_speech)
         self.app.router.add_post('/greek/api/anki-rate', self.rate_anki_card)
+
+        self.app.router.add_get('/greek/api/settings', self.get_user_settings)
+        self.app.router.add_post('/greek/api/settings', self.update_user_settings)
 
         # Quiz endpoints
         self.app.router.add_get('/greek/api/quizzes', self.list_quizzes)
@@ -179,14 +124,17 @@ class GreekWebApp:
             return None
 
         logger.info(f"Validating initData (length: {len(init_data)})")
-        user = validate_telegram_init_data(init_data, config.TELEGRAM_TOKEN)
+        user = validate_init_data(init_data)
 
         if user:
-            user_id = user.get('id')
+            user_id = user['id']
+            if not is_user_allowed(user_id):
+                logger.error(f"Forbidden user {user_id}")
+                return None
             user_display_name = get_user_display_name(user_id)
             logger.info(f"Authentication successful for user {user_display_name} ({user_id})")
         else:
-            logger.error("Authentication failed: invalid signature")
+            logger.error("Authentication failed: invalid or expired initData")
 
         return user
 
@@ -388,9 +336,9 @@ class GreekWebApp:
             # Get word for explanation
             word = await manager.get_word_by_id(word_id)
             if word:
-                explanation = f"{'Правильно' if is_correct else 'Неправильно'}! {word.greek} означает '{word.russian}'"
+                explanation = f"{'Correct' if is_correct else 'Incorrect'}! {word.greek} means '{word.russian}'"
             else:
-                explanation = "Правильно!" if is_correct else "Неправильно!"
+                explanation = "Correct!" if is_correct else "Incorrect!"
 
             return web.json_response({
                 'correct': is_correct,
@@ -720,23 +668,21 @@ class GreekWebApp:
             logger.exception(f"Error getting word forms by text: {exc}")
             return web.json_response({'error': 'Internal server error'}, status=500)
 
-    async def translate_russian_to_greek(self, request: web.Request) -> web.Response:
-        """POST /api/greek/translate-russian - Translate Russian word to Greek"""
+    async def translate_to_greek(self, request: web.Request) -> web.Response:
+        """POST /greek/api/translate - Translate a word of the user's language to Greek"""
         user = await self._authenticate(request)
         if not user:
             return web.json_response({'error': 'Unauthorized'}, status=401)
 
         try:
             data = await request.json()
-            russian_word = data.get('russian')
+            text = data.get('text')
 
-            if not russian_word:
-                return web.json_response({'error': 'Missing russian word'}, status=400)
+            if not text:
+                return web.json_response({'error': 'Missing text'}, status=400)
 
             manager = GreekLearningManager(user['id'])
-
-            # Translate Russian to Greek using OpenAI
-            translation = await manager.translate_russian_to_greek(russian_word)
+            translation = await manager.translate_to_greek(text)
 
             if not translation:
                 return web.json_response({'error': 'Translation failed'}, status=500)
@@ -744,7 +690,7 @@ class GreekWebApp:
             return web.json_response(translation)
 
         except Exception as exc:
-            logger.exception(f"Error translating Russian to Greek: {exc}")
+            logger.exception(f"Error translating to Greek: {exc}")
             return web.json_response({'error': 'Internal server error'}, status=500)
 
     async def add_custom_word(self, request: web.Request) -> web.Response:
@@ -862,6 +808,49 @@ class GreekWebApp:
         except Exception as exc:
             logger.exception(f"Error rating anki card: {exc}")
             return web.json_response({'error': 'Internal server error'}, status=500)
+
+    # ========== Settings Endpoints ==========
+
+    @staticmethod
+    def _get_settings_data(user_id: int) -> dict:
+        settings = get_settings(user_id)
+        return {
+            'level': settings['greek_level'],
+            'levels': GREEK_LEVELS,
+            'language': settings['greek_language'],
+            'languages': STUDY_LANGUAGES
+        }
+
+    async def get_user_settings(self, request: web.Request) -> web.Response:
+        """GET /greek/api/settings - Language level of the user and the language Greek is learned from"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+
+        return web.json_response(self._get_settings_data(user['id']))
+
+    async def update_user_settings(self, request: web.Request) -> web.Response:
+        """POST /greek/api/settings - Set 'level' and/or 'language', words and sentences are generated for them"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not data.keys() & {'level', 'language'}:
+            return web.json_response({'error': 'Invalid params'}, status=400)
+
+        if 'level' in data and data['level'] not in GREEK_LEVELS:
+            return web.json_response({'error': 'Unknown level'}, status=400)
+        if 'language' in data and data['language'] not in list(STUDY_LANGUAGES):
+            return web.json_response({'error': 'Unknown language'}, status=400)
+
+        for key in ('level', 'language'):
+            if key in data:
+                set_setting(user['id'], f'greek_{key}', data[key])
+        return web.json_response(self._get_settings_data(user['id']))
 
     # ========== Quiz Endpoints ==========
 

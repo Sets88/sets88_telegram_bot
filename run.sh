@@ -1,4 +1,4 @@
-touch log.txt
+mkdir -p logs
 docker stop mcp_fetch_node
 docker stop gptchat_bot
 
@@ -28,15 +28,17 @@ docker run -d \
     -v $(pwd)/greek_quizzes:/app/greek_quizzes \
     -v $(pwd)/webapp/apps:/app/webapp/apps \
     -v $(pwd)/memory:/app/memory \
+    -v $(pwd)/user_settings:/app/user_settings \
     -v $(pwd)/config.json:/app/config.json \
-    -v $(pwd)/log.txt:/app/log.txt \
+    -v $(pwd)/logs:/app/logs \
     -p 8180:8180 \
     gptchat_bot
 
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/memory
+docker exec -u 0 gptchat_bot chown 1000:1000 /app/user_settings
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/conv
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/uploads
-docker exec -u 0 gptchat_bot chown 1000:1000 /app/log.txt
+docker exec -u 0 gptchat_bot chown -R 1000:1000 /app/logs
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/schedules
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_words
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_learned

@@ -1,6 +1,9 @@
 HELP_CONTENT = """
 🤖 **Bot Settings Description**
 
+**✨ Telegram features** - How answers are shown
+• Streaming, rich messages, charts and HTML widgets, each can be turned off
+
 **🎯 One Off** - One-time message mode
 • ✅ Enabled: Each message is processed independently without previous context
 • ❌ Disabled: Bot remembers entire conversation history and responds in context

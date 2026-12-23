@@ -9,6 +9,10 @@ if TYPE_CHECKING:
     from lib.agents import AgentTool
 
 
+class ToolError(Exception):
+    """Tool failed. The text is shown to the model, so it has to explain what to do about it"""
+
+
 class AIProvider(Enum):
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
@@ -71,3 +75,4 @@ class ConversationConfig:
     tools: list['AgentTool'] | None = None
     memory: bool = False
     drawing_model: str | None = None
+    output_hint: str | None = None  # how to format the answer, depends on where it is shown

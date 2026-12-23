@@ -1,15 +1,17 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING, Type
 import abc
+import asyncio
 from io import BytesIO
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 import json
 import os
 import uuid
 
 from telebot import types
-from telebot.types import Message, WebAppInfo
+from telebot.types import WebAppInfo
+from telebot.asyncio_helper import ApiTelegramException
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
@@ -18,19 +20,28 @@ import config
 from replicate_module import replicate_execute_and_send
 from lib.permissions import is_replicate_available
 from logger import logger
-from lib.structs import AIProvider, ToolParameter, MessageRole
-from telebot_nav import TeleBotNav, Message
+from lib.storage import write_text
+from lib.structs import AIProvider, ToolError, ToolParameter, MessageRole, MessageType
+from lib.webapp_auth import is_valid_app_id
+from lib.chart_image import render_chart
+from lib.widgets import (
+    CHART_TYPES, MAX_CAPTION, are_widgets_blocked, build_chart_html, check_widget_html, mark_widgets_blocked, prepare_chart
+)
+from telebot_nav import TeleBotNav
 
 
 if TYPE_CHECKING:
     from lib.llm import ConversationManager
 
 
-SUBAGENT_PROMPT = '''You are a transparent tool executor. Your SOLE function is to:
-1. Detect which tool the user needs
-2. Execute it with correct parameters
-3. Return empty response
+SUBAGENT_PROMPT = '''You are a worker agent, your task is given by another model, not by the user.
+Complete the task with your tools. Nobody can answer your questions: if some details are missing,
+choose reasonable defaults yourself. If a tool returns an error, fix the cause instead of repeating the same call.
+When the work is done, reply with a short report: what was done, ids and links returned by the tools.
+If the task can not be done, explain why.
 '''
+
+SUBAGENT_RESULT_LIMIT = 2000
 
 
 DEFAULT_DRAWING_MODEL = 'flux-2-max'
@@ -57,6 +68,9 @@ class AgentTool(abc.ABC):
     schema: dict[str, ToolParameter] | None = None
     params: dict[str, Any] | None = None
     top_level_description: str | None = None
+    timeout: int | None = 600
+    # The same call can give a new result, so it is not a sign of a loop
+    repeatable: bool = False
 
     def dump(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -116,6 +130,7 @@ class GetCurrentTimeAgentTool(AgentTool):
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'get_current_time'
     description = 'Returns the current time in YYYY-MM-DD HH:MM:SS format'
+    repeatable = True
     schema = {}
 
     async def execute(
@@ -132,8 +147,7 @@ class ImageGenerationAgentTool(AgentTool):
     name = 'image_generation'
     description = 'Generates or edits an image and sends it to the user based on the provided prompt;' + \
         'In case of editing, the original image_id list should be provided as a reference. ' + \
-        'returns true if the image is successfully sent to the user, ' + \
-        'If successful, NEVER respond that you failed to draw the photo.'
+        'The user gets the image right away, the result contains its image_id for further edits.'
     schema = {
             'prompt': ToolParameter(
                 name='prompt', description='A richly detailed prompt in English designed for '
@@ -154,119 +168,68 @@ class ImageGenerationAgentTool(AgentTool):
             return False
 
         return is_replicate_available(user_id)
+
     def get_images_list(self, conversation: 'ConversationManager', images: list[str] | None) -> list[BytesIO]:
         image_bytes_list: list[BytesIO] = []
 
-        if images:
-            for image in images:
-                img_data = conversation.get_cached_data(image)
+        for image_id in images or []:
+            img_data = conversation.get_cached_data(image_id)
 
-                if not img_data:
-                    return []
+            if not img_data:
+                raise ToolError(f'image_id {image_id} is not available anymore, ask the user to send the image again')
 
-                image_bytes_list.append(BytesIO(img_data))
+            image = BytesIO(img_data)
+            image.name = 'image.jpg'
+            image_bytes_list.append(image)
         return image_bytes_list
-
-    async def execute_replicate(
-        self,
-        conversation: 'ConversationManager',
-        botnav: TeleBotNav,
-        user_id: int,
-        model: str,
-        prompt: str,
-        images: list[str] | None = None,
-    ) -> str:
-        input_data = {
-            'prompt': prompt
-        }
-
-        image_bytes_list = self.get_images_list(conversation, images)
-
-        if image_bytes_list:
-            image_field = DIFFUSION_MODELS_IMAGE_FIELDS.get(model, None)
-            input_data[image_field] = image_bytes_list
-
-        try:
-            result = await replicate_execute_and_send(botnav, user_id, model, input_data)
-
-            if result:
-                if isinstance(result, list):
-                    for res_file in result:
-                        image_id = conversation.cache_data(res_file.read())
-                        conversation.add_message(
-                            MessageRole.ASSISTANT,
-                            content=f'I uploaded image with reference image_id is {image_id}'
-                        )
-                else:
-                    image_id = conversation.cache_data(result.read())
-                    conversation.add_message(
-                        MessageRole.ASSISTANT,
-                        content=f'I uploaded image with reference image_id is {image_id}'
-                    )
-
-            return 'true'
-        except Exception as exc:
-            await botnav.bot.send_message(user_id, "Image generation failed, try again later")
-            logger.exception(exc)
-            return 'false'
-
-
-    async def execute_openai(
-        self,
-        conversation: 'ConversationManager',
-        botnav: TeleBotNav,
-        user_id: int,
-        model: str,
-        prompt: str,
-        images: list[str] | None = None,
-    ) -> str:
-        image_bytes_list: list[BytesIO] = self.get_images_list(conversation, images)
-
-        result_image = await conversation.openai_instance.image_generate(
-            image_model=model,
-            prompt=prompt,
-            images=image_bytes_list
-        )
-        for image in result_image:
-            await botnav.await_coro_sending_action(
-                user_id,
-                botnav.bot.send_photo(user_id, image),
-                'upload_photo'
-            )
-
-            conversation.add_message(
-                MessageRole.ASSISTANT,
-                content=f'I uploaded image with reference image_id is {image}'
-            )
-        return 'true'
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
     ) -> str:
-        if (
-            'prompt' not in params or
-            'botnav' not in params or
-            'user_id' not in params
-        ):
-            return 'false'
+        if not params.get('prompt'):
+            raise ToolError('prompt is required')
 
         botnav: TeleBotNav = params['botnav']
-        user_id = params['user_id']
+        user_id: int = params['user_id']
         prompt: str = params['prompt']
-        images: list[str] | None = params.get('images', None)
-
         model = conversation.config.drawing_model
+        images = self.get_images_list(conversation, params.get('images'))
 
         try:
             if model in OPENAI_IMAGE_MODELS:
-                return await self.execute_openai(conversation, botnav, user_id, model, prompt, images)
-
-            return await self.execute_replicate(conversation, botnav, user_id, model, prompt, images)
+                result = await conversation.openai_instance.image_generate(
+                    image_model=model, prompt=prompt, images=images
+                )
+                for image in result:
+                    await botnav.await_coro_sending_action(
+                        user_id, botnav.bot.send_photo(user_id, image), 'upload_photo'
+                    )
+            else:
+                input_data: dict[str, Any] = {'prompt': prompt}
+                if images:
+                    image_field = DIFFUSION_MODELS_IMAGE_FIELDS.get(model)
+                    if not image_field:
+                        raise ToolError(f'model {model} can not edit images')
+                    input_data[image_field] = images
+                result = await replicate_execute_and_send(botnav, user_id, model, input_data)
+        except ToolError:
+            raise
         except Exception as exc:
             logger.exception(exc)
-            return 'false'
+            # Such errors explain what is wrong with the request, e.g. that the prompt is not allowed
+            raise ToolError(f'image generation failed: {str(exc)[:500]}')
+
+        image_ids: list[str] = []
+        for item in result if isinstance(result, list) else [result]:
+            if hasattr(item, 'read'):
+                item = await asyncio.to_thread(item.read)
+            if isinstance(item, bytes):
+                image_ids.append(conversation.cache_data(item))
+
+        return json.dumps({'status': 'the image is already sent to the user', 'image_ids': image_ids})
+
 
 class MemoryAgentTool(AgentTool):
     type = 'function'
@@ -275,7 +238,7 @@ class MemoryAgentTool(AgentTool):
     description = (
         'Saves facts about user as key-value pair to the user memory, where key is a short to ' +
         'represent it to user and value is the actual information to remember with ' + 
-        'short description, always call it if user asks to remember something, returns true if successful'
+        'short description, always call it if user asks to remember something'
     )
     schema = {
         'key': ToolParameter(
@@ -299,26 +262,28 @@ class MemoryAgentTool(AgentTool):
         params: dict[str, Any],
     ) -> str:
         if not params or not 'key' in params or not 'value' in params:
-            return 'false'
+            raise ToolError('key and value are required')
 
-        key = params['key']
-        value = params['value']
+        key = str(params['key'])
+        value = str(params['value'])
 
         if len(key) > 20 or len(value) > 1000:
-            return 'false'
+            raise ToolError('key must be up to 20 characters and value up to 1000 characters')
 
         if not key.isascii() or not all(c.isalnum() or c == '_' for c in key):
-            return 'false'
+            raise ToolError('only latin letters, digits and _ are allowed in the key')
 
         conversation.add_memory(key, value)
 
-        return 'true'
+        return 'saved'
+
 
 class FetchUrlAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'fetch_http_content'
-    description = 'Fetches and returns the textual content of the specified HTTP or HTTPS URL, or ERROR if fetching fails'
+    description = 'Fetches and returns the textual content of the specified HTTP or HTTPS URL'
+    timeout = 120
     schema = {
         'url': ToolParameter(
             name='url', description='The URL of the webpage to fetch',
@@ -334,21 +299,135 @@ class FetchUrlAgentTool(AgentTool):
         conversation: 'ConversationManager',
         params: dict[str, Any],
     ) -> str:
-        if not params or 'url' not in params:
-            return 'ERROR'
-
-        url = params['url']
+        url = params.get('url')
+        if not url:
+            raise ToolError('url is required')
 
         try:
             async with sse_client(config.MCP_FETCH_URL) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     result = await session.call_tool('fetch', arguments={'url': url, 'max_length': 100000})
-                    return result.content[0].text
         except Exception as exc:
             logger.exception(exc)
-            return 'ERROR'
-        return 'ERROR'
+            raise ToolError('the fetching service is not available, answer without this page')
+
+        text = '\n'.join(x.text for x in result.content if getattr(x, 'text', None))
+        if result.isError:
+            raise ToolError(f'the page could not be fetched: {text[:500]}')
+        return text or 'The page is empty'
+
+
+class ShowChartAgentTool(AgentTool):
+    type = 'function'
+    providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
+    name = 'show_chart'
+    description = (
+        'Shows the user a chart right in the chat. Use it when numbers are easier to understand visually: '
+        'trends, comparisons, shares. Only use real data from the conversation or from other tools, never invent it. '
+        'The user sees the chart immediately, so do not repeat all of its numbers in the answer.'
+    )
+    schema = {
+        'chart_type': ToolParameter(
+            name='chart_type',
+            description='line - change over time, bar - compare categories, horizontal_bar - ranking or long labels, '
+                'stacked_bar - totals with their parts, pie - shares of one whole',
+            ptype=Literal[CHART_TYPES], required=True
+        ),
+        'title': ToolParameter(name='title', description='Short title in the language of the user', ptype=str, required=True),
+        'labels': ToolParameter(
+            name='labels', description='Labels of the points or categories, e.g. ["Jan", "Feb"]',
+            ptype=list[str], required=True
+        ),
+        'series': ToolParameter(
+            name='series',
+            description='JSON string: object where a key is the name of the series and a value is the list of numbers, '
+                'one for each label, null if there is no data. Example: {"Sales": [10, 12.5], "Costs": [7, null]}',
+            ptype=str, required=True
+        ),
+        'unit': ToolParameter(name='unit', description='Unit of the values, e.g. % or €', ptype=str, required=False),
+    }
+
+    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+        return 'charts' in params.get('features', ())
+
+    async def execute(
+        self,
+        conversation: 'ConversationManager',
+        params: dict[str, Any],
+    ) -> str:
+        botnav: TeleBotNav = params['botnav']
+        user_id: int = params['user_id']
+        chart = prepare_chart(
+            params.get('chart_type', ''), params.get('labels'), params.get('series'), params.get('title'), params.get('unit')
+        )
+
+        if supports_widgets(botnav):
+            try:
+                await send_widget(botnav, user_id, build_chart_html(chart))
+                return 'The chart is shown to the user'
+            except ToolError as exc:
+                logger.warning(f'Chart is sent as a picture: {exc}')
+
+        await botnav.bot.send_photo(user_id, await asyncio.to_thread(render_chart, chart))
+        return 'The chart is shown to the user as a picture'
+
+
+class ShowWidgetAgentTool(AgentTool):
+    type = 'function'
+    providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
+    name = 'show_widget'
+    description = (
+        'Shows the user a small interactive HTML widget right in the chat: diagram, timeline, comparison card, '
+        'step by step explanation, simple simulation. For ordinary charts use show_chart if it is available. '
+        'For full applications which need text input, network or storage create a web app instead.\n'
+        'Rules for the html:\n'
+        '- one self-contained document with inline CSS and JS, at most 4096 bytes after zlib compression, so keep it short\n'
+        '- it is not a browser: no network, no external scripts, fonts or images, no input/select/textarea/iframe/audio/video, '
+        'no alert, no scrolling. Use buttons, click and pointer events, inline SVG or canvas 2D\n'
+        '- width is 200-600px, usually about 340px: use %, flex or grid. Height must be under 560px, the rest is cut off\n'
+        '- not supported in CSS: vh, sticky, 3D transforms, clip-path, mask, nesting, :has(), color-mix(), @import\n'
+        '- not supported in SVG: clipPath, mask, pattern, filter, marker, foreignObject, animate\n'
+        '- it must be readable in light and dark themes: use var(--tg-theme-text-color), var(--tg-theme-hint-color), '
+        'var(--tg-theme-link-color), var(--tg-theme-button-color), var(--tg-theme-button-text-color) and light-dark(), '
+        'leave the background transparent\n'
+        '- leave about 20px free at the bottom, the time of the message is shown there'
+    )
+    schema = {
+        'html': ToolParameter(name='html', description='Self-contained HTML of the widget', ptype=str, required=True),
+        'caption': ToolParameter(
+            name='caption', description='Short plain text shown below the widget', ptype=str, required=False
+        ),
+    }
+
+    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+        return 'widgets' in params.get('features', ()) and supports_widgets(params.get('botnav'))
+
+    async def execute(
+        self,
+        conversation: 'ConversationManager',
+        params: dict[str, Any],
+    ) -> str:
+        html = str(params.get('html') or '')
+        check_widget_html(html)
+        await send_widget(params['botnav'], params['user_id'], html, params.get('caption'))
+        return 'The widget is shown to the user'
+
+
+def supports_widgets(botnav: TeleBotNav | None) -> bool:
+    """send_widget appeared in pyTelegramBotAPI 4.38, there is no sense to offer such tools to the model without it"""
+    return botnav is not None and hasattr(botnav.bot, 'send_widget') and not are_widgets_blocked()
+
+
+async def send_widget(botnav: TeleBotNav, user_id: int, html: str, caption: str | None = None) -> None:
+    try:
+        await botnav.bot.send_widget(user_id, html, caption=str(caption)[:MAX_CAPTION] if caption else None)
+    except ApiTelegramException as exc:
+        if 'WIDGET_NOT_ALLOWED' in exc.description:
+            mark_widgets_blocked()
+            raise ToolError('Telegram does not allow bots to send widgets now, use other ways to show it')
+        logger.exception(exc)
+        raise ToolError(f'Telegram did not accept the widget: {exc.description}')
 
 
 def _apps_root() -> str:
@@ -370,6 +449,7 @@ class GetWebAppSourceTool(AgentTool):
         'Returns the HTML source code of a previously created web app by its app_id. '
         'Use this before editing an existing app (own app_id) or to fork another user\'s app as a starting point.'
     )
+    repeatable = True
     schema = {
         'app_id': ToolParameter(
             name='app_id',
@@ -389,18 +469,18 @@ class GetWebAppSourceTool(AgentTool):
     ) -> str:
         app_id: str | None = params.get('app_id')
         if not app_id:
-            return json.dumps({'error': 'app_id is required'})
+            raise ToolError('app_id is required')
 
         index_path = os.path.join(_apps_root(), app_id, 'index.html')
-        if not os.path.exists(index_path):
-            return json.dumps({'error': f'App {app_id} not found'})
+        if not is_valid_app_id(app_id) or not os.path.exists(index_path):
+            raise ToolError(f'App {app_id} not found')
 
         try:
             with open(index_path, 'r', encoding='utf-8') as fh:
                 return fh.read()
         except Exception as exc:
             logger.exception(exc)
-            return json.dumps({'error': str(exc)})
+            raise ToolError('the app could not be read')
 
 
 class CreateWebAppAgentTool(AgentTool):
@@ -424,6 +504,8 @@ class CreateWebAppAgentTool(AgentTool):
             'To build on another user\'s app, read it with get_web_app_source then call this without app_id to fork it. \n'
             'The html parameter must be a complete, standalone HTML document.\n'
             'NEVER forget to import telegram js library <script src="https://telegram.org/js/telegram-web-app.js"></script>\n\n'
+            'The app runs in a sandboxed iframe: localStorage works, but cookies, IndexedDB, Telegram CloudStorage '
+            'and requests for phone, location or clipboard are not available.\n\n'
             'BACKEND REST APIS (call these from JavaScript inside the web app):\n'
             f'Base URL: {base}\n'
             'All requests require header: X-Telegram-Init-Data: window.Telegram.WebApp.initData\n\n'
@@ -500,7 +582,7 @@ class CreateWebAppAgentTool(AgentTool):
         user_id = params.get('user_id')
 
         if not html:
-            return json.dumps({'error': 'html parameter is required'})
+            raise ToolError('html parameter is required')
 
         current_user_id = str(user_id) if user_id else None
         requested_app_id: str | None = params.get('app_id')
@@ -509,10 +591,11 @@ class CreateWebAppAgentTool(AgentTool):
             requested_app_id = os.path.basename(requested_app_id)
             owner_id = _app_owner(requested_app_id)
             if owner_id != current_user_id:
-                return json.dumps({
-                    'error': 'Permission denied: you can only edit your own apps. '
-                             'Use get_web_app_source + create_web_app (without app_id) to fork it.'
-                })
+                raise ToolError('Permission denied: you can only edit your own apps. '
+                             'Use get_web_app_source + create_web_app (without app_id) to fork it.')
+            # An id invented by the model would be saved, but could not be opened
+            if not is_valid_app_id(requested_app_id) or not os.path.isdir(os.path.join(_apps_root(), requested_app_id)):
+                raise ToolError(f'App {requested_app_id} not found, omit app_id to create a new app')
             app_id = requested_app_id
         else:
             uid = current_user_id or 'anon'
@@ -521,12 +604,10 @@ class CreateWebAppAgentTool(AgentTool):
         apps_dir = os.path.join(_apps_root(), app_id)
 
         try:
-            os.makedirs(apps_dir, exist_ok=True)
-            with open(os.path.join(apps_dir, 'index.html'), 'w', encoding='utf-8') as fh:
-                fh.write(html)
+            write_text(os.path.join(apps_dir, 'index.html'), html)
         except Exception as exc:
             logger.exception(exc)
-            return json.dumps({'error': f'Failed to save app: {exc}'})
+            raise ToolError(f'Failed to save app: {exc}')
 
         base_url = config.WEBAPP_BASE_URL.rstrip('/')
         app_url = f"{base_url}/apps/{app_id}/index.html"
@@ -605,62 +686,57 @@ class EditWebAppAgentTool(AgentTool):
     ) -> str:
         app_id: str | None = params.get('app_id')
         if not app_id:
-            return json.dumps({'error': 'app_id is required'})
+            raise ToolError('app_id is required')
 
         app_id = os.path.basename(app_id)
         current_user_id = str(params.get('user_id')) if params.get('user_id') else None
         owner_id = _app_owner(app_id)
         if owner_id != current_user_id:
-            return json.dumps({
-                'error': 'Permission denied: you can only edit your own apps. '
-                         'Use get_web_app_source + create_web_app (without app_id) to fork it.'
-            })
+            raise ToolError('Permission denied: you can only edit your own apps. '
+                         'Use get_web_app_source + create_web_app (without app_id) to fork it.')
 
         index_path = os.path.join(_apps_root(), app_id, 'index.html')
-        if not os.path.exists(index_path):
-            return json.dumps({'error': f'App {app_id} not found'})
+        if not is_valid_app_id(app_id) or not os.path.exists(index_path):
+            raise ToolError(f'App {app_id} not found')
 
         try:
             with open(index_path, 'r', encoding='utf-8') as fh:
                 original = fh.read()
         except Exception as exc:
             logger.exception(exc)
-            return json.dumps({'error': f'Failed to read app: {exc}'})
+            raise ToolError(f'Failed to read app: {exc}')
 
         edits_raw: str | None = params.get('edits')
         if not edits_raw:
-            return json.dumps({'error': 'edits parameter is required'})
+            raise ToolError('edits parameter is required')
 
         try:
             edits = json.loads(edits_raw)
         except json.JSONDecodeError as exc:
-            return json.dumps({'error': f'edits must be a valid JSON array: {exc}'})
+            raise ToolError(f'edits must be a valid JSON array: {exc}')
 
         if not isinstance(edits, list):
-            return json.dumps({'error': 'edits must be a JSON array'})
+            raise ToolError('edits must be a JSON array')
 
         patched = original
         for i, edit in enumerate(edits):
             if not isinstance(edit, dict) or 'old' not in edit or 'new' not in edit:
-                return json.dumps({'error': f'Edit #{i + 1}: each item must have "old" and "new" keys'})
+                raise ToolError(f'Edit #{i + 1}: each item must have "old" and "new" keys')
             old_str: str = edit['old']
             new_str: str = edit['new']
             count = patched.count(old_str)
             if count == 0:
-                return json.dumps({'error': f'Edit #{i + 1}: "old" string not found in current content'})
+                raise ToolError(f'Edit #{i + 1}: "old" string not found in current content')
             if count > 1:
-                return json.dumps({
-                    'error': f'Edit #{i + 1}: "old" string is ambiguous ({count} matches); '
-                             'include more surrounding context to make it unique'
-                })
+                raise ToolError(f'Edit #{i + 1}: "old" string is ambiguous ({count} matches); '
+                             'include more surrounding context to make it unique')
             patched = patched.replace(old_str, new_str, 1)
 
         try:
-            with open(index_path, 'w', encoding='utf-8') as fh:
-                fh.write(patched)
+            write_text(index_path, patched)
         except Exception as exc:
             logger.exception(exc)
-            return json.dumps({'error': f'Failed to save app: {exc}'})
+            raise ToolError(f'Failed to save app: {exc}')
 
         return json.dumps({'ok': True, 'app_id': app_id, 'edits_applied': len(edits)})
 
@@ -693,74 +769,51 @@ class SubAgentTool(AgentTool):
     def get_active_tools(self, manager: 'ConversationManager', params: dict[str, Any]) -> list[AgentTool]:
         active_tools = [tool for tool in self.agent_tools if tool.is_enabled(manager, params)]
         return active_tools
-            
+
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
     ) -> str:
-        try:
-            if not params or 'botnav' not in params or 'user_id' not in params or 'prompt' not in params:
-                return 'ERROR'
+        prompt = params.get('prompt')
+        if not prompt:
+            raise ToolError('prompt is required')
 
-            botnav: TeleBotNav = params['botnav']
-            user_id = params['user_id']
-            processing_callback = params.get('processing_callback')
-            prompt: str = params['prompt']
+        extra_params = {
+            key: params[key]
+            for key in ('botnav', 'user_id', 'processing_callback', 'status_callback') if key in params
+        }
+        sub_conversation = conversation.invoke_subagent()
+        sub_conversation.set_config_param('tools', self.get_active_tools(conversation, params))
+        sub_conversation.set_config_param('system_prompt', SUBAGENT_PROMPT)
+        sub_conversation.add_message(MessageRole.USER, content=prompt)
 
-            active_tools = self.get_active_tools(conversation, params)
-            sub_conversation = conversation.invoke_subagent()
-            sub_conversation.set_config_param('tools', active_tools)
-            sub_conversation.set_config_param('system_prompt', SUBAGENT_PROMPT)
+        report = ''
+        async for chunk in sub_conversation.make_request(extra_params=extra_params):
+            report += chunk or ''
 
-            sub_conversation.add_message(MessageRole.USER, content=prompt)
-            llm_gen = sub_conversation.make_request(
-                extra_params={
-                    'botnav': botnav,
-                    'user_id': user_id,
-                    'processing_callback': processing_callback
-                }
-            )
-
-            async for _ in llm_gen:
-                await botnav.send_chat_action(user_id, 'typing')
-
-            for msg in reversed(sub_conversation.messages):
-                if msg.tool_call_id:
-                    return msg.content
-        except Exception as exc:
-            logger.exception(exc)
-            return 'ERROR'
-
-        return 'ERROR'
+        # The report alone is not enough: small models often lose ids and links
+        tool_results = [
+            {'tool': x.tool_name, 'result': x.content[:SUBAGENT_RESULT_LIMIT]}
+            for x in sub_conversation.messages if x.content_type == MessageType.TOOL_RESULT
+        ]
+        return json.dumps({'report': report.strip(), 'tool_results': tool_results[-5:]}, ensure_ascii=False)
 
 
-class SubAgentCommonTool(SubAgentTool):
-    _description = 'An autonomous agent that can use multiple tools to accomplish complex tasks, capabilities are: \n'
-
-    agent_tools_classes = [MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool]
-
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        active_tools = self.get_active_tools(manager, params)
-        self.description = self._description + '\n'.join(
-            [tool.top_level_description if tool.top_level_description is not None else tool.description for tool in active_tools]
-        )
-
-        return bool(active_tools)
-
-
-class SubAgentWebAppTool(SubAgentCommonTool):
+class SubAgentWebAppTool(SubAgentTool):
     name = 'subagent_webapp'
+    timeout = None  # local models can write an app for a long time
     description = (
         'BUILT-IN web app builder: Create or edit web mini-apps/games/tools hosted inside this bot. '
         'When the user asks to create, modify, update, fix, or improve any app — '
         'delegate to the subagent with full details and context (what to build or change, existing app_id if editing). '
-        'Do NOT search the internet for apps.\n'
-        'Builder agent has access to API interfeaces provided by the backend for web apps, like'
-        'llm text generation, image generation, settings storage etc.',
-        ', and can use them to create interactive web applications that can be hosted inside this bot. '
+        'Do NOT search the internet for apps. '
+        'The builder does not see this conversation, so the prompt must contain everything it needs to know. '
         'Apps can use backend APIs from JavaScript: LLM text generation, Replicate image/video/audio generation models, '
         'and per-user settings storage (save/load arbitrary JSON values).'
     )
 
     agent_tools_classes = [CreateWebAppAgentTool, GetWebAppSourceTool, EditWebAppAgentTool]
+
+    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+        return bool(self.get_active_tools(manager, params))

@@ -1,0 +1,83 @@
+<style>
+:root{color-scheme:light dark;__COLORS__--t:var(--tg-theme-text-color,light-dark(#191919,#efefef));--h:var(--tg-theme-hint-color,light-dark(#666,#9c9c9c));--b:var(--tg-theme-bg-color,light-dark(#fff,#191919));--g:light-dark(#0001,#fff2)}
+body{margin:0;padding:10px 12px 24px;color:var(--t);font:14px system-ui,sans-serif}
+h3{margin:0 0 6px;font-size:15px}
+#l{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;min-height:16px}
+#l i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+#p{color:var(--h);font-size:12px;min-height:16px;margin-bottom:2px}
+svg{display:block;width:100%}
+text{font:11px system-ui,sans-serif;fill:var(--h)}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td,th{padding:3px 4px;text-align:right;border-bottom:1px solid var(--g)}
+td:first-child,th:first-child{text-align:left}
+button{border:0;background:none;color:var(--tg-theme-link-color,#257de0);font-size:12px;padding:6px 0 0}
+</style>
+<h3 id="h"></h3><div id="l"></div><div id="p"></div><div id="c"></div><button id="b"></button>
+<script>
+const D=__DATA__,$=i=>document.getElementById(i),L=D.labels,S=D.series,T=D.type,N=L.length,H=T=='horizontal_bar',K=T=='stacked_bar',P=T=='pie',I=T=='line';
+const E=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt()+';'),R=(v,d)=>String(+v.toFixed(d));
+const F=(v,big=1e4)=>{if(v==null)return'–';const a=Math.abs(v);if(a>=big)for(const[n,u]of[[1e12,'T'],[1e9,'B'],[1e6,'M'],[1e3,'K']])if(a>=n)return R(v/n,1)+u;const[w,d]=R(v,a<1?4:2).split('.');return w.replace(/\B(?=(\d{3})+$)/g,',')+(d?'.'+d:'')};
+const U=v=>F(v,1e7)+(v==null?'':D.unit),C=i=>'var(--s'+i+')';
+let sel=-1,tab=0,W=0;
+function legend(){
+const q=P?L.map((n,i)=>[n,S[0].values[i],i]):S.map((s,i)=>[s.name,sel<0?null:s.values[sel],i]);
+const show=P||S.length>1;
+$('l').innerHTML=show?q.map(([n,v,i])=>`<span><i style="background:${C(i)}"></i>${E(n)}${P||sel>=0?' <b>'+E(U(v))+'</b>':''}</span>`).join(''):'';
+$('p').textContent=P?(sel<0?'':L[sel]+': '+R(S[0].values[sel]/S[0].values.reduce((a,b)=>a+b)*100,1)+'%'):sel<0?'':L[sel]+(show?'':': '+U(S[0].values[sel]))}
+function table(){$('c').innerHTML='<table><tr><th></th>'+S.map(s=>`<th>${E(s.name)}</th>`).join('')+'</tr>'+L.map((n,i)=>`<tr><td>${E(n)}</td>${S.map(s=>`<td>${E(U(s.values[i]))}</td>`).join('')}</tr>`).join('')+'</table>'}
+/*@line,bar,stacked_bar,horizontal_bar*/
+function scale(){let lo=1/0,hi=-1/0;const add=v=>{lo=Math.min(lo,v);hi=Math.max(hi,v)};
+for(let i=0;i<N;i++){let u=0,d=0;for(const s of S){const v=s.values[i];if(v==null)continue;if(K){v>0?u+=v:d+=v;add(u);add(d)}else add(v)}}
+if(!I||(lo>0&&lo<hi/3))add(0);if(lo==hi){hi+=Math.abs(hi)||1;if(!I&&lo<0)hi=0}
+const r=(hi-lo)/4,m=10**Math.floor(Math.log10(r)),st=[1,2,2.5,5,10].find(x=>x*m>=r)*m;
+lo=Math.floor(lo/st+1e-9)*st;hi=Math.ceil(hi/st-1e-9)*st;const t=[];for(let i=0;lo+i*st<=hi+st/2;i++)t.push(lo+i*st);return[lo,hi,t]}
+/*@*/
+/*@bar,stacked_bar*/
+function bar(x,y,w,h,end,i,c){const r=Math.min(4,w/2,h);if(h<.5)return'';const o=sel>=0&&sel!=i?.45:1;
+// end: 1 up, 2 down, 3 right, 4 left, 0 no rounding
+const d=[`M${x} ${y}h${w}v${h}h${-w}z`,`M${x} ${y+h}v${r-h}q0 ${-r} ${r} ${-r}h${w-2*r}q${r} 0 ${r} ${r}v${h-r}z`,`M${x} ${y}v${h-r}q0 ${r} ${r} ${r}h${w-2*r}q${r} 0 ${r} ${-r}v${r-h}z`][end];return`<path d="${d}" style="fill:${C(c)};opacity:${o}"/>`}
+/*@*/
+/*@horizontal_bar*/
+function hbar(x,y,w,h,left,i,c){const r=Math.min(4,h/2,w);if(w<.5)return'';const o=sel>=0&&sel!=i?.45:1,a=left?-1:1,x0=left?x+w:x;return`<path d="M${x0} ${y}h${a*(w-r)}q${a*r} 0 ${a*r} ${r}v${h-2*r}q0 ${r} ${-a*r} ${r}h${-a*(w-r)}z" style="fill:${C(c)};opacity:${o}"/>`}
+/*@*/
+const txt=(x,y,s,a)=>`<text x="${x}" y="${y}" text-anchor="${a||'start'}">${E(s)}</text>`,cut=(s,n)=>s.length>n?s.slice(0,n-1)+'…':s;
+function draw(){legend();$('b').textContent=N<=12&&S.length<5?(tab?'Chart':'Table'):'';if(tab)return table();
+let o='',ht,hit;
+if(P){
+/*@pie*/
+ht=200;const cx=W/2,cy=100,v=S[0].values,sum=v.reduce((a,b)=>a+b);let a=-Math.PI/2;v.forEach((x,i)=>{const d=x/sum*2*Math.PI,z=Math.min(d,2*Math.PI-1e-3),p=(r,t)=>(cx+r*Math.cos(t)).toFixed(1)+' '+(cy+r*Math.sin(t)).toFixed(1);if(x>0)o+=`<path data-i="${i}" d="M${p(92,a)}A92 92 0 ${z>Math.PI?1:0} 1 ${p(92,a+z)}L${p(54,a+z)}A54 54 0 ${z>Math.PI?1:0} 0 ${p(54,a)}z" style="fill:${C(i)};stroke:var(--b);stroke-width:2;opacity:${sel>=0&&sel!=i?.45:1}"/>`;a+=d});hit=0
+/*@*/
+}else{
+/*@line,bar,stacked_bar,horizontal_bar*/
+const[lo,hi,t]=scale(),f=v=>F(v)+(D.unit.length<3?D.unit:'');
+if(H){
+/*@horizontal_bar*/
+const gw=Math.min(24,Math.max(10,S.length>3?10:14)),row=gw*S.length+12,lw=Math.min(W*.35,Math.max(...L.map(s=>s.length))*7.5+8),pw=W-lw-46;ht=row*N+22;const x=v=>lw+(v-lo)/(hi-lo)*pw;
+t.forEach((v,i)=>{o+=`<path d="M${x(v)} 0V${ht-18}" style="stroke:var(--g)"/>`;if(i%2==0)o+=txt(x(v),ht-4,f(v),'middle')});
+L.forEach((n,i)=>{const y=i*row+6;o+=txt(lw-6,y+(row-12)/2+4,cut(n,Math.floor(lw/7.5)),'end');S.forEach((s,j)=>{const v=s.values[i];if(v==null)return;const a=x(Math.min(v,0)),w=Math.abs(x(v)-x(0));o+=hbar(a,y+j*gw,w,gw-2,v<0,i,j);if(S.length==1&&N<13)o+=txt(v<0?x(0)+4:a+w+4,y+gw/2+3,f(v))})});hit=e=>Math.floor(e.y/row)
+/*@*/
+}else{
+/*@line,bar,stacked_bar*/
+ht=210;const lw=Math.max(...t.map(v=>f(v).length))*6.5+8,pw=W-lw-8,bw=pw/N,y=v=>8+(hi-v)/(hi-lo)*(ht-30),x=i=>lw+bw*(i+.5);
+t.forEach(v=>{o+=`<path d="M${lw} ${y(v)}H${W-8}" style="stroke:var(--g)"/>`+txt(lw-6,y(v)+4,f(v),'end')});
+const n=Math.max(1,Math.ceil((Math.max(...L.map(s=>Math.min(s.length,12)))*7+8)/bw));L.forEach((s,i)=>{if(i%n==0)o+=txt(x(i),ht-6,cut(s,12),'middle')});
+if(I){
+/*@line*/
+if(sel>=0)o+=`<path d="M${x(sel)} 8V${ht-22}" style="stroke:var(--h)"/>`;S.forEach((s,j)=>{let d='',g=1;s.values.forEach((v,i)=>{if(v==null){g=1;return}d+=(g?'M':'L')+x(i).toFixed(1)+' '+y(v).toFixed(1);g=0});o+=`<path d="${d}" style="fill:none;stroke:${C(j)};stroke-width:2;stroke-linejoin:round;stroke-linecap:round"/>`;const k=sel<0?s.values.findLastIndex(v=>v!=null):sel;if(s.values[k]!=null)o+=`<circle cx="${x(k)}" cy="${y(s.values[k])}" r="4" style="fill:${C(j)};stroke:var(--b);stroke-width:2"/>`})
+/*@*/
+}else{
+/*@bar,stacked_bar*/
+L.forEach((_,i)=>{const m=K?1:S.length,w=Math.min(24,(bw*.8)/m),x0=x(i)-w*m/2,g=w>4?2:0;let u=0,d=0;S.forEach((s,j)=>{const v=s.values[i];if(!v)return;if(K){const a=v>0?u:d,b=a+v;v>0?u=b:d=b;const last=!S.slice(j+1).some(q=>q.values[i]*v>0);o+=bar(x0,Math.min(y(a),y(b))+(v>0&&!last?1:0),w,Math.max(0,Math.abs(y(a)-y(b))-(last?0:1)),last?(v>0?1:2):0,i,j)}else o+=bar(x0+j*w,Math.min(y(0),y(v)),w-g,Math.abs(y(v)-y(0)),v>0?1:2,i,j)})})
+/*@*/
+}
+hit=e=>Math.floor((e.x-lw)/bw)
+/*@*/
+}
+/*@*/
+}
+$('c').innerHTML=`<svg viewBox="0 0 ${W} ${ht}" height="${ht}">${o}</svg>`;
+$('c').firstElementChild.onclick=e=>{const r=$('c').getBoundingClientRect(),i=hit?hit({x:e.clientX-r.left,y:e.clientY-r.top}):+(e.target.dataset.i??-1);sel=i<0||i>=N||i==sel?-1:i;draw()}}
+$('h').textContent=D.title;if(!D.title)$('h').hidden=true;
+$('b').onclick=()=>{tab=!tab;draw()};
+const fit=()=>{const w=Math.round($('c').getBoundingClientRect().width)||320;if(w!=W){W=w;draw()}};fit();new ResizeObserver(fit).observe($('c'));
+</script>

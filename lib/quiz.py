@@ -15,7 +15,9 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 
 from logger import logger
+from lib.languages import LANGUAGES
 from lib.llm import openrouter_instance
+from lib.storage import write_json
 
 
 DEFAULT_MODEL = "openai/gpt-5-mini"
@@ -32,23 +34,6 @@ MAX_OPTIONS = 6
 SESSION_SIZE = 20
 GENERATION_CONCURRENCY = 8
 
-# Telegram language_code -> (human-readable name, writing system)
-LANGUAGES: Dict[str, tuple] = {
-    'ru': ('Russian', 'cyrillic'),
-    'uk': ('Ukrainian', 'cyrillic'),
-    'be': ('Belarusian', 'cyrillic'),
-    'bg': ('Bulgarian', 'cyrillic'),
-    'sr': ('Serbian', 'cyrillic'),
-    'el': ('Greek', 'greek'),
-    'en': ('English', 'latin'),
-    'de': ('German', 'latin'),
-    'fr': ('French', 'latin'),
-    'es': ('Spanish', 'latin'),
-    'it': ('Italian', 'latin'),
-    'pt': ('Portuguese', 'latin'),
-    'pl': ('Polish', 'latin'),
-    'tr': ('Turkish', 'latin'),
-}
 DEFAULT_LANGUAGE = 'ru'
 
 
@@ -572,8 +557,7 @@ class QuizManager:
             os.makedirs(os.path.dirname(path), exist_ok=True)
 
             try:
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(quiz.to_dict(), f, ensure_ascii=False, indent=2)
+                write_json(path, quiz.to_dict(), ensure_ascii=False, indent=2)
             except Exception as exc:
                 logger.error(f"Error saving quiz {quiz.id} for user {self.user_id}: {exc}")
 
@@ -604,14 +588,14 @@ class QuizManager:
         content = (content or '').strip()
 
         if not content:
-            raise ValueError('Material is empty')
+            raise ValueError('Paste the material for the quiz')
 
         if len(content) > MAX_SOURCE_CHARS:
-            raise ValueError(f'Material is too large: {len(content)} chars, maximum is {MAX_SOURCE_CHARS}')
+            raise ValueError(f'The material is too long: {len(content)} characters, the maximum is {MAX_SOURCE_CHARS}')
 
         chunks = split_markdown(content)
         if not chunks:
-            raise ValueError('Could not split the material into anything usable')
+            raise ValueError('No usable text found in the material')
 
         # Only translate when the material is actually in a different writing system
         target_language = None
@@ -692,7 +676,7 @@ class QuizManager:
                 quiz.status = 'ready'
             else:
                 quiz.status = 'failed'
-                quiz.error = 'The model did not return any usable questions'
+                quiz.error = 'Couldn’t create questions from this material'
 
             await self.save_quiz(quiz)
             logger.info(f"Quiz {quiz_id} finished with status {quiz.status}, {len(quiz.questions)} questions")

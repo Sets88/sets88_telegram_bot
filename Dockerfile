@@ -9,7 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /app/conv
+RUN mkdir -p /app/conv /app/logs
 
 RUN groupadd -g 1000 user && useradd -u 1000 -g 1000 user
 

@@ -3,60 +3,102 @@ Shared aiohttp web server for all web applications.
 Serves Greek learning app (/greek/) and user-generated apps (/apps/).
 """
 import os
-import hmac
-import hashlib
+import re
 import asyncio
 import json as _json
 from pathlib import Path
-from urllib.parse import parse_qsl
 from aiohttp import web
 
 import config
 from logger import logger
+from lib.storage import write_json
+from lib.webapp_auth import create_app_token, is_user_allowed, is_valid_app_id, validate_app_token
 
 
-def _validate_init_data(init_data_raw: str) -> str | None:
-    """Validate Telegram WebApp initData HMAC; return user_id str or None."""
-    try:
-        params = dict(parse_qsl(init_data_raw, keep_blank_values=True))
-        received_hash = params.pop('hash', None)
-        if not received_hash:
-            return None
-        data_check_string = '\n'.join(f'{k}={v}' for k, v in sorted(params.items()))
-        secret_key = hmac.new(
-            b'WebAppData',
-            config.TELEGRAM_TOKEN.encode(),
-            hashlib.sha256
-        ).digest()
-        computed = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(computed, received_hash):
-            return None
-        user = _json.loads(params.get('user', '{}'))
-        return str(user['id'])
-    except Exception as exc:
-        logger.exception(f"Failed to validate init data: {exc}")
-        return None
+DEFAULT_SYSTEM_PROMPT = 'You are a helpful assistant.'
+
+CSP_COMMON = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://telegram.org; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: https:; "
+    "media-src 'self' blob: https:; "
+    "connect-src 'self' https:; "
+)
+CSP_DEFAULT = CSP_COMMON + "frame-ancestors 'none'"
+# "sandbox" gives the app an opaque origin even if its page is opened directly
+CSP_APP_FRAME = CSP_COMMON + (
+    "frame-ancestors 'self'; "
+    "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock"
+)
+
+# localStorage is unavailable in a sandboxed frame, so it is emulated:
+# app_host.html passes saved data in window.name and stores the updates.
+# window.name is kept up to date, because it is the only copy which survives a reload of the frame
+APP_STORAGE_SHIM = """<script>(() => {
+    let data = {};
+    try { data = JSON.parse(window.name) || {}; } catch (e) {}
+    data = Object.assign(Object.create(null), data);
+    const save = () => {
+        window.name = JSON.stringify(data);
+        window.parent.postMessage({appStorage: window.name}, '*');
+    };
+    const methods = {
+        getItem: key => String(key) in data ? data[String(key)] : null,
+        setItem: (key, value) => { data[String(key)] = String(value); save(); },
+        removeItem: key => { delete data[String(key)]; save(); },
+        clear: () => { data = Object.create(null); save(); },
+        key: index => Object.keys(data)[index] ?? null
+    };
+    const storage = new Proxy({}, {
+        get: (_, key) => key === 'length' ? Object.keys(data).length : methods[key] ?? data[key],
+        set: (_, key, value) => { methods.setItem(key, value); return true; },
+        deleteProperty: (_, key) => { methods.removeItem(key); return true; },
+        has: (_, key) => key in data || key in methods,
+        ownKeys: () => Object.keys(data),
+        getOwnPropertyDescriptor: (_, key) => key in data
+            ? {value: data[key], writable: true, enumerable: true, configurable: true} : undefined
+    });
+    Object.defineProperty(window, 'localStorage', {value: storage, configurable: true});
+})();</script>"""
+
+
+def _inject_storage_shim(html: str) -> str:
+    """Put the shim before any script of the app, but after doctype to not trigger quirks mode"""
+    match = (
+        re.search(r'<head(?:\s[^>]*)?>', html, re.IGNORECASE) or
+        re.match(r'\s*<!doctype[^>]*>', html, re.IGNORECASE)
+    )
+    position = match.end() if match else 0
+    return html[:position] + APP_STORAGE_SHIM + html[position:]
 
 
 def _authenticate_request(request: web.Request):
-    """Returns (user_id_str, None) or (None, error_response)."""
-    init_data = request.headers.get('X-Telegram-Init-Data', '')
-    if not init_data:
-        logger.error(f"Failed to start shared web app server: Missing X-Telegram-Init-Data")
-        return None, web.json_response({'error': 'Missing X-Telegram-Init-Data'}, status=401)
-    user_id_str = _validate_init_data(init_data)
-    if not user_id_str:
-        logger.error(f"Failed to start shared web app server: Invalid init data")
-        return None, web.json_response({'error': 'Invalid init data'}, status=401)
-    if str(user_id_str) not in config.ALLOWED_USER_IDS:
-        logger.error(f"Failed to start shared web app server: Forbidden user {user_id_str}")
-        return None, web.json_response({'error': 'Forbidden'}, status=403)
-    return int(user_id_str), None
+    """
+    Authenticate user-generated app by its token.
+    Returns (user_id, app_id, None) or (None, None, error_response).
+    """
+    token = request.headers.get('X-Telegram-Init-Data', '')
+    if not token:
+        logger.error('Web app request: missing X-Telegram-Init-Data')
+        return None, None, web.json_response({'error': 'Missing X-Telegram-Init-Data'}, status=401)
+
+    result = validate_app_token(token)
+    if not result:
+        logger.error('Web app request: invalid app token')
+        return None, None, web.json_response({'error': 'Invalid init data'}, status=401)
+
+    user, app_id = result
+    if not is_user_allowed(user['id']):
+        logger.error(f"Web app request: forbidden user {user['id']}")
+        return None, None, web.json_response({'error': 'Forbidden'}, status=403)
+    return user['id'], app_id, None
 
 
-async def _llm_complete(botnav, user_id: int, messages: list[dict], system: str, model: str | None = None) -> str:
+async def _llm_complete(botnav, user_id: int, messages: list[dict], system: str | None, model: str | None = None) -> str:
     from llm_module import conversations, AVAILABLE_LLM_MODELS
     from lib.llm import MessageRole
+    from lib.permissions import is_llm_model_allowed
 
     base = conversations.get(user_id)
     if base is None:
@@ -64,10 +106,17 @@ async def _llm_complete(botnav, user_id: int, messages: list[dict], system: str,
 
     sub = base.invoke_subagent()
 
-    if system:
-        sub.set_config_param('system_prompt', system)
+    # The caller is untrusted code, it must not reach user's memory and tools
+    sub.memory = {}
+    sub.set_config_param('memory', False)
+    sub.set_config_param('tools', None)
+
+    # Always replaced, otherwise the caller could read user's own system prompt
+    sub.set_config_param('system_prompt', system or DEFAULT_SYSTEM_PROMPT)
 
     if model and model in AVAILABLE_LLM_MODELS:
+        if not is_llm_model_allowed(user_id, AVAILABLE_LLM_MODELS[model]):
+            raise PermissionError(f'Model {model!r} not allowed')
         sub.set_model(AVAILABLE_LLM_MODELS[model])
 
     for msg in messages:
@@ -105,25 +154,19 @@ class WebAppServer:
         else:
             try:
                 response = await handler(request)
+            except web.HTTPException as exc:
+                response = web.json_response({'error': exc.reason}, status=exc.status)
             except Exception as exc:
                 logger.exception(f"Handler error: {exc}")
-                return web.json_response({'error': str(exc)}, status=500)
+                response = web.json_response({'error': 'Internal server error'}, status=500)
             logger.info(f"{request.method} {request.path} -> {response.status}")
 
         response.headers['Access-Control-Allow-Origin'] = '*'
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
         response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-Telegram-Init-Data'
-        response.headers['Content-Security-Policy'] = (
-            "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' https://telegram.org; "
-            "style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: https:; "
-            "media-src 'self' blob: https:; "
-            "connect-src 'self' https:; "
-            "frame-ancestors 'none'"
-        )
+        response.headers.setdefault('Content-Security-Policy', CSP_DEFAULT)
         response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers.setdefault('X-Frame-Options', 'DENY')
         return response
 
     def _setup_static(self) -> None:
@@ -134,12 +177,50 @@ class WebAppServer:
             self.app.router.add_static('/greek/', path=greek_path, name='greek_static')
             logger.info(f"Serving /greek/ from {greek_path}")
 
-        apps_path = os.path.join(webapp_path, 'apps')
-        os.makedirs(apps_path, exist_ok=True)
-        self.app.router.add_static('/apps/', path=apps_path, name='apps_static')
-        logger.info(f"Serving /apps/ from {apps_path}")
+        # Not a static route: apps directories also contain private settings of the users
+        self.apps_path = Path(webapp_path) / 'apps'
+        self.apps_path.mkdir(parents=True, exist_ok=True)
+        self.app_host_path = Path(webapp_path) / 'app_host.html'
+        self.app.router.add_get('/apps/{app_id}/index.html', self._handle_app_host)
+        self.app.router.add_get('/apps/{app_id}/frame', self._handle_app_frame)
+        logger.info(f"Serving /apps/ from {self.apps_path}")
+
+    def _get_app_index(self, request: web.Request) -> Path:
+        app_id = request.match_info['app_id']
+        index_path = self.apps_path / app_id / 'index.html'
+        if not is_valid_app_id(app_id) or not index_path.is_file():
+            raise web.HTTPNotFound()
+        return index_path
+
+    async def _handle_app_host(self, request: web.Request) -> web.StreamResponse:
+        """Trusted page which runs the app in a sandbox"""
+        self._get_app_index(request)
+        return web.FileResponse(self.app_host_path, headers={'Cache-Control': 'no-cache'})
+
+    async def _handle_app_frame(self, request: web.Request) -> web.Response:
+        """The app itself, untrusted code"""
+        html = self._get_app_index(request).read_text(encoding='utf-8')
+        return web.Response(
+            text=_inject_storage_shim(html),
+            content_type='text/html',
+            headers={
+                'Cache-Control': 'no-cache',
+                'Content-Security-Policy': CSP_APP_FRAME,
+                'X-Frame-Options': 'SAMEORIGIN'
+            }
+        )
+
+    async def _handle_app_token(self, request: web.Request) -> web.Response:
+        app_id = request.rel_url.query.get('app_id', '')
+        if not is_valid_app_id(app_id):
+            return web.json_response({'error': 'Invalid app_id'}, status=400)
+        token = create_app_token(request.headers.get('X-Telegram-Init-Data', ''), app_id)
+        if not token:
+            return web.json_response({'error': 'Invalid init data'}, status=401)
+        return web.json_response({'token': token})
 
     def _setup_routes(self) -> None:
+        self.app.router.add_post('/api/app-token', self._handle_app_token)
         self.app.router.add_post('/api/llm', self._handle_llm)
         self.app.router.add_post('/api/replicate', self._handle_replicate)
         self.app.router.add_get('/api/models', self._handle_models)
@@ -147,7 +228,7 @@ class WebAppServer:
         self.app.router.add_post('/api/settings/set', self._handle_settings_set)
 
     async def _handle_llm(self, request: web.Request) -> web.Response:
-        user_id, err = _authenticate_request(request)
+        user_id, _, err = _authenticate_request(request)
         if err:
             return err
         try:
@@ -157,16 +238,18 @@ class WebAppServer:
         messages = body.get('messages')
         if not messages or not isinstance(messages, list):
             return web.json_response({'error': 'messages field required'}, status=400)
-        system = body.get('system', 'You are a helpful assistant.')
+        system = body.get('system')
         model = body.get('model')
         try:
             text = await _llm_complete(self.botnav, user_id, messages, system, model)
+        except PermissionError as exc:
+            return web.json_response({'error': str(exc)}, status=403)
         except ValueError as exc:
             return web.json_response({'error': str(exc)}, status=503)
         return web.json_response({'text': text})
 
     async def _handle_replicate(self, request: web.Request) -> web.Response:
-        user_id, err = _authenticate_request(request)
+        user_id, _, err = _authenticate_request(request)
         if err:
             return err
         from lib.permissions import is_replicate_available, get_allowed_replicate_models
@@ -199,7 +282,7 @@ class WebAppServer:
         return web.json_response({'output': _serialise(output)})
 
     async def _handle_models(self, request: web.Request) -> web.Response:
-        user_id, err = _authenticate_request(request)
+        user_id, _, err = _authenticate_request(request)
         if err:
             return err
         from lib.permissions import get_allowed_replicate_models
@@ -209,33 +292,25 @@ class WebAppServer:
         return web.json_response({'llm': llm_names, 'replicate': replicate_names})
 
     def _settings_path(self, app_id: str, user_id: int) -> Path:
-        apps_root = Path(os.path.dirname(__file__)) / 'webapp' / 'apps'
-        return apps_root / app_id / f'{user_id}.json'
-
-    @staticmethod
-    def _is_valid_app_id(app_id: str) -> bool:
-        parts = app_id.split('_', 1)
-        return len(parts) == 2 and parts[0].isdigit()
+        return self.apps_path / app_id / f'{user_id}.json'
 
     async def _handle_settings_get(self, request: web.Request) -> web.Response:
-        user_id, err = _authenticate_request(request)
+        user_id, app_id, err = _authenticate_request(request)
         if err:
             return err
-        app_id = os.path.basename(request.rel_url.query.get('app_id', ''))
-        if not self._is_valid_app_id(app_id):
-            return web.json_response({'error': 'Invalid app_id'}, status=400)
+        if request.rel_url.query.get('app_id', app_id) != app_id:
+            return web.json_response({'error': 'Access to settings of another app is denied'}, status=403)
         path = self._settings_path(app_id, user_id)
         if not path.exists():
             return web.json_response({})
         return web.json_response(_json.loads(path.read_text(encoding='utf-8')))
 
     async def _handle_settings_set(self, request: web.Request) -> web.Response:
-        user_id, err = _authenticate_request(request)
+        user_id, app_id, err = _authenticate_request(request)
         if err:
             return err
-        app_id = os.path.basename(request.rel_url.query.get('app_id', ''))
-        if not self._is_valid_app_id(app_id):
-            return web.json_response({'error': 'Invalid app_id'}, status=400)
+        if request.rel_url.query.get('app_id', app_id) != app_id:
+            return web.json_response({'error': 'Access to settings of another app is denied'}, status=403)
         try:
             body = await request.json()
         except Exception:
@@ -245,7 +320,7 @@ class WebAppServer:
         path = self._settings_path(app_id, user_id)
         settings = _json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
         settings[body['key']] = body.get('value')
-        path.write_text(_json.dumps(settings), encoding='utf-8')
+        write_json(path, settings)
         return web.json_response({'ok': True})
 
 

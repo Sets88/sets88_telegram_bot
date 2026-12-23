@@ -11,14 +11,17 @@ from functools import partial
 from re import VERBOSE
 
 from telebot.types import Message
-import aiohttp
 
 from logger import logger
 from telebot_nav import TeleBotNav
+from lib.net_guard import fetch_public_url
+from lib.storage import PROJECT_PATH, write_json
 from lib.metalang_executor import MetaLangExecutor
 from lib.metalang_executor import MetalangParser
 from lib.metalang_executor import TaskExecutionError
 
+
+SCHEDULES_PATH = os.path.join(PROJECT_PATH, 'schedules')
 
 message_throttle_locks = {}
 
@@ -50,12 +53,15 @@ class ScheduleExecutor(MetaLangExecutor):
         self.vars = schedule_meta.vars
 
     async def http_get(self, url: str) -> bytes:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status >= 400:
-                    raise TaskExecutionError(f'Error opening url {url}')
+        try:
+            status, body = await fetch_public_url(url)
+        except Exception as exc:
+            raise TaskExecutionError(f'Error opening url {url}: {exc}') from exc
 
-                return await resp.read()
+        if status >= 400:
+            raise TaskExecutionError(f'Error opening url {url}')
+
+        return body
 
     async def json(self, data: str|bytes) -> dict|list:
         return json.loads(data)
@@ -156,19 +162,15 @@ class SchedulesManager:
         return self.schedules_metas.get(user_id, {}).values()
 
     def save_to_file(self, user_id: int) -> None:
-        with open(f'schedules/{user_id}.json', 'w') as f:
-            json.dump(
-                [dict(
-                    user_id=x.user_id,
-                    name=x.name,
-                    interval=x.interval,
-                    code=x.code,
-                    store=x.store,
-                    state=x.state,
-                    humbe_errors=x.humble_errors
-                ) for x in self.schedules_metas[user_id].values()],
-                f
-            )
+        write_json(os.path.join(SCHEDULES_PATH, f'{user_id}.json'), [dict(
+            user_id=x.user_id,
+            name=x.name,
+            interval=x.interval,
+            code=x.code,
+            store=x.store,
+            state=x.state,
+            humbe_errors=x.humble_errors
+        ) for x in self.schedules_metas[user_id].values()])
 
     def get_schedule(self, user_id: int, schedule_name: str) -> ScheduleMeta|None:
         return self.schedules_metas.get(user_id, {}).get(schedule_name)
@@ -213,14 +215,13 @@ class SchedulesManager:
     async def run(self, botnav: TeleBotNav) -> None:
         self.botnav = botnav
 
-        directory = os.path.join(os.path.dirname(__file__), 'schedules')
-        if not os.path.exists(directory):
-            os.mkdir(directory)
+        os.makedirs(SCHEDULES_PATH, exist_ok=True)
 
-        files = [x for x in os.walk(directory)][0][2]
+        for filename in os.listdir(SCHEDULES_PATH):
+            if not filename.endswith('.json'):
+                continue
 
-        for filename in files:
-            with open(os.path.join(directory, filename)) as f:
+            with open(os.path.join(SCHEDULES_PATH, filename)) as f:
                 try:
                     schedules = json.load(f)
                     for schedule_data in schedules:
@@ -292,8 +293,7 @@ class ListSchedulesRouter:
         await botnav.print_buttons(
             botnav.get_user(message).id,
             buttons,
-            cls.format_md_schedule_description(schedule),
-            text='Schedule options:',
+            f'Schedule options:\n{cls.format_md_schedule_description(schedule)}',
             row_width=2,
             parse_mode='MarkdownV2'
         )

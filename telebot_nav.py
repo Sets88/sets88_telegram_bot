@@ -8,8 +8,8 @@ from typing import Coroutine
 
 from telebot import ExceptionHandler
 from telebot.async_telebot import AsyncTeleBot
+from lib.state_storage import SharedStateStorage
 from lib.user_helpers import get_user_display_name
-from telebot.asyncio_storage import StateMemoryStorage
 from telebot.asyncio_storage import StateStorageBase
 from telebot.types import BotCommand
 from telebot.types import BotCommandScopeChat
@@ -48,15 +48,18 @@ class TeleBotNav:
         self,
         token: str,
         exception_handler: Optional[ExceptionHandler] = None,
-        state_storage: Optional[StateStorageBase] = None
+        state_storage: Optional[StateStorageBase] = None,
+        access_checker: Optional[Callable[[int], bool]] = None
     ):
+        # Users who don't pass the check can only reach the global default handler
+        self.access_checker = access_checker
         self.buttons = {}
         self.commands = {}
         self.handlers = {}
         self.global_default_handler = None
 
         if not state_storage:
-            state_storage = StateMemoryStorage()
+            state_storage = SharedStateStorage()
 
         self.bot = AsyncTeleBot(
             token,
@@ -119,7 +122,16 @@ class TeleBotNav:
             BotCommand(x, y) for x, y in commands.items()
         ])
 
+    def has_access(self, user_id: int) -> bool:
+        return self.access_checker is None or self.access_checker(user_id)
+
     async def callback_query_handler(self, call: CallbackQuery) -> None:
+        # Buttons sent to a group are visible to all of its members
+        if not self.has_access(call.from_user.id):
+            logger.info(f"Button press by not allowed user {call.from_user.id} ignored")
+            await self.bot.answer_callback_query(call.id, 'Not allowed')
+            return
+
         func_name = 'unknown'
         if call.data in self.buttons:
             if hasattr(self.buttons[call.data], '__name__'):
@@ -159,6 +171,12 @@ class TeleBotNav:
         async with self.bot.retrieve_data(message.from_user.id, message.chat.id) as state_data:
             try:
                 message.state_data = state_data
+
+                if not self.has_access(user_id):
+                    if self.global_default_handler:
+                        await self.global_default_handler(self, message)
+                    return
+
                 cmd_name = message.text[1:].split()[0] if (message.content_type == 'text' and message.text and message.text.startswith('/')) else ''
                 if cmd_name and 'commands' in state_data and cmd_name in state_data['commands']:
                     await state_data['commands'][cmd_name]['func'](self, message)

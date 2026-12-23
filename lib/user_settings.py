@@ -1,0 +1,70 @@
+"""Settings of every user, kept between restarts"""
+import json
+import os
+from typing import Any
+
+from lib.languages import STUDY_LANGUAGES
+from lib.storage import write_json
+from logger import logger
+
+
+SETTINGS_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'user_settings'))
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    'streaming': True,
+    'stop_button': True,
+    'tool_status': True,
+    'draft_interval': 1.0,
+    'rich_messages': True,
+    'charts': True,
+    'widgets': True,
+    'greek_level': 'A2',
+    'greek_language': 'ru',  # Greek words are translated into it
+}
+
+DRAFT_INTERVALS = (0.5, 1.0, 2.0, 4.0)
+GREEK_LEVELS = ('A1', 'A2', 'B1', 'B2', 'C1', 'C2')
+
+_cache: dict[int, dict[str, Any]] = {}
+
+
+def _get_path(user_id: int) -> str:
+    return os.path.join(SETTINGS_PATH, f'{int(user_id)}.json')
+
+
+def get_settings(user_id: int) -> dict[str, Any]:
+    if user_id not in _cache:
+        saved: dict[str, Any] = {}
+        try:
+            with open(_get_path(user_id), encoding='utf-8') as fh:
+                saved = json.load(fh)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            logger.error(f'Failed to load settings: {exc}')
+
+        settings = dict(DEFAULT_SETTINGS)
+        if isinstance(saved, dict):
+            settings.update({
+                key: value for key, value in saved.items()
+                if key in DEFAULT_SETTINGS and type(value) is type(DEFAULT_SETTINGS[key])
+            })
+        if settings['draft_interval'] not in DRAFT_INTERVALS:
+            settings['draft_interval'] = DEFAULT_SETTINGS['draft_interval']
+        if settings['greek_level'] not in GREEK_LEVELS:
+            settings['greek_level'] = DEFAULT_SETTINGS['greek_level']
+        if settings['greek_language'] not in STUDY_LANGUAGES:
+            settings['greek_language'] = DEFAULT_SETTINGS['greek_language']
+        _cache[user_id] = settings
+    return _cache[user_id]
+
+
+def set_setting(user_id: int, key: str, value: Any) -> None:
+    if key not in DEFAULT_SETTINGS:
+        raise KeyError(key)
+    settings = get_settings(user_id)
+    settings[key] = value
+    try:
+        write_json(_get_path(user_id), settings)
+    except OSError as exc:
+        logger.error(f'Failed to save settings: {exc}')

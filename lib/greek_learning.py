@@ -17,13 +17,50 @@ from enum import Enum
 from random import choice
 
 from logger import logger
+from lib.languages import LANGUAGES
 from lib.llm import openrouter_instance
+from lib.storage import write_bytes, write_json
+from lib.user_settings import get_settings
 import replicate_module
 from replicate.helpers import FileOutput
 import aiohttp
 
 
 DEFAULT_MODEL = "openai/gpt-5-mini"
+
+
+@dataclass(frozen=True)
+class LevelGuide:
+    """What the model has to know about a language level of the user"""
+    vocabulary: str
+    language: str
+    sentence_length: str = "20-30"
+
+
+LEVEL_GUIDES: Dict[str, LevelGuide] = {
+    "A1": LevelGuide(
+        "the most basic words: family, food, numbers, home, simple actions",
+        "very simple, short main clauses, mostly present tense",
+        "8-15"
+    ),
+    "A2": LevelGuide("common, practical everyday vocabulary", "simple, clear, everyday language"),
+    "B1": LevelGuide(
+        "work, travel, health, feelings and opinions; avoid the basic words every beginner knows",
+        "connected speech with common subordinate clauses and different tenses"
+    ),
+    "B2": LevelGuide(
+        "abstract notions, society, media, common idioms and collocations; avoid basic everyday words",
+        "complex sentences, passive voice, participles and idiomatic expressions"
+    ),
+    "C1": LevelGuide(
+        "less frequent, precise, formal and academic words, idioms; avoid words known at B1 and below",
+        "sophisticated syntax, nuanced and formal style, idioms"
+    ),
+    "C2": LevelGuide(
+        "rare, literary and highly specialised words, subtle synonyms, learned expressions of Modern Greek",
+        "the language of an educated native speaker: literary or journalistic style, rich idioms"
+    ),
+}
 
 
 VERB_FORM_LABELS: list[str] = [
@@ -56,6 +93,9 @@ ADJECTIVE_FORM_LABELS: list[str] = [
 ]
 
 
+# Greek used to be learned only from Russian. The files of the users and the API still call the translation
+# "russian", whatever language it is in.
+
 class ExerciseDirection(Enum):
     """Direction of translation exercise"""
     GREEK_TO_RUSSIAN = "greek_to_russian"
@@ -70,7 +110,7 @@ class ExerciseType(Enum):
 
 @dataclass
 class Word:
-    """Represents a Greek-Russian word pair"""
+    """Represents a Greek word and its translation"""
     id: str
     greek: str
     russian: str
@@ -126,6 +166,11 @@ class LearnedWord:
     total_correct: int
     word_type: str = ""
     lists: List[str] = None  # List of list IDs this word belongs to
+    # Kept for the case the word is learned again
+    srs_interval: int = 1
+    srs_ease_factor: float = 2.5
+    srs_repetitions: int = 0
+    srs_next_review: Optional[str] = None
 
     def __post_init__(self):
         if self.lists is None:
@@ -143,7 +188,11 @@ class LearnedWord:
             level=word.level,
             total_exercises=word.exercise_count,
             total_correct=word.correct_count,
-            lists=word.lists.copy() if word.lists else []
+            lists=word.lists.copy() if word.lists else [],
+            srs_interval=word.srs_interval,
+            srs_ease_factor=word.srs_ease_factor,
+            srs_repetitions=word.srs_repetitions,
+            srs_next_review=word.srs_next_review
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -327,27 +376,48 @@ class GreekLearningManager:
 
     def __init__(self, user_id: int):
         self.user_id = user_id
+        # Fixed here, so a long request ends in the language it was started with
+        self.language_code = get_settings(user_id)['greek_language']
+        self.language, self.script = LANGUAGES[self.language_code]
         self._lock = asyncio.Lock()  # For concurrent file write protection
+
+    def get_level(self) -> str:
+        """Language level chosen by the user in the app"""
+        return get_settings(self.user_id)['greek_level']
+
+    def _detect_language(self, text: str) -> Optional[str]:
+        """'greek', 'translation' or None if it is neither of them or both"""
+        is_greek = bool(re.search(r'[\u0370-\u03FF\u1F00-\u1FFF]', text))
+        pattern = r'[\u0400-\u04FF]' if self.script == 'cyrillic' else r'[A-Za-z\u00C0-\u024F]'
+        is_translation = bool(re.search(pattern, text))
+        if is_greek == is_translation:
+            return None
+        return 'greek' if is_greek else 'translation'
 
     # ========== File Path Helpers ==========
 
+    def _get_filename(self, name: Any) -> str:
+        """Every language has its own files, the ones without a suffix are Russian"""
+        suffix = '' if self.language_code == 'ru' else f'_{self.language_code}'
+        return os.path.basename(f'{name}{suffix}.json')
+
     def _get_words_path(self) -> str:
         """Get path to user's current learning words file"""
-        filename = os.path.basename(f'{self.user_id}.json')
+        filename = self._get_filename(self.user_id)
         return os.path.abspath(
             os.path.join(os.path.dirname(__file__), '..', 'greek_words', filename)
         )
 
     def _get_learned_path(self) -> str:
         """Get path to user's learned words file"""
-        filename = os.path.basename(f'{self.user_id}.json')
+        filename = self._get_filename(self.user_id)
         return os.path.abspath(
             os.path.join(os.path.dirname(__file__), '..', 'greek_learned', filename)
         )
 
     def _get_stats_path(self) -> str:
         """Get path to user's statistics file"""
-        filename = os.path.basename(f'{self.user_id}.json')
+        filename = self._get_filename(self.user_id)
         return os.path.abspath(
             os.path.join(os.path.dirname(__file__), '..', 'greek_stats', filename)
         )
@@ -355,7 +425,7 @@ class GreekLearningManager:
     def _get_word_forms_cache_path(self, greek_word: str) -> str:
         """Get path to cached word forms file based on word hash"""
         word_hash = get_word_hash(greek_word)
-        filename = os.path.basename(f'{word_hash}.json')
+        filename = self._get_filename(word_hash)
         return os.path.abspath(
             os.path.join(os.path.dirname(__file__), '..', 'greek_word_forms', filename)
         )
@@ -387,8 +457,7 @@ class GreekLearningManager:
                         return False
 
                     # Save to file
-                    with open(cache_path, 'wb') as f:
-                        f.write(await response.read())
+                    write_bytes(cache_path, await response.read())
 
             logger.info(f"Cached audio file: {cache_path}")
             return True
@@ -427,8 +496,7 @@ class GreekLearningManager:
             }
 
             try:
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                write_json(path, data, ensure_ascii=False, indent=2)
             except Exception as exc:
                 logger.error(f"Error saving words for user {self.user_id}: {exc}")
 
@@ -459,8 +527,7 @@ class GreekLearningManager:
             }
 
             try:
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                write_json(path, data, ensure_ascii=False, indent=2)
             except Exception as exc:
                 logger.error(f"Error saving learned words for user {self.user_id}: {exc}")
 
@@ -486,8 +553,7 @@ class GreekLearningManager:
             os.makedirs(os.path.dirname(path), exist_ok=True)
 
             try:
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(stats.to_dict(), f, ensure_ascii=False, indent=2)
+                write_json(path, stats.to_dict(), ensure_ascii=False, indent=2)
             except Exception as exc:
                 logger.error(f"Error saving stats for user {self.user_id}: {exc}")
 
@@ -598,6 +664,11 @@ class GreekLearningManager:
             word_type=learned_word.word_type,
             exercise_count=learned_word.total_exercises,
             correct_count=learned_word.total_correct,
+            lists=learned_word.lists.copy(),
+            srs_interval=learned_word.srs_interval,
+            srs_ease_factor=learned_word.srs_ease_factor,
+            srs_repetitions=learned_word.srs_repetitions,
+            srs_next_review=learned_word.srs_next_review,
             last_practiced=None
         )
         words.append(word)
@@ -625,28 +696,22 @@ class GreekLearningManager:
     async def update_word_srs(self, word_id: str, rating: int) -> bool:
         """Update SRS fields for a word after Anki rating. rating: 0=Again, 3=Good, 5=Easy"""
         path = self._get_words_path()
-        if not os.path.exists(path):
-            return False
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return False
 
-        found = False
-        for word in data.get('words', []):
-            if word.get('id') == word_id:
-                calculate_srs(word, rating)
-                found = True
-                break
-
-        if not found:
-            return False
-
+        # Ratings come in the background one after another, so the file is read under the lock as well
         async with self._lock:
             try:
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError):
+                return False
+
+            word = next((w for w in data.get('words', []) if w.get('id') == word_id), None)
+            if word is None:
+                return False
+            calculate_srs(word, rating)
+
+            try:
+                write_json(path, data, ensure_ascii=False, indent=2)
             except Exception as exc:
                 logger.error(f"Error saving SRS for user {self.user_id}: {exc}")
                 return False
@@ -707,8 +772,7 @@ class GreekLearningManager:
             }
 
             try:
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                write_json(path, data, ensure_ascii=False, indent=2)
                 logger.info(f"Saved word forms to cache for '{greek}' (hash: {word_hash})")
             except Exception as exc:
                 logger.error(f"Error saving word forms cache for '{greek}': {exc}")
@@ -763,8 +827,9 @@ class GreekLearningManager:
 
     async def fetch_words_from_openai(self, count: int = 5, topic: Optional[str] = None) -> List[Word]:
         """
-        Fetch new Greek-Russian word pairs from OpenAI via OpenRouter
+        Fetch new Greek words with translations of the user's level from OpenAI via OpenRouter
         """
+        level = self.get_level()
         # Get already learned words to exclude
         learned_greek_words = await self.get_all_learned_word_texts()
         current_words = await self.load_words()
@@ -784,11 +849,11 @@ class GreekLearningManager:
             topic_instruction = f"\n- Words must be related to the topic: \"{topic.strip()}\" (use vocabulary specific to this topic/theme)"
 
         # Build prompt
-        prompt = f"""You are a Greek language teacher. Generate {count} Greek words at A2 level (basic everyday vocabulary) with Russian translations.
+        prompt = f"""You are a Greek language teacher. Generate {count} Greek words at {level} level (CEFR) with {self.language} translations.
 
 Requirements:
-- Only A2 level words (common, practical everyday vocabulary)
-- Accurate Russian translations
+- Only {level} level words ({LEVEL_GUIDES[level].vocabulary})
+- Accurate {self.language} translations
 - No duplicates from the excluded list{exclusion_text}
 - Modern Greek words (avoid archaic/ancient terms){topic_instruction}
 - Word types are important, possible values are: noun, verb, adjective, adverb, pronoun, preposition, conjunction, interjection, other
@@ -796,9 +861,9 @@ Requirements:
 Format your response as a valid JSON object with this structure:
 {{
   "words": [
-    {{"greek": "word_in_greek", "russian": "translation_in_russian", "level": "A2", "type": "verb"}},
-    {{"greek": "word_in_greek2", "russian": "translation_in_russian2", "level": "A2", "type": "adjective"}},
-    {{"greek": "word_in_greek3", "russian": "translation_in_russian3", "level": "A2", "type": "noun"}}
+    {{"greek": "word_in_greek", "translation": "translation_in_{self.language}", "level": "{level}", "type": "verb"}},
+    {{"greek": "word_in_greek2", "translation": "translation_in_{self.language}2", "level": "{level}", "type": "adjective"}},
+    {{"greek": "word_in_greek3", "translation": "translation_in_{self.language}3", "level": "{level}", "type": "noun"}}
   ]
 }}
 
@@ -828,8 +893,8 @@ Respond ONLY with the JSON object, no additional text."""
             for word_data in data.get('words', []):
                 word = Word.create(
                     greek=word_data['greek'],
-                    russian=word_data['russian'],
-                    level=word_data.get('level', 'A2'),
+                    russian=word_data['translation'],
+                    level=word_data.get('level') or level,
                     word_type=word_data.get('type', 'unknown')
                 )
                 new_words.append(word)
@@ -903,10 +968,13 @@ Respond ONLY with the JSON object, no additional text."""
     ) -> Exercise:
         """
         Generate exercise sentence using OpenAI via OpenRouter
-        Direction: Greek→Russian or Russian→Greek
+        Direction: from Greek or to Greek
         verb_preferences: Optional dict with 'tenses' and 'persons' lists
         topic: Optional topic to bias the sentence context (e.g. 'vacation', 'hospital')
         """
+        level = self.get_level()
+        guide = LEVEL_GUIDES[level]
+
         # Build topic instruction if provided
         topic_instruction = ""
         if topic and topic.strip():
@@ -953,36 +1021,36 @@ Respond ONLY with the JSON object, no additional text."""
                     verb_instructions += "- Use 2nd person singular or plural (imperative has no other persons)\n"
 
         if direction == ExerciseDirection.GREEK_TO_RUSSIAN:
-            # Generate Greek sentence, ask to find Russian translation
-            russian_word = choice([x.strip() for x in re.split('[,/]', word.russian) if x.strip()])
-            prompt = f"""Generate a Greek sentence at A2 level using the word "{word.greek}" (meaning in Russian: {russian_word}).
+            # Generate Greek sentence, ask to find the word in it
+            translated_word = choice([x.strip() for x in re.split('[,/]', word.russian) if x.strip()])
+            prompt = f"""Generate a Greek sentence at {level} level (CEFR) using the word "{word.greek}" (meaning in {self.language}: {translated_word}).
 
 Requirements:
-1. Sentence must be at A2 level (simple, clear, everyday language)
-2. Sentence must be 20-30 words long to provide good context
+1. Sentence must be at {level} level ({guide.language}), even if the target word itself is of another level
+2. Sentence must be {guide.sentence_length} words long to provide good context
 3. Mark ONLY the target word "{word.greek}"(in ANY form of the word) with double square brackets: [[{word.greek}]]
 4. The marked word can be in any form(plural, case, tense, third person) or a common inflected form
-5. Provide Russian translation of the entire sentence
-6. Generate correct translation of the marked word into Russian{verb_instructions}
+5. Provide {self.language} translation of the entire sentence
+6. Generate correct translation of the marked word into {self.language}{verb_instructions}
 7. Modern Greek (avoid archaic/ancient terms){topic_instruction}
 
 Format as a valid JSON object:
 {{
   "sentence": "Greek sentence with [[target_word]]",
-  "translation": "Russian translation of whole sentence with [[russian_word]]"
+  "translation": "{self.language} translation of whole sentence with [[translated_word]]"
 }}
 
 Respond ONLY with the JSON object, no additional text."""
 
         else:  # RUSSIAN_TO_GREEK
-            # Generate Russian sentence, ask to find Greek translation
-            russian_word = choice([x.strip() for x in re.split('[,/]', word.russian) if x.strip()])
-            prompt = f"""Generate a Russian sentence at A2 level using the word "{russian_word}" (Greek translation: {word.greek})
+            # Generate a sentence in the language of the user, ask to find the word in it
+            translated_word = choice([x.strip() for x in re.split('[,/]', word.russian) if x.strip()])
+            prompt = f"""Generate a sentence in {self.language} for a learner of Greek at {level} level (CEFR) using the word "{translated_word}" (Greek translation: {word.greek})
 
 Requirements:
-1. Sentence must be simple and clear (A2 level)
-2. Sentence must be 20-30 words long to provide good context
-3. Mark ONLY the target word "{russian_word}"(in ANY form of the word) with double square brackets: [[{russian_word}]]
+1. Sentence and its Greek translation must be at {level} level ({guide.language}), even if the target word itself is of another level
+2. Sentence must be {guide.sentence_length} words long to provide good context
+3. Mark ONLY the target word "{translated_word}"(in ANY form of the word) with double square brackets: [[{translated_word}]]. Mark it exactly once, as one unbroken piece of the sentence
 4. The marked word can be in any form(plural, case, tense, third person) or a common inflected form
 5. Provide Greek translation of the entire sentence
 6. In the Greek translation, mark the corresponding Greek word with brackets: [[{word.greek}]]
@@ -991,7 +1059,7 @@ Requirements:
 
 Format as a valid JSON object:
 {{
-  "sentence": "Russian sentence with [[target_word]]",
+  "sentence": "{self.language} sentence with [[target_word]]",
   "translation": "Greek translation with [[greek_word]]"
 }}
 
@@ -1057,7 +1125,7 @@ Respond ONLY with the JSON object, no additional text."""
 
     async def generate_word_forms(self, greek_word: str, russian_word: str, word_type: str) -> List[Dict[str, str]]:
         """
-        Generate various forms of a Greek word with Russian translations using OpenAI via OpenRouter
+        Generate various forms of a Greek word with translations using OpenAI via OpenRouter
         Returns list of forms with labels
         Uses file cache (based on word hash) to avoid repeated API calls
         """
@@ -1066,18 +1134,20 @@ Respond ONLY with the JSON object, no additional text."""
         if cached_forms is not None:
             logger.info(f"Using cached word forms for '{greek_word}'")
             return cached_forms
+
+        meaning = f'{self.language}: {russian_word}' if russian_word else f'translate the forms into {self.language}'
         # Build prompt based on word type
         if word_type.lower() == 'verb':
             labels_json = '\n'.join(
-                f'  {{"label": "{lbl}", "greek": "...", "russian": "..."}}'
+                f'  {{"label": "{lbl}", "greek": "...", "translation": "..."}}'
                 for lbl in VERB_FORM_LABELS
             )
-            prompt = f"""Generate the grammatical forms of the Greek verb "{greek_word}" (Russian: {russian_word}).
+            prompt = f"""Generate the grammatical forms of the Greek verb "{greek_word}" ({meaning}).
 
 Rules:
 1. The input may be any conjugated form — find the lemma (1st person singular present active).
 2. Return EXACTLY these {len(VERB_FORM_LABELS)} entries in this exact order, using the label names verbatim.
-3. If a form does not exist for this verb, use empty strings for "greek" and "russian".
+3. If a form does not exist for this verb, use empty strings for "greek" and "translation".
 4. Do NOT add any extra entries beyond this list.
 5. Modern Greek only (no archaic forms).
 
@@ -1090,15 +1160,15 @@ Respond ONLY with the JSON array, no other text."""
 
         elif word_type.lower() == 'noun':
             labels_json = '\n'.join(
-                f'  {{"label": "{lbl}", "greek": "...", "russian": "..."}}'
+                f'  {{"label": "{lbl}", "greek": "...", "translation": "..."}}'
                 for lbl in NOUN_FORM_LABELS
             )
-            prompt = f"""Generate the grammatical forms of the Greek noun "{greek_word}" (Russian: {russian_word}).
+            prompt = f"""Generate the grammatical forms of the Greek noun "{greek_word}" ({meaning}).
 
 Rules:
 1. The input may be any inflected form — find the lemma (nominative singular).
 2. Return EXACTLY these {len(NOUN_FORM_LABELS)} entries in this exact order, using the label names verbatim.
-3. If a form does not exist (e.g. no plural), use empty strings for "greek" and "russian".
+3. If a form does not exist (e.g. no plural), use empty strings for "greek" and "translation".
 4. Do NOT add any extra entries beyond this list.
 5. Modern Greek only (no archaic forms).
 
@@ -1111,15 +1181,15 @@ Respond ONLY with the JSON array, no other text."""
 
         elif word_type.lower() == 'adjective':
             labels_json = '\n'.join(
-                f'  {{"label": "{lbl}", "greek": "...", "russian": "..."}}'
+                f'  {{"label": "{lbl}", "greek": "...", "translation": "..."}}'
                 for lbl in ADJECTIVE_FORM_LABELS
             )
-            prompt = f"""Generate the grammatical forms of the Greek adjective "{greek_word}" (Russian: {russian_word}).
+            prompt = f"""Generate the grammatical forms of the Greek adjective "{greek_word}" ({meaning}).
 
 Rules:
 1. The input may be any inflected form — find the lemma (masculine nominative singular).
 2. Return EXACTLY these {len(ADJECTIVE_FORM_LABELS)} entries in this exact order, using the label names verbatim.
-3. If a form does not exist, use empty strings for "greek" and "russian".
+3. If a form does not exist, use empty strings for "greek" and "translation".
 4. Do NOT add any extra entries beyond this list.
 5. Modern Greek only (no archaic forms).
 
@@ -1132,11 +1202,11 @@ Respond ONLY with the JSON array, no other text."""
 
         else:
             # Unknown word type — ask AI to determine it and produce forms
-            prompt = f"""Analyze the Greek word "{greek_word}" (Russian: {russian_word}) and provide its grammatical forms.
+            prompt = f"""Analyze the Greek word "{greek_word}" ({meaning}) and provide its grammatical forms.
 
 Rules:
 1. The input may be any inflected form — find and return the base form (lemma) FIRST.
-2. Return a JSON array. Each entry must have exactly three keys: "label", "greek", "russian".
+2. Return a JSON array. Each entry must have exactly three keys: "label", "greek", "translation".
 3. Do NOT include meta-entries like "Type", "Note", "Notes on usage" — only actual word forms.
 4. Keep labels short and consistent (e.g. "Nominative singular", "Present / εγώ").
 5. Modern Greek only (no archaic forms).
@@ -1165,6 +1235,15 @@ Respond ONLY with the JSON array, no other text."""
                 logger.error(f"Expected list, got: {type(forms)}")
                 return []
 
+            forms = [
+                {
+                    'label': form.get('label') or '',
+                    'greek': form.get('greek') or '',
+                    'russian': form.get('translation') or ''
+                }
+                for form in forms if isinstance(form, dict)
+            ]
+
             logger.info(f"Generated {len(forms)} forms for word '{greek_word}'")
 
             # Save to cache for future use (indexed by word hash)
@@ -1180,12 +1259,12 @@ Respond ONLY with the JSON array, no other text."""
             logger.error(f"Error generating word forms: {exc}")
             return []
 
-    async def translate_russian_to_greek(self, russian_word: str) -> Dict[str, str]:
+    async def translate_to_greek(self, text: str) -> Dict[str, str]:
         """
-        Translate Russian word to Greek using OpenAI
+        Translate a word of the user's language to Greek using OpenAI
         Returns dict with 'greek', 'russian', 'word_type'
         """
-        prompt = f"""Translate the Russian word "{russian_word}" to Greek.
+        prompt = f"""Translate the {self.language} word "{text}" to Greek.
 
 Provide:
 1. The Greek translation (base form)
@@ -1195,7 +1274,6 @@ Provide:
 Format as a valid JSON object:
 {{
   "greek": "greek_word",
-  "russian": "{russian_word}",
   "word_type": "noun/verb/adjective/etc"
 }}
 
@@ -1219,24 +1297,28 @@ Respond ONLY with the JSON object, no additional text."""
             # Parse JSON
             translation = json.loads(content)
 
-            logger.info(f"Translated '{russian_word}' to '{translation.get('greek')}'")
-            return translation
+            logger.info(f"Translated '{text}' to '{translation.get('greek')}'")
+            return {
+                'greek': translation.get('greek') or '',
+                'russian': text,
+                'word_type': translation.get('word_type') or 'unknown'
+            }
 
         except json.JSONDecodeError as exc:
             logger.error(f"Failed to parse translation JSON: {exc}")
             logger.error(f"Response was: {content}")
             return {}
         except Exception as exc:
-            logger.error(f"Error translating Russian to Greek: {exc}")
+            logger.error(f"Error translating to Greek: {exc}")
             return {}
 
     async def add_custom_word(self, word_text: str, language: str = 'auto') -> Dict[str, Any]:
         """
-        Add a custom word entered by user (in Russian or Greek)
+        Add a custom word entered by user (in Greek or in the user's language)
 
         Args:
-            word_text: The word to add (in Russian or Greek)
-            language: 'russian', 'greek', or 'auto' to detect automatically
+            word_text: The word to add
+            language: 'greek', 'translation', or 'auto' to detect automatically
 
         Returns:
             Dict with 'success' and 'word' (Word object as dict) or 'error'
@@ -1245,38 +1327,30 @@ Respond ONLY with the JSON object, no additional text."""
             word_text = word_text.strip()
 
             if not word_text:
-                return {'success': False, 'error': 'Word cannot be empty'}
+                return {'success': False, 'error': 'Enter a word'}
 
             # Auto-detect language if needed
             if language == 'auto':
-                # Simple language detection based on character sets
-                greek_chars = any('\u0370' <= c <= '\u03FF' or '\u1F00' <= c <= '\u1FFF' for c in word_text)
-                russian_chars = any('\u0400' <= c <= '\u04FF' for c in word_text)
+                language = self._detect_language(word_text)
+                if not language:
+                    return {'success': False, 'error': f'Enter a word in Greek or {self.language}'}
 
-                if greek_chars and not russian_chars:
-                    language = 'greek'
-                elif russian_chars and not greek_chars:
-                    language = 'russian'
-                else:
-                    return {'success': False, 'error': 'Could not detect language. Please enter word in Greek or Russian.'}
-
-            if language == 'russian':
-                # Translate Russian to Greek
-                translation = await self.translate_russian_to_greek(word_text)
+            if language == 'translation':
+                translation = await self.translate_to_greek(word_text)
 
                 if not translation or not translation.get('greek'):
-                    return {'success': False, 'error': 'Failed to translate word to Greek'}
+                    return {'success': False, 'error': 'Couldn’t translate the word into Greek'}
 
                 greek_word = translation['greek']
                 russian_word = word_text
                 word_type = translation.get('word_type', 'unknown')
 
             elif language == 'greek':
-                # Get Russian translation and word type from OpenAI
-                prompt = f"""Translate the Greek word "{word_text}" to Russian and determine its word type.
+                # Get translation and word type from OpenAI
+                prompt = f"""Translate the Greek word "{word_text}" to {self.language} and determine its word type.
 
 Provide:
-1. The Russian translation
+1. The {self.language} translation
 2. The word type (noun/verb/adjective/etc.)
 3. Modern Greek form (avoid archaic/ancient terms)
 4. Word types are important, possible values are: noun, verb, adjective, adverb, pronoun, preposition, conjunction, interjection, other
@@ -1284,7 +1358,7 @@ Provide:
 Format as a valid JSON object:
 {{
   "greek": "{word_text}",
-  "russian": "russian_translation",
+  "translation": "translation_in_{self.language}",
   "word_type": "noun/verb/adjective/etc"
 }}
 
@@ -1305,11 +1379,11 @@ Respond ONLY with the JSON object, no additional text."""
 
                 translation = json.loads(content)
 
-                if not translation or not translation.get('russian'):
-                    return {'success': False, 'error': 'Failed to translate Greek word to Russian'}
+                if not translation or not translation.get('translation'):
+                    return {'success': False, 'error': f'Couldn’t translate the word into {self.language}'}
 
                 greek_word = word_text
-                russian_word = translation['russian']
+                russian_word = translation['translation']
                 word_type = translation.get('word_type', 'unknown')
 
             else:
@@ -1322,19 +1396,19 @@ Respond ONLY with the JSON object, no additional text."""
             # Check in current learning words
             for w in current_words:
                 if w.greek.lower() == greek_word.lower():
-                    return {'success': False, 'error': f'Word "{greek_word}" is already in your learning list'}
+                    return {'success': False, 'error': f'The word “{greek_word}” is already in learning'}
 
             # Check in learned words
             for w in learned_words:
                 if w.greek.lower() == greek_word.lower():
-                    return {'success': False, 'error': f'Word "{greek_word}" is already learned'}
+                    return {'success': False, 'error': f'The word “{greek_word}” is already learned'}
 
             # Create new word
             new_word = Word.create(
                 greek=greek_word,
                 russian=russian_word,
                 word_type=word_type,
-                level="A2"
+                level=self.get_level()
             )
 
             # Add to learning list
@@ -1349,10 +1423,10 @@ Respond ONLY with the JSON object, no additional text."""
 
         except json.JSONDecodeError as exc:
             logger.error(f"Failed to parse OpenAI JSON response: {exc}")
-            return {'success': False, 'error': 'Failed to process word with AI'}
+            return {'success': False, 'error': 'Couldn’t process the word, please try again'}
         except Exception as exc:
             logger.error(f"Error adding custom word: {exc}")
-            return {'success': False, 'error': f'Internal error: {str(exc)}'}
+            return {'success': False, 'error': 'Couldn’t add the word, please try again'}
 
     def _is_single_word(self, text: str) -> bool:
         """
@@ -1370,7 +1444,7 @@ Respond ONLY with the JSON object, no additional text."""
 
         Args:
             text: Text to convert to speech
-            language: 'greek', 'russian', or 'auto' to detect automatically
+            language: 'greek', 'translation', or 'auto' to detect automatically
 
         Returns:
             Dict with 'type' ('file' or 'url') and 'path', or None if generation failed
@@ -1378,16 +1452,9 @@ Respond ONLY with the JSON object, no additional text."""
         try:
             # Auto-detect language if needed
             if language == 'auto':
-                greek_chars = any('\u0370' <= c <= '\u03FF' or '\u1F00' <= c <= '\u1FFF' for c in text)
-                russian_chars = any('\u0400' <= c <= '\u04FF' for c in text)
-
-                if greek_chars and not russian_chars:
-                    language = 'greek'
-                elif russian_chars and not greek_chars:
-                    language = 'russian'
-                else:
-                    # Default to greek if can't determine
-                    language = 'greek'
+                language = self._detect_language(text) or 'greek'
+            # The name is a part of the cache key: the same letters sound differently in different languages
+            language = 'greek' if language == 'greek' else self.language.lower()
 
             # Determine if this is a word or sentence
             is_word = self._is_single_word(text)
@@ -1400,7 +1467,7 @@ Respond ONLY with the JSON object, no additional text."""
                     return {'type': 'file', 'path': cache_path}
             else:
                 # Check LRU cache for sentences
-                cached_url = _sentence_audio_cache.get(text)
+                cached_url = _sentence_audio_cache.get(f'{language}:{text}')
                 if cached_url:
                     logger.info(f"Audio cache HIT (LRU) for sentence: {text[:50]}...")
                     return {'type': 'url', 'path': cached_url}
@@ -1421,11 +1488,23 @@ Respond ONLY with the JSON object, no additional text."""
             logger.info(f"Generating speech for text: {text[:50]}... (language: {language}, is_word: {is_word})")
 
             # Call replicate_execute synchronously (we'll wrap it in async context)
-            result = await asyncio.to_thread(
-                replicate_module.replicate_execute,
-                model_info['replicate_id'],
-                input_data
-            )
+            result = None
+            if language != 'greek' and self.script == 'latin':
+                # Unlike Greek and Cyrillic, a single Latin word does not tell what language it is in
+                try:
+                    result = await asyncio.to_thread(
+                        replicate_module.replicate_execute,
+                        model_info['replicate_id'],
+                        {**input_data, 'language_boost': self.language}
+                    )
+                except Exception as exc:
+                    logger.warning(f'Speech with the language hint {self.language} failed: {exc}')
+            if not result:
+                result = await asyncio.to_thread(
+                    replicate_module.replicate_execute,
+                    model_info['replicate_id'],
+                    input_data
+                )
 
             # Extract URL from result
             audio_url = None
@@ -1461,7 +1540,7 @@ Respond ONLY with the JSON object, no additional text."""
                     return {'type': 'url', 'path': audio_url}
             else:
                 # For sentences, cache URL in LRU and return URL
-                _sentence_audio_cache.set(text, audio_url)
+                _sentence_audio_cache.set(f'{language}:{text}', audio_url)
                 return {'type': 'url', 'path': audio_url}
 
         except Exception as exc:

@@ -3,14 +3,12 @@ import base64
 from typing import Callable, Coroutine, Type
 import functools
 from typing import Any
+from contextlib import aclosing
 from io import BytesIO
-import json
 import os
 
-from telebot.types import Message
-from openai import RateLimitError
+from telebot.types import Message, MessageGenerationStopped
 from pydub import AudioSegment
-import telegramify_markdown
 from telebot.asyncio_helper import ApiTelegramException
 
 import config
@@ -18,11 +16,17 @@ from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType, L
 from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
-from lib.utils import ConvEncoder, MessageSplitter
+from lib.storage import write_json
+from lib.telegram_format import RICH_OUTPUT_HINT
+from lib.telegram_reply import ReplySender, stop_generation
+from lib.user_settings import DRAFT_INTERVALS, get_settings, set_setting
+from lib.utils import ConvEncoder
+from lib.widgets import are_widgets_blocked
 from lib.chat_roles import get_chat_roles
 from lib.agents import (
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool, AgentTool,
-    SubAgentCommonTool, SubAgentWebAppTool
+    MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
+    ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
 )
 from lib.agents import DEFAULT_DRAWING_MODEL, DIFFUSION_MODELS_IMAGE_FIELDS, OPENAI_IMAGE_MODELS
 from telebot_nav import TeleBotNav
@@ -59,7 +63,9 @@ AVAILABLE_LLM_MODELS = {
 CHAT_ROLES = get_chat_roles(AVAILABLE_LLM_MODELS, config.DEFAULT_LLM_MODEL)
 
 DEFAULT_TOOLS: list[Type[AgentTool]] = [
-    OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool, SubAgentCommonTool, SubAgentWebAppTool
+    OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool,
+    MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
+    ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
 ]
 
 SPEECH_MODELS = [
@@ -106,23 +112,23 @@ def get_model_title(model: LLMModel) -> str:
     return title
 
 
-async def send_md_formated_or_plain(botnav: TeleBotNav, message: Message, text: str) -> None:
-    prettify_answers: bool = message.state_data.get('prettify_answers', True)
-    speech_model: str = message.state_data.get('speech_model', 'Off')
+def get_enabled_features(user_id: int, is_private: bool) -> set[str]:
+    """Tools which show something in the chat, Telegram allows widgets only in private chats"""
+    settings = get_settings(user_id)
+    return {name for name in ('charts', 'widgets') if settings[name] and is_private}
 
-    if speech_model != 'Off':
-        await openai_send_speech(botnav, message, text, speech_model)
-        return
 
-    if not prettify_answers:
-        await botnav.bot.send_message(message.chat.id, text)
-        return
-    try:
-        md_text = telegramify_markdown.standardize(text)
-        await botnav.bot.send_message(message.chat.id, md_text, parse_mode='MarkdownV2')
-    except Exception:
-        logger.exception("Failed to send md formatted message, sending plain text")
-        await botnav.bot.send_message(message.chat.id, text)
+def describe_error(exc: Exception) -> str:
+    status = getattr(exc, 'status_code', None)
+    if status in (429, 503, 529):
+        return 'The model is overloaded or its limit is reached, try again later'
+    if status in (401, 403, 404):
+        return 'This model is not available, choose another one in the options'
+    return 'Something went wrong, try again later'
+
+
+def is_context_exceeded(exc: Exception) -> bool:
+    return getattr(exc, 'code', None) == 'context_length_exceeded' or 'prompt is too long' in str(exc)
 
 
 def get_available_models(botnav: TeleBotNav, message: Message) -> dict[str, LLMModel]:
@@ -153,13 +159,7 @@ def get_or_create_conversation(botnav: TeleBotNav, message: Message) -> Conversa
 
 
 def save_conversation_to_file(user: str, conversation: ConversationManager) -> None:
-    if not os.path.exists(CONV_PATH):
-        os.mkdir(CONV_PATH)
-    json.dump(
-        conversation.dump(),
-        open(os.path.join(CONV_PATH, f"{user}_{conversation.id}.json"), "w"),
-        cls=ConvEncoder
-    )
+    write_json(os.path.join(CONV_PATH, f"{user}_{conversation.id}.json"), conversation.dump(), cls=ConvEncoder)
 
 
 def set_role(botnav: TeleBotNav, message: Message, conversation: ConversationManager, role: str) -> None:
@@ -477,6 +477,62 @@ class LLMRouter:
         await cls.show_chat_options(botnav, message)
 
     @classmethod
+    async def show_telegram_features(cls, botnav: TeleBotNav, message: Message) -> None:
+        settings = get_settings(botnav.get_user(message).id)
+
+        titles = {
+            'streaming': '⚡ Streaming answers',
+            'stop_button': '⏹ Stop button',
+            'tool_status': '🔧 Show used tools',
+            'rich_messages': '📰 Rich messages',
+            'charts': '📊 Charts',
+            'widgets': '🧩 HTML widgets',
+        }
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
+            f'{title} {"✅" if settings[key] else "❌"}': functools.partial(cls.toggle_telegram_feature, key)
+            for key, title in titles.items()
+        }
+        if are_widgets_blocked():
+            note = 'Telegram does not allow bots to send widgets now: charts are sent as pictures, other widgets are off.'
+        else:
+            note = 'If Telegram refuses a widget, a chart is sent as a picture.'
+        buttons[f'⏱ Streaming update interval({settings["draft_interval"]:g}s)'] = cls.switch_draft_interval
+        buttons['⬅️ Back'] = cls.show_chat_options
+
+        await botnav.print_buttons(
+            message.chat.id,
+            buttons,
+            message_to_rewrite=message,
+            text=(
+                'Telegram features:\n\n'
+                '⚡ Streaming - the answer appears while it is being generated. '
+                'Stop button, used tools and interval work only with streaming\n'
+                '📰 Rich - tables, headings and formulas, needs "Prettify answers"\n'
+                f'📊 Charts and 🧩 widgets - the model can show interactive blocks in the chat. {note}\n\n'
+                'Streaming, charts and widgets work only in private chats. '
+                'If something is not displayed, update Telegram or turn the feature off.'
+            ),
+            row_width=1,
+        )
+
+    @classmethod
+    async def toggle_telegram_feature(cls, key: str, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        set_setting(user_id, key, not get_settings(user_id)[key])
+        await cls.show_telegram_features(botnav, message)
+
+    @classmethod
+    async def switch_draft_interval(cls, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        position = DRAFT_INTERVALS.index(get_settings(user_id)['draft_interval'])
+        set_setting(user_id, 'draft_interval', DRAFT_INTERVALS[(position + 1) % len(DRAFT_INTERVALS)])
+        await cls.show_telegram_features(botnav, message)
+
+    @classmethod
+    async def stop_generation_handler(cls, update: MessageGenerationStopped) -> None:
+        stop_generation(update.chat.id, update.draft_id)
+
+    @classmethod
     async def show_speech_models_list(cls, botnav: TeleBotNav, message: Message) -> None:
         buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
             f"{name}": functools.partial(
@@ -571,6 +627,7 @@ class LLMRouter:
                 message.chat.id,
                 {
                     f'🎨 Prettify answers {prettyfy_answers}': cls.toggle_prettyfy_answers,
+                    '✨ Telegram features': cls.show_telegram_features,
                     f'🎯 One Off {one_off_status}': cls.set_one_off,
                     f'📤 Send upon command {send_mode}': cls.switch_delayed_message_mode,
                     f'🔢 Max tokens({max_tokens})': cls.request_set_max_tokens,
@@ -625,24 +682,27 @@ class LLMRouter:
             return
 
         conversation = get_or_create_conversation(botnav, message)
-        is_old_conversation = conversation.is_old_conversation(OLD_CONVERSATION_TIMEOUT)
 
-        if text:
-            conversation.add_message(
-                role=MessageRole.USER,
-                content=text
-            )
+        # Wait for the current answer, otherwise the question would get in the middle of it
+        async with conversation.lock:
+            is_old_conversation = conversation.is_old_conversation(OLD_CONVERSATION_TIMEOUT)
 
-        if image:
-            encoded_image = encode_jpg_image(image)
-            image_id = conversation.cache_data(image)
+            if text:
+                conversation.add_message(
+                    role=MessageRole.USER,
+                    content=text
+                )
 
-            conversation.add_message(
-                role=MessageRole.USER,
-                content=encoded_image,
-                content_type=MessageType.IMAGE,
-                image_id=image_id
-            )
+            if image:
+                encoded_image = encode_jpg_image(image)
+                image_id = conversation.cache_data(image)
+
+                conversation.add_message(
+                    role=MessageRole.USER,
+                    content=encoded_image,
+                    content_type=MessageType.IMAGE,
+                    image_id=image_id
+                )
 
         if is_old_conversation:
             await botnav.print_buttons(
@@ -680,55 +740,83 @@ class LLMRouter:
 
     @classmethod
     async def get_reply(cls, botnav: TeleBotNav, message: Message) -> None:
-        await botnav.send_chat_action(message.chat.id, 'typing')
+        conversation = get_or_create_conversation(botnav, message)
 
-        try:
-            message_splitter = MessageSplitter(2000)
-            conversation = get_or_create_conversation(botnav, message)
+        async with conversation.lock:
+            # Several messages sent in a row are answered together
+            if conversation.has_unanswered_question():
+                await cls.answer(botnav, message, conversation)
 
-            llm_gen = conversation.make_request(
+    @classmethod
+    async def answer(cls, botnav: TeleBotNav, message: Message, conversation: ConversationManager) -> None:
+        user = botnav.get_user(message)
+        chat_id = message.chat.id
+        is_private = message.chat.type == 'private'
+        speech_model: str = message.state_data.get('speech_model', 'Off')
+        error: Exception | None = None
+
+        async def send_speech(text: str) -> None:
+            await openai_send_speech(botnav, message, text, speech_model)
+
+        async def show_typing() -> None:
+            if not sender.shows_progress:
+                await botnav.send_chat_action(chat_id, 'typing')
+
+        async def generate() -> None:
+            answer = conversation.make_request(
                 extra_params={
                     'botnav': botnav,
-                    'user_id': botnav.get_user(message).id,
-                    'processing_callback': lambda: botnav.send_chat_action(message.chat.id, 'typing')
+                    'user_id': user.id,
+                    'features': get_enabled_features(user.id, is_private),
+                    'processing_callback': show_typing,
+                    'status_callback': sender.set_status
                 }
             )
+            async with aclosing(answer):
+                async for chunk in answer:
+                    if chunk is None:
+                        await sender.flush()
+                    else:
+                        await sender.feed(chunk)
 
-            async for reply in llm_gen:
-                # Flush command
-                if reply is None:
-                    for msg in message_splitter.flush():
-                        await send_md_formated_or_plain(botnav, message, msg)
-                    continue
+        async with ReplySender(
+            botnav.bot,
+            chat_id,
+            get_settings(user.id),
+            is_private=is_private,
+            prettify=message.state_data.get('prettify_answers', True),
+            speech_callback=send_speech if speech_model != 'Off' else None
+        ) as sender:
+            conversation.set_config_param('output_hint', RICH_OUTPUT_HINT if sender.rich else None)
+            try:
+                await show_typing()
+            except Exception as exc:
+                logger.warning(f'Failed to send chat action: {exc}')
+            try:
+                await sender.run(generate())
+            except Exception as exc:
+                logger.exception(exc)
+                error = exc
+            # What is already generated is useful even if the rest has failed
+            await sender.finish()
 
-                msg = message_splitter.add(reply)
+        if sender.stopped and conversation.has_unanswered_question():
+            # Otherwise the stopped question would be answered together with the next one
+            conversation.add_message(role=MessageRole.ASSISTANT, content='(stopped by the user)')
 
-                if msg:
-                    await send_md_formated_or_plain(botnav, message, msg)
+        save_conversation_to_file(f'{user.id}_{get_user_display_name(user.id)}', conversation)
 
-            for msg in message_splitter.flush():
-                if msg:
-                    await send_md_formated_or_plain(botnav, message, msg)
-
-            user = botnav.get_user(message)
-
-            save_conversation_to_file(
-                f'{user.id}_{get_user_display_name(user.id)}',
-                conversation
+        if error is None:
+            return
+        if is_context_exceeded(error):
+            conversation.clear_conversation()
+            await botnav.bot.send_message(
+                chat_id, 'The conversation is too long for this model, its history is cleared. Send your message again'
             )
-        except RateLimitError as exc:
-            await botnav.bot.send_message(message.chat.id, 'OpenAi servers are overloaded, try again later')
-            logger.exception(exc)
-            await cls.reset_conversation(botnav, message)
-        except Exception as exc:
-            if getattr(exc, 'code', None) == 'context_length_exceeded':
-                await botnav.bot.send_message(message.chat.id, getattr(exc, 'user_message', "Something went wrong, try again later"))
-                await cls.reset_conversation(botnav, message)
-                return
-
-            await botnav.bot.send_message(message.chat.id, "Something went wrong, try again later")
-            logger.exception(exc)
-            message.state_data.clear()
+        elif conversation.has_unanswered_question():
+            await botnav.print_buttons(chat_id, {'🔁 Retry': cls.get_reply}, describe_error(error))
+        else:
+            await botnav.bot.send_message(chat_id, describe_error(error))
 
     @classmethod
     async def run(cls, botnav: TeleBotNav, message: Message) -> None:
