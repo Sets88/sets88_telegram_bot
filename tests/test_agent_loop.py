@@ -315,3 +315,27 @@ def test_cached_images_survive_and_are_shared():
     sub = conv.invoke_subagent()
     assert conv.get_cached_data(ids[0]) == conv.get_cached_data(ids[0]) == b'\0'
     assert conv.get_cached_data(sub.cache_data(b'new')) == b'new'
+
+
+def test_one_question():
+    schema = {'type': 'object', 'properties': {}, 'additionalProperties': False}
+
+    async def scenario(conv):
+        results = []
+        for params in ({}, {'schema': schema}, {}, {}, {}):
+            try:
+                results.append(await conv.claude_instance.ask('m', 'question', **params))
+            except ValueError as exc:
+                results.append(str(exc))
+        return results
+
+    results, _, server = run(AIProvider.ANTHROPIC, [
+        {'text': ['{"a"', ': 1}']}, {'text': ['{}']}, {'text': ['{"a'], 'stop_reason': 'max_tokens'},
+        {'text': ['{"a'], 'stop_reason': 'refusal'}, {'text': ['{"a'], 'stop_reason': 'schema_enforcement_failed'}
+    ], scenario=scenario)
+    assert results == [
+        '{"a": 1}', '{}', '{"a', 'm gave no answer: refusal', 'm gave no answer: schema_enforcement_failed'
+    ]
+    assert server.requests[0]['output_config'] == {'effort': 'low'}
+    assert server.requests[1]['output_config']['format'] == {'type': 'json_schema', 'schema': schema}
+    assert server.requests[0]['fallbacks'] == 'default' and 'thinking' not in server.requests[0]

@@ -73,6 +73,6 @@ def get_allowed_replicate_models(user_id: int) -> list[str]:
     if not is_replicate_available(user_id):
         return []
     if get_permission(user_id, 'is_admin'):
-        return list(REPLICATE_MODELS.keys())
+        return list(REPLICATE_MODELS)
     exclude = get_permission(user_id, 'exclude_replicate_models') or []
     return [m for m in REPLICATE_MODELS if m not in exclude]

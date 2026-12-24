@@ -15,7 +15,10 @@ import config
 from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType, LLMModel
 from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
+from lib.audio import AudioError, get_audio, get_audio_title, load_audio
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
+from lib.reply_context import get_replied_photo_id, get_replied_source, get_reply_context
+from lib.speech import OPENAI_STT_MODEL, recognize_speech
 from lib.storage import write_json
 from lib.telegram_format import RICH_OUTPUT_HINT
 from lib.telegram_reply import ReplySender, stop_generation
@@ -26,9 +29,13 @@ from lib.chat_roles import get_chat_roles
 from lib.agents import (
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool, AgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
+    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
 )
-from lib.agents import DEFAULT_DRAWING_MODEL, DIFFUSION_MODELS_IMAGE_FIELDS, OPENAI_IMAGE_MODELS
+from lib.agents import OPENAI_IMAGE_MODELS
+from replicate_module import (
+    accepts_audio, choose_model, get_drawing_models, get_music_models, get_speech_models, get_transcription_models,
+    get_video_models
+)
 from telebot_nav import TeleBotNav
 from logger import logger
 from help_content import HELP_CONTENT
@@ -65,7 +72,7 @@ CHAT_ROLES = get_chat_roles(AVAILABLE_LLM_MODELS, config.DEFAULT_LLM_MODEL)
 DEFAULT_TOOLS: list[Type[AgentTool]] = [
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
+    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
 ]
 
 SPEECH_MODELS = [
@@ -80,6 +87,15 @@ SPEECH_MODELS = [
     "sage",
     "shimmer"
 ]
+
+# Setting -> title and models available to the user
+MEDIA_PREFERENCES: dict[str, tuple[str, Callable[[int], list[str]]]] = {
+    'drawing_model': ('🎨 Drawing', lambda user_id: [*get_drawing_models(user_id), *OPENAI_IMAGE_MODELS]),
+    'video_model': ('🎬 Video', get_video_models),
+    'music_model': ('🎵 Music', get_music_models),
+    'tts_model': ('🔊 Text to speech', get_speech_models),
+    'stt_model': ('🎙 Speech to text', lambda user_id: [OPENAI_STT_MODEL, *get_transcription_models(user_id)]),
+}
 
 DEFAULT_ROLE = 'Assistant'
 DEFAULT_MAX_TOKENS = 32768
@@ -201,7 +217,8 @@ def get_new_conversation_manager(botnav: TeleBotNav, message: Message) -> Conver
         manager.set_config_param('memory', True)
 
     manager.set_user_id(user_id)
-    manager.set_config_param('drawing_model', DEFAULT_DRAWING_MODEL)
+    for name in MEDIA_PREFERENCES:
+        manager.set_config_param(name, get_settings(user_id)[name])
 
     return manager
 
@@ -237,8 +254,7 @@ class SpeechHelper:
         else:
             raise ValueError("Unsupported audio format")
 
-        text = await openai_instance.whisper_transcribe(file)
-        return text
+        return await recognize_speech(botnav.get_user(message).id, file)
 
     @classmethod
     async def tts_generate_audio(cls, text: str, voice: str) -> BytesIO:
@@ -487,6 +503,7 @@ class LLMRouter:
             'rich_messages': '📰 Rich messages',
             'charts': '📊 Charts',
             'widgets': '🧩 HTML widgets',
+            'reply_context': '💬 Replies and quotes',
         }
         buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
             f'{title} {"✅" if settings[key] else "❌"}': functools.partial(cls.toggle_telegram_feature, key)
@@ -508,7 +525,8 @@ class LLMRouter:
                 '⚡ Streaming - the answer appears while it is being generated. '
                 'Stop button, used tools and interval work only with streaming\n'
                 '📰 Rich - tables, headings and formulas, needs "Prettify answers"\n'
-                f'📊 Charts and 🧩 widgets - the model can show interactive blocks in the chat. {note}\n\n'
+                f'📊 Charts and 🧩 widgets - the model can show interactive blocks in the chat. {note}\n'
+                '💬 Replies - the model sees the message, the quote or the photo you reply to\n\n'
                 'Streaming, charts and widgets work only in private chats. '
                 'If something is not displayed, update Telegram or turn the feature off.'
             ),
@@ -556,29 +574,53 @@ class LLMRouter:
         )
 
     @classmethod
-    async def show_drawing_models_list(cls, botnav: TeleBotNav, message: Message) -> None:
-        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
-            f"{name}": functools.partial(
-                cls.switch_drawing_model,
-                name
-            ) for name in [*DIFFUSION_MODELS_IMAGE_FIELDS.keys(), *OPENAI_IMAGE_MODELS]
-        }
+    async def show_llm_preferences(cls, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        config_values = get_or_create_conversation(botnav, message).config
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {}
 
+        for key, (title, get_models) in MEDIA_PREFERENCES.items():
+            models = get_models(user_id)
+            if models:
+                preferred = getattr(config_values, key)
+                # Models of OpenAI are not in the list of Replicate
+                current = preferred if preferred in models else choose_model(preferred, models)
+                buttons[f'{title}({current})'] = functools.partial(cls.show_media_models, key)
         buttons['⬅️ Back'] = cls.show_chat_options
 
         await botnav.print_buttons(
             message.chat.id,
             buttons,
             message_to_rewrite=message,
-            text='Available drawing models:',
+            text=(
+                'Models which LLM uses by default. To use another one once, just name it in your message.\n\n'
+                '🔊 Text to speech also reads aloud in the Greek app, 🎙 speech to text also recognizes your voice messages:'
+            ),
+            row_width=1,
+        )
+
+    @classmethod
+    async def show_media_models(cls, key: str, botnav: TeleBotNav, message: Message) -> None:
+        title, get_models = MEDIA_PREFERENCES[key]
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
+            name: functools.partial(cls.switch_media_model, key, name)
+            for name in get_models(botnav.get_user(message).id)
+        }
+        buttons['⬅️ Back'] = cls.show_llm_preferences
+
+        await botnav.print_buttons(
+            message.chat.id,
+            buttons,
+            message_to_rewrite=message,
+            text=f'{title}, available models:',
             row_width=2,
         )
 
     @classmethod
-    async def switch_drawing_model(cls, model_name: str, botnav: TeleBotNav, message: Message) -> None:
-        conversation = get_or_create_conversation(botnav, message)
-        conversation.set_config_param('drawing_model', model_name)
-        await cls.show_chat_options(botnav, message)
+    async def switch_media_model(cls, key: str, model_name: str, botnav: TeleBotNav, message: Message) -> None:
+        set_setting(botnav.get_user(message).id, key, model_name)
+        get_or_create_conversation(botnav, message).set_config_param(key, model_name)
+        await cls.show_llm_preferences(botnav, message)
 
     @classmethod
     async def switch_speech_model(cls, model_name: str, botnav: TeleBotNav, message: Message) -> None:
@@ -619,7 +661,6 @@ class LLMRouter:
         memory_enabled = "✅" if conversation.config.memory else "❌"
         prettyfy_answers = "✅" if message.state_data.get('prettify_answers', True) else "❌"
         speech_model = message.state_data.get('speech_model', 'Off')
-        drawing_on = conversation.config.drawing_model and is_replicate_available(user_id)
         model_title = get_model_title(model)
 
         try:
@@ -636,7 +677,7 @@ class LLMRouter:
                     f'👥 Role({role})': cls.show_roles_list,
                     f'💾 Memory {memory_enabled}': cls.show_memory_list if memory_permited else None,
                     f'🗣️ Speech Model({speech_model})': cls.show_speech_models_list,
-                    f'🎨 Drawing Model({conversation.config.drawing_model})': cls.show_drawing_models_list if drawing_on else None,
+                    '🎛 LLM preferences': cls.show_llm_preferences if is_replicate_available(user_id) else None,
                     '🔄 Reset conversation': cls.reset_conversation,
                     f'🧹 Clean conversation({conversation_length})': cls.clean_conversation,
                     '❓ Help': cls.show_help,
@@ -651,12 +692,50 @@ class LLMRouter:
             raise exc
 
     @classmethod
+    async def attach_audio(
+        cls, botnav: TeleBotNav, message: Message, conversation: ConversationManager, media: Any, title: str
+    ) -> str:
+        """The model can not listen to it, but can pass its id to media models"""
+        data = await botnav.await_coro_sending_action(message.chat.id, load_audio(botnav.bot, media), 'typing')
+        return f'[{title} "{get_audio_title(media)}", audio_id: {conversation.cache_data(data)}]'
+
+    @classmethod
+    async def get_replied_image(cls, botnav: TeleBotNav, message: Message) -> bytes | None:
+        file_id = get_replied_photo_id(message)
+        if not file_id:
+            return None
+        try:
+            file_info = await botnav.bot.get_file(file_id)
+            return await botnav.bot.download_file(file_info.file_path)
+        except Exception as exc:
+            # The question itself is more important than the picture
+            logger.warning(f'Failed to download the replied photo: {type(exc).__name__}')
+            return None
+
+    @classmethod
     async def chat_message_handler(cls, botnav: TeleBotNav, message: Message):
-        if message.content_type not in ('text', 'voice', 'photo'):
+        audio = get_audio(message) if message.content_type in ('audio', 'document') else None
+        if message.content_type not in ('text', 'voice', 'photo') and not audio:
             return
 
         text = ''
         image = None
+        user_id = botnav.get_user(message).id
+        conversation = get_or_create_conversation(botnav, message)
+
+        if audio:
+            if not accepts_audio(user_id):
+                await botnav.bot.send_message(
+                    message.chat.id, 'Audio files are used only by music and speech recognition models, and they are not available to you'
+                )
+                return
+            try:
+                text = await cls.attach_audio(botnav, message, conversation, audio, 'The user attached audio')
+            except AudioError as exc:
+                await botnav.bot.send_message(message.chat.id, str(exc))
+                return
+            if message.caption:
+                text += f'\n\n{message.caption}'
 
         if message.content_type == 'voice':
             result = await botnav.await_coro_sending_action(
@@ -681,7 +760,24 @@ class LLMRouter:
         if not text and not image:
             return
 
-        conversation = get_or_create_conversation(botnav, message)
+        images = [image] if image else []
+        # Only one message of an album has a caption, others would repeat the same context
+        if get_settings(user_id)['reply_context'] and (text or not message.media_group_id):
+            context = get_reply_context(message)
+            if context:
+                text = f'{context}\n\n{text}'.strip()
+            replied_image = await cls.get_replied_image(botnav, message)
+            if replied_image:
+                images.insert(0, replied_image)
+            replied_audio = get_audio(get_replied_source(message))
+            if replied_audio and accepts_audio(user_id):
+                try:
+                    note = await cls.attach_audio(
+                        botnav, message, conversation, replied_audio, 'Audio of the replied message'
+                    )
+                except AudioError as exc:
+                    note = f'[Audio of the replied message is not available: {exc}]'
+                text = f'{note}\n{text}'
 
         # Wait for the current answer, otherwise the question would get in the middle of it
         async with conversation.lock:
@@ -693,7 +789,7 @@ class LLMRouter:
                     content=text
                 )
 
-            if image:
+            for image in images:
                 encoded_image = encode_jpg_image(image)
                 image_id = conversation.cache_data(image)
 
@@ -725,7 +821,7 @@ class LLMRouter:
             )
             return
 
-        if message.content_type == 'photo'and message.media_group_id:
+        if message.content_type != 'text' and message.media_group_id:
             if message.caption is None:
                 return # Send request for the main image in media group
 

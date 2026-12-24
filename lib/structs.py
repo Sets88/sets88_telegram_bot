@@ -75,4 +75,8 @@ class ConversationConfig:
     tools: list['AgentTool'] | None = None
     memory: bool = False
     drawing_model: str | None = None
+    video_model: str | None = None
+    music_model: str | None = None
+    tts_model: str | None = None
+    stt_model: str | None = None
     output_hint: str | None = None  # how to format the answer, depends on where it is shown

@@ -3,6 +3,13 @@ HELP_CONTENT = """
 
 **✨ Telegram features** - How answers are shown
 • Streaming, rich messages, charts and HTML widgets, each can be turned off
+• Reply to a message, its quoted part or a photo to ask about it
+• Send an audio file or reply to it to make a cover or a song from it
+
+**🎛 LLM preferences** - Models for media
+• Which models draw, make videos and music, speak and recognize speech by default
+• The speech model also reads aloud in the Greek app, the recognition model also reads your voice messages
+• To use another one once, name it in your message
 
 **🎯 One Off** - One-time message mode
 • ✅ Enabled: Each message is processed independently without previous context
@@ -77,6 +84,7 @@ Use "English Translator" or "Greek" role for quality translations
 
 **10. Voice messages:**
 Send a voice message - bot will recognize speech and respond
+Send an audio file and ask for its text, or ask to read a text aloud
 
 **11. Web app creation:**
 "Create a web app — a calculator with dark theme"

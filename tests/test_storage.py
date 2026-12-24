@@ -9,6 +9,7 @@ from telebot.async_telebot import AsyncTeleBot
 import logger as logger_module
 from lib import storage, user_settings
 from lib.state_storage import SharedStateStorage
+from lib.utils import parse_json_answer
 
 
 def test_failed_save_keeps_the_old_file(tmp_path, monkeypatch):
@@ -65,37 +66,6 @@ def test_changes_made_during_a_long_handler_are_kept():
     asyncio.run(run())
 
 
-def test_schedules_are_restored(tmp_path, monkeypatch):
-    import scheduler_module
-    monkeypatch.setattr(scheduler_module, 'SCHEDULES_PATH', str(tmp_path))
-    schedule = dict(user_id=1, name='x', code='', interval=5, store={'a': 1}, state='stopped')
-    monkeypatch.setattr(scheduler_module, 'MetalangParser', lambda: SimpleNamespace(parse=lambda code: []))
-
-    scheduler_module.SchedulesManager().add_schedule(1, schedule)
-    (tmp_path / '.1.json.abc.tmp').write_text('[{"broken')
-
-    manager = scheduler_module.SchedulesManager()
-    asyncio.run(manager.run(None))
-    assert manager.get_schedule(1, 'x').store == {'a': 1}
-
-    # Page of the schedule
-    from telebot_nav import TeleBotNav
-    sent = []
-
-    async def send_message(chat_id, text, **kwargs):
-        sent.append((chat_id, text, kwargs))
-
-    nav = TeleBotNav('1:a')
-    monkeypatch.setattr(nav.bot, 'send_message', send_message)
-    monkeypatch.setattr(scheduler_module, 'manager', manager)
-    message = SimpleNamespace(from_user=SimpleNamespace(id=1))
-    asyncio.run(scheduler_module.ListSchedulesRouter.select_schedule('x', nav, message))
-    [(chat_id, text, kwargs)] = sent
-    assert chat_id == 1 and text.startswith('Schedule options:') and 'stopped' in text
-    print(text)
-    assert 'Start' in [x.text for row in kwargs['reply_markup'].keyboard for x in row]
-
-
 def test_log_is_rotated(tmp_path, monkeypatch):
     monkeypatch.setattr(logger_module, 'LOG_PATH', str(tmp_path / 'logs' / 'log.txt'))
     monkeypatch.setattr(logger_module, 'MAX_LOG_SIZE', 1000)
@@ -145,17 +115,15 @@ def test_greek_level(settings_path, tmp_path, monkeypatch):
 
     prompts = []
 
-    async def create(input, **kwargs):
-        prompts.append(input[0]['content'])
+    async def ask(model, prompt):
+        prompts.append(prompt)
         if 'words"' in prompts[-1]:
             text = '{"words": [{"greek": "λέξη", "translation": "слово", "type": "noun"}]}'
         else:
             text = '{"sentence": "a [[b]]", "translation": "c [[d]]"}'
-        return SimpleNamespace(output_text=text)
+        return text
 
-    monkeypatch.setattr(greek_learning, 'openrouter_instance', SimpleNamespace(
-        client=SimpleNamespace(responses=SimpleNamespace(create=create))
-    ))
+    monkeypatch.setattr(greek_learning, 'claude_instance', SimpleNamespace(ask=ask))
     for name in ('_get_words_path', '_get_learned_path', '_get_stats_path'):
         monkeypatch.setattr(
             greek_learning.GreekLearningManager, name, lambda self, name=name: str(tmp_path / f'{name}{self.user_id}.json')
@@ -232,8 +200,8 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
 
     prompts, speech = [], []
 
-    async def create(input, **kwargs):
-        prompts.append(input[0]['content'])
+    async def ask(model, prompt):
+        prompts.append(prompt)
         if 'words"' in prompts[-1]:
             text = '{"words": [{"greek": "λέξη", "translation": "w", "type": "noun"}]}'
         elif 'JSON array' in prompts[-1]:
@@ -242,7 +210,7 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
             text = '{"greek": "σπίτι", "word_type": "noun"}'
         else:
             text = '{"sentence": "a [[b]]", "translation": "c [[d]]", "word_type": "noun"}'
-        return SimpleNamespace(output_text=text)
+        return text
 
     def execute(model, data):
         speech.append(data)
@@ -250,9 +218,7 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
             raise ValueError('unknown language')
         return 'https://example.com/a.mp3'
 
-    monkeypatch.setattr(greek_learning, 'openrouter_instance', SimpleNamespace(
-        client=SimpleNamespace(responses=SimpleNamespace(create=create))
-    ))
+    monkeypatch.setattr(greek_learning, 'claude_instance', SimpleNamespace(ask=ask))
     monkeypatch.setattr(greek_learning, '__file__', str(tmp_path / 'lib' / 'x.py'))
     monkeypatch.setattr(greek_learning.replicate_module, 'replicate_execute', execute)
     monkeypatch.setattr(greek_learning_module, 'validate_init_data', lambda data: {'id': int(data)})
@@ -312,6 +278,20 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
             await post('speak', text='σπίτι', language='greek')
             assert len(speech) == 1 and 'language_boost' not in speech[0]
 
+            # The model is chosen in the bot, sounds of different models are not mixed up
+            monkeypatch.setattr(greek_learning.replicate_module, 'get_speech_models', lambda user_id: list(
+                greek_learning.replicate_module.REPLICATE_MODELS
+            ))
+            user_settings.set_setting(1, 'tts_model', 'elevenlabs-v3')
+            sentence = 'Το σπίτι είναι πολύ μεγάλο'
+            for _ in range(2):
+                await post('speak', text=sentence, language='greek')
+            assert len(speech) == 2 and speech[1]['language_code'] == 'el' and speech[1]['prompt'] == sentence
+            user_settings.set_setting(1, 'tts_model', 'gemini-3.8-flash-tts')
+            await post('speak', text=sentence, language='greek')
+            assert len(speech) == 3 and speech[2]['output_format'] == 'mp3'
+            user_settings.set_setting(1, 'tts_model', 'speech-2.8-turbo')
+
             await post('settings', language='ru')
             assert [x['greek'] for x in (await get('words'))['words']] == ['λέξη']
             assert (await get('stats'))['total_exercises'] == 1
@@ -319,3 +299,20 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
     asyncio.run(run())
     user_settings._cache.clear()
     assert user_settings.get_settings(1)['greek_language'] == 'ru'
+
+
+@pytest.mark.parametrize('text', [
+    '{"a": [1]}', '```json\n{"a": [1]}\n```', 'Here is the JSON:\n\n```\n{"a": [1]}\n```\nDone {x}', ' {"a": [1]} '
+])
+def test_json_answer(text):
+    assert parse_json_answer(text) == {'a': [1]}
+
+
+@pytest.mark.parametrize('text', ['', 'Sorry, I can not', '```json\n{"a": [1\n```'])
+def test_wrong_json_answer(text):
+    with pytest.raises(json.JSONDecodeError):
+        parse_json_answer(text)
+
+
+def test_json_list_answer():
+    assert parse_json_answer('```json\n[{"a": 1}, {"a": 2}]\n```') == [{'a': 1}, {'a': 2}]

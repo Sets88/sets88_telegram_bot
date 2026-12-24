@@ -3,10 +3,14 @@ from typing import Any, AsyncGenerator
 import anthropic
 
 import config
+from logger import logger
 from lib.agent_loop import ProviderTurn, StepResult, ToolCall, ToolResult
 from lib.agents import AgentTool
 from lib.llm.base import LLM_RESPONSE_TIMEOUT, RequestDataConverter, get_tool_parameters
 from lib.structs import AIProvider, MessageRole, MessageType, UniversalMessage
+
+
+ASK_MAX_TOKENS = 64000  # Reasoning is counted too
 
 
 class AnthropicConverter(RequestDataConverter):
@@ -167,6 +171,31 @@ class ClaudeInstance:
 
     def start_turn(self, request_data: dict[str, Any]) -> ProviderTurn:
         return ClaudeTurn(self.client, request_data)
+
+    async def ask(self, model: str, prompt: str, schema: dict[str, Any] | None = None) -> str:
+        """
+        One question without a conversation, with little reasoning. `schema` is JSON schema of the answer.
+        An answer which is too long comes cut
+        """
+        output_config: dict[str, Any] = {'effort': 'low'}
+        if schema:
+            output_config['format'] = {'type': 'json_schema', 'schema': schema}
+        async with self.client.beta.messages.stream(
+            model=model,
+            max_tokens=ASK_MAX_TOKENS,
+            messages=[{'role': 'user', 'content': prompt}],
+            output_config=output_config,
+            # If the safety filter of the model stops a harmless request, another model answers
+            betas=['server-side-fallback-2026-07-01'],
+            fallbacks='default'
+        ) as stream:
+            message = await stream.get_final_message()
+
+        if message.stop_reason == 'max_tokens':
+            logger.warning(f'{model}: the answer is cut, it is too long')
+        elif message.stop_reason != 'end_turn':
+            raise ValueError(f'{model} gave no answer: {message.stop_reason}')
+        return ''.join(x.text for x in message.content if x.type == 'text')
 
 
 claude_instance = ClaudeInstance()

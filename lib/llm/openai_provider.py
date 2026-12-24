@@ -91,6 +91,9 @@ class OpenAIConverter(RequestDataConverter):
             tool_data['name'] = tool.name
             tool_data['description'] = tool.description
             tool_data['parameters'] = get_tool_parameters(tool) if tool.schema else {}
+            if any(x.ptype is dict for x in (tool.schema or {}).values()):
+                # The API makes schemas strict by default, an object with free fields would become always empty
+                tool_data['strict'] = False
         tool_data.update(tool.params or {})
         return tool_data
     def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
@@ -171,10 +174,11 @@ class OpenAIInstance:
     def start_turn(self, request_data: dict[str, Any]) -> ProviderTurn:
         return OpenAITurn(self.client, request_data)
 
-    async def whisper_transcribe(self, audio: BinaryIO) -> str:
+    async def whisper_transcribe(self, audio: BinaryIO, language: str | None = None) -> str:
         response = await self.client.audio.transcriptions.create(
             model='whisper-1',
             file=audio,
+            **({'language': language} if language else {}),
         )
 
         return response.text

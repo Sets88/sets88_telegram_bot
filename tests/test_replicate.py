@@ -1,0 +1,567 @@
+"""Replicate models in the menu and as tools of LLM, only the network is replaced"""
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from replicate.helpers import FileOutput
+from telebot.asyncio_helper import ApiTelegramException
+
+import config
+import llm_module
+import replicate_module
+import webapp_server
+from lib import audio, public_files, speech, user_settings
+from lib.agents import CreateWebAppAgentTool, ImageGenerationAgentTool, ReplicateAgentTool
+from lib.llm import ConversationManager
+from lib.llm.anthropic_provider import AnthropicConverter
+from lib.llm.openai_provider import OpenAIConverter
+from lib.structs import ToolError
+from llm_module import LLMRouter
+from replicate_module import REPLICATE_MODELS, build_full_params
+from test_llm_router import router  # noqa: F401
+from test_reply_context import make
+
+
+URL = 'https://replicate.delivery/x/out.mp4?sig=1'
+
+
+class Bot:
+    def __init__(self, refuse=()):
+        self.sent = []
+        self.refuse = refuse
+
+    def __getattr__(self, name):
+        async def method(user_id, item, **kwargs):
+            kind = 'link' if isinstance(item, str) else 'file'
+            self.sent.append((name, kind))
+            if (name, kind) in self.refuse:
+                raise ApiTelegramException(name, None, {'error_code': 400, 'description': 'too big'})
+        return method
+
+
+class Nav:
+    def __init__(self, bot):
+        self.bot = bot
+
+    async def await_coro_sending_action(self, chat_id, coro, action='typing'):
+        return await coro
+
+
+@pytest.fixture
+def run(monkeypatch):
+    monkeypatch.setattr(config, 'REPLICATE_API_KEY', 'dummy')
+    monkeypatch.setattr(config, 'WEBAPP_BASE_URL', 'https://bot.example.com')
+    monkeypatch.setattr(config, 'GREEK_LEARNING_WEBAPP_URL', 'https://bot.example.com/greek/', raising=False)
+    monkeypatch.setattr(config, 'USER_PERMISSIONS', {
+        '1': {'is_admin': True},
+        '2': {'can_use_replicate_models': True, 'exclude_replicate_models': ['veo-3.1', 'flux-3.1-image']},
+        'default': {},
+    })
+    monkeypatch.setattr(FileOutput, 'read', lambda self: b'data')
+    calls = []
+
+    def execute(replicate_id, input_data):
+        calls.append((replicate_id, input_data))
+        return FileOutput(URL, None)
+
+    async def download_file(url):
+        return replicate_module.BytesIO(b'data')
+
+    monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
+    monkeypatch.setattr(replicate_module, 'download_file', download_file)
+
+    def start(model, data, user_id=1, bot=None, conversation=None, tool=None):
+        bot = bot or Bot()
+        params = {'model': model, 'input': data, 'botnav': Nav(bot), 'user_id': user_id}
+        answer = asyncio.run((tool or ReplicateAgentTool()).execute(conversation or ConversationManager(), params))
+        return json.loads(answer), calls[-1], bot.sent
+    start.calls = calls
+    return start
+
+
+def test_defaults_fit_their_own_limits():
+    for name, model in REPLICATE_MODELS.items():
+        for param_name, param in model.get('available_params', {}).items():
+            if 'default' in param:
+                ReplicateAgentTool().prepare_param(None, f'{name}.{param_name}', param, param['default'])
+
+
+def test_tool_lists_only_allowed_models(run):
+    tool = ReplicateAgentTool()
+    for user_id, hidden in ((1, set()), (2, {'veo-3.1', 'flux-3.1-image'})):
+        params = {'user_id': user_id}
+        assert tool.is_enabled(None, params)
+        schema = AnthropicConverter(None).format_tool(tool.for_request(ConversationManager(), params))
+        names = schema['input_schema']['properties']['model']['enum']
+        assert set(names) == set(REPLICATE_MODELS) - hidden
+        assert all(f'- {x} -> ' in schema['description'] for x in names)
+        assert not any(f'- {x} -> ' in schema['description'] for x in hidden)
+        assert '- veo-3.1-fast -> ' in CreateWebAppAgentTool().for_request(None, params).description
+    assert not tool.is_enabled(None, {'user_id': 3})
+    assert tool.schema is None  # shared by requests of different users
+    assert OpenAIConverter(None).format_tool(tool.for_request(ConversationManager(), {'user_id': 1}))['strict'] is False
+
+    with pytest.raises(ToolError, match='not available'):
+        run('veo-3.1', {'prompt': 'x'}, user_id=2)
+    with pytest.raises(ToolError, match='not available'):
+        run('lyria-4', {'prompt': 'x'}, user_id=3)
+    assert not run.calls
+
+
+def test_video_from_image(run):
+    conversation = ConversationManager()
+    image_id = conversation.cache_data(b'jpeg')
+    answer, (replicate_id, data), sent = run(
+        'veo-3.1', {'prompt': 'cat', 'image': image_id, 'duration': '6'}, conversation=conversation
+    )
+    assert replicate_id == 'google/veo-3.1'
+    assert data['duration'] == 6 and data['image'].read() == b'jpeg'
+    assert sent == [('send_video', 'link')] and 'image_ids' not in answer
+
+
+@pytest.mark.parametrize('model,data,error', [
+    ('veo-3.1', {'prompt': 'x', 'duration': 5}, '4, 6, 8'),
+    ('gemini-omni-1.2-flash', {'prompt': 'x', 'duration': 60}, 'from 3 to 15'),
+    ('lyria-4', {'prompt': 'x', 'length': 5}, 'no input length'),
+    ('lyria-4', {}, 'prompt is required'),
+    ('lyria-4', 'song', 'object'),
+    ('image-upscale', {'image': 'lost'}, 'not available anymore'),
+])
+def test_wrong_input_is_explained_and_not_paid(run, model, data, error):
+    with pytest.raises(ToolError, match=error):
+        run(model, data)
+    assert not run.calls
+
+
+def test_upscaled_image_is_sent_once_as_a_file(run):
+    conversation = ConversationManager()
+    image_id = conversation.cache_data(b'jpeg')
+    answer, (_, data), sent = run('image-upscale', {'image': image_id}, conversation=conversation)
+    assert data['factor'] == 4 and data['upscale_mode'] == 'factor'
+    assert sent == [('send_document', 'file')]
+    assert conversation.get_cached_data(answer['image_ids'][0]) == b'data'
+
+
+def test_delivery(run):
+    assert run('lyria-4', {'prompt': 'x'})[2] == [('send_audio', 'file')]
+    assert run('nano-banana-3', {'prompt': 'x'})[2] == [('send_photo', 'link')]
+    # Photos in Telegram have no transparency
+    assert run('nano-banana-3', {'prompt': 'x', 'transparent_background': True})[2] == [('send_document', 'file')]
+
+    # The video is too big for a link, then even for a file
+    bot = Bot(refuse=[('send_video', 'link')])
+    assert run('veo-3.1', {'prompt': 'x'}, bot=bot)[2] == [('send_video', 'link'), ('send_video', 'file')]
+    bot = Bot(refuse=[('send_video', 'link'), ('send_video', 'file')])
+    assert run('veo-3.1', {'prompt': 'x'}, bot=bot)[2][-1] == ('send_message', 'link')
+
+
+def test_drawing_model_is_replaced_when_not_allowed(run):
+    conversation = ConversationManager()
+    image_id = conversation.cache_data(b'jpeg')
+    conversation.set_config_param('drawing_model', 'flux-3.1-image')
+    for user_id, replicate_id, field in (
+        (1, 'black-forest-labs/flux-3.1-image', 'images'), (2, 'google/nano-banana-3', 'image_input')
+    ):
+        params = {'prompt': 'x', 'images': [image_id], 'botnav': Nav(Bot()), 'user_id': user_id}
+        asyncio.run(ImageGenerationAgentTool().execute(conversation, params))
+        assert run.calls[-1][0] == replicate_id and len(run.calls[-1][1][field]) == 1
+
+
+def test_menu_sends_a_number_for_veo(run):
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=1), message_id=1, from_user=SimpleNamespace(id=1),
+        state_data={'replicate_model': 'veo-3.1', 'replicate_params': {}}
+    )
+    shown = []
+
+    class MenuNav(Nav):
+        def get_user(self, message):
+            return message.from_user
+
+        async def print_buttons(self, chat_id, buttons, **kwargs):
+            shown.append(buttons)
+
+    nav = MenuNav(Bot())
+    asyncio.run(replicate_module.replicate_choose_param('veo-3.1:duration', nav, message))
+    assert list(shown[0]) == ['4', '6', '8']
+    asyncio.run(shown[0]['6'](nav, message))
+    assert build_full_params(REPLICATE_MODELS['veo-3.1'], message.state_data['replicate_params'])['duration'] == 6
+
+
+MP3 = b'ID3' + b'x' * 50
+
+
+@pytest.mark.parametrize('model,data,error', [
+    ('veo-3.1', {'last_frame': 1}, 'first frame'),
+    ('veo-3.1', {'image': 1, 'last_frame': 1, 'reference_images': 1}, 'combined'),
+    ('veo-3.1', {'reference_images': 1, 'duration': 4}, 'duration 8'),
+    ('veo-3.1-fast', {'last_frame': 1}, 'first frame'),
+    ('seedance-2.6-flash', {'last_frame_image': 1}, 'first frame'),
+    ('seedance-2.6-flash', {'image': 1, 'reference_images': 1}, 'combined'),
+    ('seedance-2.6-flash', {'image': 1, 'aspect_ratio': '16:9'}, 'adaptive'),
+    ('gemini-omni-1.2-flash', {'image': 1, 'last_frame': 1, 'duration': 12}, 'up to 10'),
+    ('gemini-omni-1.2-flash', {'image': 1, 'reference_images': 1}, 'combined'),
+    ('qwen-image-edit', {}, 'image is required'),
+    ('music-cover', {}, 'audio_url is required'),
+])
+def test_incompatible_params_are_not_paid(run, model, data, error):
+    conversation = ConversationManager()
+    image_id = conversation.cache_data(b'jpeg')
+    data = {
+        key: value if value != 1 else [image_id] if key == 'reference_images' else image_id for key, value in data.items()
+    }
+    with pytest.raises(ToolError, match=error):
+        run(model, {'prompt': 'x', **data}, conversation=conversation)
+    assert not run.calls
+
+
+def test_last_frame(run):
+    conversation = ConversationManager()
+    ids = [conversation.cache_data(x) for x in (b'first', b'last')]
+    for model, name in (
+        ('veo-3.1', 'last_frame'), ('veo-3.1-fast', 'last_frame'),
+        ('seedance-2.6-flash', 'last_frame_image'), ('gemini-omni-1.2-flash', 'last_frame')
+    ):
+        _, (_, data), _ = run(model, {'prompt': 'x', 'image': ids[0], name: ids[1]}, conversation=conversation)
+        assert data['image'].read() == b'first' and data[name].read() == b'last'
+
+
+def test_lyrics_are_written_only_when_needed():
+    model = REPLICATE_MODELS['music-2.6']
+    for data, expected in (({}, True), ({'lyrics': 'la'}, False), ({'is_instrumental': True}, False)):
+        assert build_full_params(model, data)['lyrics_optimizer'] is expected
+
+
+def test_cover_gets_a_temporary_public_link(run, monkeypatch):
+    seen = {}
+
+    async def scenario():
+        async with TestClient(TestServer(webapp_server.WebAppServer(None).app)) as client:
+            loop = asyncio.get_running_loop()
+
+            async def get(path):
+                response = await client.get(path)
+                return response.status, response.content_type, await response.read()
+
+            def execute(replicate_id, data):
+                assert data['audio_url'].startswith('https://bot.example.com/api/media/')
+                seen['path'] = data['audio_url'].removeprefix('https://bot.example.com')
+                seen['answer'] = asyncio.run_coroutine_threadsafe(get(seen['path']), loop).result(5)
+                return FileOutput(URL, None)
+
+            monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
+            monkeypatch.setattr(FileOutput, 'read', lambda self: MP3)
+            conversation = ConversationManager()
+            params = {'model': 'music-cover', 'botnav': Nav(Bot()), 'user_id': 1, 'input': {
+                'prompt': 'jazz', 'audio_url': conversation.cache_data(MP3)
+            }}
+            answer = json.loads(await ReplicateAgentTool().execute(conversation, params))
+            assert (await get(seen['path']))[0] == 404  # nobody needs it after the run
+            # The result can be used for the next song
+            assert conversation.get_cached_data(answer['audio_ids'][0]) == MP3
+
+    asyncio.run(scenario())
+    assert seen['answer'] == (200, 'audio/mpeg', MP3)
+
+
+def test_cover_without_public_address_takes_only_links(run, monkeypatch):
+    monkeypatch.setattr(config, 'WEBAPP_BASE_URL', 'http://localhost:8180')
+    conversation = ConversationManager()
+    with pytest.raises(ToolError, match='direct link'):
+        run('music-cover', {'prompt': 'x', 'audio_url': conversation.cache_data(MP3)}, conversation=conversation)
+    assert not run.calls
+    url = 'https://example.com/song.mp3?a=1'
+    assert run('music-cover', {'prompt': 'x', 'audio_url': url})[1][1]['audio_url'] == url
+    assert run('lyria-4', {'prompt': 'x', 'audio': url})[1][1]['audio'] == url
+
+
+@pytest.mark.parametrize('url', ['file:///etc/passwd', 'ftp://a/b.mp3', 'https://', 'song.mp3', 'http://[', 'https://a b', 5])
+def test_wrong_audio_links(run, url):
+    with pytest.raises(ToolError, match='direct link'):
+        run('music-cover', {'prompt': 'x', 'audio_url': url})
+    assert not run.calls
+
+
+def test_preferred_video_model(run, monkeypatch):
+    conversation = ConversationManager()
+    tool = ReplicateAgentTool()
+
+    def get_hint(user_id=1):
+        return tool.for_request(conversation, {'user_id': user_id}).description.split('For video use ')[1].split(',')[0]
+
+    conversation.set_config_param('video_model', 'seedance-2.6-flash')
+    assert get_hint() == 'seedance-2.6-flash'
+    conversation.set_config_param('video_model', 'veo-3.1')
+    assert get_hint(user_id=2) == 'veo-3.1-fast'  # not allowed to this user
+    conversation.set_config_param('video_model', None)
+    assert get_hint() != 'veo-3.1'  # the expensive one is never chosen by itself
+
+    videos = replicate_module.get_video_models(1)
+    config.USER_PERMISSIONS['2']['exclude_replicate_models'] = videos
+    assert 'For video use' not in tool.for_request(conversation, {'user_id': 2}).description
+    # The model named by the user is run in spite of the settings
+    assert run('veo-3.1', {'prompt': 'x'}, conversation=conversation)[1][0] == 'google/veo-3.1'
+
+
+def test_named_drawing_model(run):
+    conversation = ConversationManager()
+    conversation.set_config_param('drawing_model', 'flux-3.1-image')
+    tool = ImageGenerationAgentTool()
+    names = AnthropicConverter(None).format_tool(tool.for_request(conversation, {'user_id': 2}))
+    model = names['input_schema']['properties']['model']
+    assert 'nano-banana-3' in model['enum'] and 'flux-3.1-image' not in model['enum']
+    assert names['input_schema']['required'] == ['prompt'] and 'model' not in tool.schema
+
+    def draw(user_id=1, **kwargs):
+        params = {'prompt': 'x', 'botnav': Nav(Bot()), 'user_id': user_id, **kwargs}
+        asyncio.run(tool.execute(conversation, params))
+        return run.calls[-1][0]
+
+    assert draw() == 'black-forest-labs/flux-3.1-image'
+    assert draw(model='nano-banana-3') == 'google/nano-banana-3'
+    assert draw() == 'black-forest-labs/flux-3.1-image'  # only for one image
+    with pytest.raises(ToolError, match='not available'):
+        draw(user_id=2, model='flux-3.1-image')
+
+
+def test_preferences_survive_a_new_conversation(run, router):  # noqa: F811
+    conversation, _ = router.prepare([['ok']])
+    assert conversation.config.music_model == 'lyria-4'
+    chosen = {
+        '🎨 Drawing': 'gpt-image-1.5', '🎬 Video': 'veo-3.1', '🎵 Music': 'music-2.6',
+        '🔊 Text to speech': 'gemini-3.8-flash-tts', '🎙 Speech to text': 'gpt-4o-transcribe'
+    }
+
+    async def scenario():
+        await LLMRouter.show_chat_options(router.nav, make())
+        await router.nav.buttons[-1][1]['🎛 LLM preferences'](router.nav, make())
+        for title, name in chosen.items():
+            menu = router.nav.buttons[-1][1]
+            await next(y for x, y in menu.items() if x.startswith(title))(router.nav, make())
+            models = router.nav.buttons[-1][1]
+            assert ('speech-2.8-turbo' in models) == (title == '🔊 Text to speech') and 'music-cover' not in models
+            await models[name](router.nav, make())
+
+    asyncio.run(scenario())
+    assert set(router.nav.buttons[-1][1]) == {*(f'{x}({y})' for x, y in chosen.items()), '⬅️ Back'}
+
+    llm_module.conversations.clear()
+    user_settings._cache.clear()  # restart
+    settings = llm_module.get_or_create_conversation(router.nav, make()).config
+    assert [
+        settings.drawing_model, settings.video_model, settings.music_model, settings.tts_model, settings.stt_model
+    ] == list(chosen.values())
+
+
+def test_music_hint(run):
+    conversation = ConversationManager()
+    conversation.set_config_param('music_model', 'music-2.6')
+    description = ReplicateAgentTool().for_request(conversation, {'user_id': 1}).description
+    assert 'For music use music-2.6,' in description
+
+
+def test_speech_hints(run):
+    conversation = ConversationManager()
+    conversation.set_config_param('tts_model', 'elevenlabs-v3')
+    conversation.set_config_param('stt_model', 'whisper-1')  # not a tool of LLM
+    description = ReplicateAgentTool().for_request(conversation, {'user_id': 1}).description
+    assert 'For speech use elevenlabs-v3,' in description
+    assert 'For transcription use gpt-4o-transcribe,' in description
+    assert 'audio_file (audio_id' in description
+
+
+@pytest.mark.parametrize('name', [x for x, y in REPLICATE_MODELS.items() if y.get('is_speech')])
+def test_study_speech(name):
+    model = REPLICATE_MODELS[name]
+    data, hint = replicate_module.make_study_speech_input(name, 'σπίτι', 'Greek', 'el')
+    assert data[replicate_module.get_input_field(model)] == 'σπίτι'
+    assert data.get('speed') == 0.8 or 'slowly' in data['style']
+    assert hint == {'minimax': {'language_boost': 'Greek'}, 'elevenlabs': {'language_code': 'el'}}.get(
+        model['replicate_id'].split('/')[0], {}
+    )
+
+
+@pytest.mark.parametrize('output,sent,answer', [
+    (['Hello', ' world'], ['Hello world'], 'Hello world'),
+    ([], ['The model returned no text'], ''),
+    (['word ' * 1500], 2, ('word ' * 1500).strip()),
+])
+def test_transcription(run, monkeypatch, output, sent, answer):
+    texts, calls = [], []
+
+    class TextBot(FileBot):
+        async def send_message(self, user_id, text, **kwargs):
+            texts.append(text)
+
+    class TextNav(Nav):
+        def get_user(self, message):
+            return message.from_user
+
+    def execute(replicate_id, data):
+        calls.append((replicate_id, data['audio_file'].getvalue()))
+        return output
+
+    monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
+    nav = TextNav(TextBot())
+    conversation = ConversationManager()
+    params = {'botnav': nav, 'user_id': 1, 'model': 'gpt-4o-transcribe'}
+    tool = ReplicateAgentTool()
+    result = asyncio.run(tool.execute(
+        conversation, {**params, 'input': {'audio_file': conversation.cache_data(MP3), 'language': 'el'}}
+    ))
+    assert json.loads(result)['text'] == answer and calls == [('openai/gpt-4o-transcribe', MP3)]
+    assert (len(texts) if isinstance(sent, int) else texts) == sent
+    with pytest.raises(ToolError, match='audio_file is required'):
+        asyncio.run(tool.execute(conversation, {**params, 'input': {'language': 'el'}}))
+
+    # The menu
+    texts.clear()
+    state = {'replicate_model': 'gpt-4o-transcribe', 'replicate_params': {}}
+    asyncio.run(replicate_module.replicate_message_handler(nav, with_state(make('text instead of audio'), state)))
+    assert len(calls) == 1
+    asyncio.run(replicate_module.replicate_message_handler(nav, with_state(make(voice=VOICE, text=None), state)))
+    assert calls[1:] == [('openai/gpt-4o-transcribe', MP3)] and len(texts) == (sent if isinstance(sent, int) else 1)
+
+
+@pytest.mark.parametrize('user_id,model,expected', [
+    (1, 'gpt-4o-transcribe', 'replicate'),
+    (1, 'whisper-1', 'whisper'),
+    (3, 'gpt-4o-transcribe', 'whisper'),  # Replicate is not allowed
+])
+def test_voice_message(run, monkeypatch, tmp_path, user_id, model, expected):
+    monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path))
+    monkeypatch.setattr(user_settings, '_cache', {})
+    user_settings.set_setting(user_id, 'stt_model', model)
+
+    async def whisper(file, language=None):
+        return 'whisper'
+
+    class VoiceNav(Nav):
+        def get_user(self, message):
+            return SimpleNamespace(id=user_id)
+
+    class VoiceBot(FileBot):
+        async def get_file(self, file_id):
+            return SimpleNamespace(file_path='voice.mp3')
+
+    monkeypatch.setattr(speech, 'openai_instance', SimpleNamespace(whisper_transcribe=whisper))
+    monkeypatch.setattr(replicate_module, 'replicate_execute', lambda name, data: iter(['repl', 'icate ']))
+    message = make(voice=VOICE, text=None)
+    assert asyncio.run(llm_module.SpeechHelper.extract_text_from_voice(VoiceNav(VoiceBot()), message)) == expected
+
+
+def test_link_expires(monkeypatch):
+    now = public_files.time.monotonic()
+    name = public_files.publish(MP3, 'mp3').rsplit('/', 1)[-1]
+    assert public_files.get_file(name) == MP3
+    monkeypatch.setattr(public_files.time, 'monotonic', lambda: now + public_files.LINK_LIFETIME + 5)
+    assert public_files.get_file(name) is None
+
+
+def test_audio_formats(monkeypatch):
+    assert audio.get_audio_format(MP3) == 'mp3' and audio.get_audio_format(b'\xff\xfb\x90\x00') == 'mp3'
+    assert audio.get_audio_format(b'RIFF\x00\x00\x00\x00WAVEfmt ') == 'wav'
+    for data in (b'\xff\xf1\x50\x80', b'OggS', b'\xff\xd8\xff\xe0', b''):  # aac, ogg, jpeg
+        assert audio.get_audio_format(data) is None
+
+    monkeypatch.setattr(audio, 'convert_to_mp3', lambda data: MP3)
+    assert asyncio.run(audio.load_audio(FileBot(b'OggS'), SimpleNamespace(file_id='1', file_size=5))) == MP3
+    with pytest.raises(audio.AudioError, match='too big'):
+        asyncio.run(audio.load_audio(FileBot(b''), SimpleNamespace(file_id='1', file_size=30 * 1024 ** 2)))
+
+
+class FileBot(Bot):
+    def __init__(self, data=MP3):
+        super().__init__()
+        self.data = data
+
+    async def get_file(self, file_id):
+        return SimpleNamespace(file_path='p')
+
+    async def download_file(self, path):
+        return self.data
+
+
+AUDIO = {'file_id': 'a', 'file_unique_id': 'a', 'duration': 10, 'file_size': 100, 'performer': 'P', 'title': 'Song'}
+VOICE = {'file_id': 'v', 'file_unique_id': 'v', 'duration': 10, 'file_size': 100}
+
+
+@pytest.mark.parametrize('kwargs,question,title', [
+    ({'text': None, 'audio': AUDIO, 'caption': 'jazz cover'}, 'jazz cover', 'P - Song'),
+    ({'text': None, 'audio': AUDIO}, '', 'P - Song'),
+    ({'text': None, 'document': {**VOICE, 'mime_type': 'audio/flac', 'file_name': 'a.flac'}}, '', 'a.flac'),
+    ({'text': 'jazz cover', 'reply': {'audio': AUDIO}}, 'jazz cover', 'P - Song'),
+    ({'text': 'a song from it', 'reply': {'voice': VOICE}}, 'a song from it', 'voice message'),
+])
+def test_llm_gets_id_of_audio(run, router, kwargs, question, title):  # noqa: F811
+    kwargs = {key: value for key, value in kwargs.items() if value is not None}
+    conversation, _ = router.prepare([['ok']])
+    bot = router.nav.bot
+    bot.get_file, bot.download_file = FileBot().get_file, FileBot().download_file
+    router.nav.await_coro_sending_action = Nav(None).await_coro_sending_action
+    message = make(**kwargs)
+    if 'text' not in kwargs:
+        message.text = None
+    asyncio.run(LLMRouter.chat_message_handler(router.nav, message))
+
+    text = conversation.messages[0].content
+    assert title in text and text.endswith(question)
+    audio_id = text.split('audio_id: ')[1].split(']')[0]
+    assert conversation.get_cached_data(audio_id) == MP3
+    with pytest.raises(ToolError, match='is audio'):
+        run('veo-3.1', {'prompt': 'x', 'image': audio_id}, conversation=conversation)
+
+
+def test_audio_is_refused_without_music_models(run, router, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(llm_module, 'accepts_audio', lambda user_id: False)
+    conversation, requests = router.prepare([['ok']])
+    message = make(audio=AUDIO)
+    asyncio.run(LLMRouter.chat_message_handler(router.nav, message))
+    assert not requests and not conversation.messages
+    assert 'not available to you' in router.nav.bot.sent[0][1][1]
+
+
+def test_menu_cover(run):
+    state = {'replicate_model': 'music-cover', 'replicate_params': {}}
+    texts = []
+
+    class MenuBot(FileBot):
+        async def send_message(self, user_id, text, **kwargs):
+            texts.append(text)
+
+    class MenuNav(Nav):
+        def get_user(self, message):
+            return message.from_user
+
+    nav = MenuNav(MenuBot())
+
+    def send(message):
+        message.state_data = state
+        asyncio.run(replicate_module.replicate_message_handler(nav, message))
+
+    send(make('jazz'))
+    assert 'audio_url is required' in texts[-1] and not run.calls
+    sticker = make()
+    sticker.content_type = 'sticker'
+    send(sticker)  # must not repeat the previous prompt
+    assert not run.calls
+    song = make(audio=AUDIO)
+    send(song)
+    assert 'was set' in texts[-1]
+    send(make('jazz'))
+    assert run.calls[-1][0] == 'minimax/music-cover' and nav.bot.sent == [('send_audio', 'file')]
+    asyncio.run(replicate_module.replicate_set_input_param('audio_url', nav, with_state(make('not a link'), state)))
+    assert 'not an audio file' in texts[-1]
+    send(make('rock'))  # the same song once more
+    assert run.calls[-1][1]['prompt'] == 'rock' and 'audio_url' in run.calls[-1][1]
+    link = 'https://example.com/a.mp3'
+    asyncio.run(replicate_module.replicate_set_input_param('audio_url', nav, with_state(make(link), state)))
+    send(make('rock'))
+    assert run.calls[-1][1]['audio_url'] == link
+
+
+def with_state(message, state):
+    message.state_data = state
+    return message

@@ -17,7 +17,6 @@ import openai_module
 import llm_module
 import replicate_module
 import youtube_dl_module
-import scheduler_module
 import tools_module
 import greek_learning_module
 import webapp_server
@@ -91,7 +90,6 @@ async def start(botnav: TeleBotNav, message: Message) -> None:
             '📱 My Web Apps': webapp_apps_module.start_my_apps if config.WEBAPP_BASE_URL else None,
             '📼 Youtube-DL': youtube_dl_module.start_youtube_dl,
             'Tools': tools_module.start_tools,
-            'Scheduled scripts': scheduler_module.start_schedules if config.SCHEDULES else None,
         }, 'Choose',
         row_width=2
     )
@@ -101,9 +99,6 @@ async def start(botnav: TeleBotNav, message: Message) -> None:
 
 
 async def main() -> None:
-    if config.SCHEDULES:
-        await scheduler_module.manager.run(botnav)
-
     # Start shared web app server (greek app + user-generated apps)
     if config.GREEK_LEARNING_WEBAPP_URL:
         asyncio.create_task(webapp_server.start_server(botnav))

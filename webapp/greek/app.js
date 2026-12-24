@@ -166,10 +166,12 @@ async function saveLanguage(language) {
     state.learningWords = [];
     state.learnedWords = [];
     state.stats = {};
+    dungeon = null;
+    talkData = null;
     renderLanguage(true);
     renderWords(true);
     notify(`Now learning from ${getLanguageName()}. Your ${previousName} words are kept separately.`);
-    await Promise.all([loadWords(), loadLearnedWords(), loadStats()]);
+    await Promise.all([loadWords(), loadLearnedWords(), loadStats(), loadDungeon(), loadTalk()]);
     renderLanguage();
 }
 
@@ -2163,6 +2165,8 @@ function showMainScreen() {
     showScreen('main-screen');
     loadWords();
     loadStats();
+    loadDungeon();
+    loadTalk();
 }
 
 
@@ -2249,6 +2253,10 @@ function goBack() {
         showMainScreen();
     } else if (isScreenActive('quiz-screen')) {
         exitQuiz();
+    } else if (isScreenActive('dungeon-screen')) {
+        exitDungeon();
+    } else if (isScreenActive('talk-screen')) {
+        exitTalk();
     }
 }
 
@@ -2256,7 +2264,7 @@ function syncNavigation() {
     const hasModal = Boolean(getTopModal());
     document.body.classList.toggle('locked', hasModal);
     if (!tg?.isVersionAtLeast?.('6.1')) return;
-    if (hasModal || isScreenActive('exercise-screen') || isScreenActive('quiz-screen')) {
+    if (hasModal || ['exercise-screen', 'quiz-screen', 'dungeon-screen', 'talk-screen'].some(isScreenActive)) {
         tg.BackButton.show();
     } else {
         tg.BackButton.hide();
@@ -2519,6 +2527,8 @@ async function initApp() {
         loadWords(),
         loadLearnedWords(),
         loadStats(),
+        loadDungeon(),
+        loadTalk(),
         loadSettings().catch(error => console.error('Failed to load settings:', error))
     ]);
     showScreen('main-screen');

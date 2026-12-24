@@ -18,7 +18,6 @@ docker run -d \
     --userns=host \
     --name gptchat_bot \
     -v $(pwd)/conv:/app/conv \
-    -v $(pwd)/schedules:/app/schedules \
     -v $(pwd)/uploads:/app/uploads \
     -v $(pwd)/greek_words:/app/greek_words \
     -v $(pwd)/greek_learned:/app/greek_learned \
@@ -26,6 +25,8 @@ docker run -d \
     -v $(pwd)/greek_word_forms:/app/greek_word_forms \
     -v $(pwd)/greek_audio_cache:/app/greek_audio_cache \
     -v $(pwd)/greek_quizzes:/app/greek_quizzes \
+    -v $(pwd)/greek_dungeon:/app/greek_dungeon \
+    -v $(pwd)/greek_talks:/app/greek_talks \
     -v $(pwd)/webapp/apps:/app/webapp/apps \
     -v $(pwd)/memory:/app/memory \
     -v $(pwd)/user_settings:/app/user_settings \
@@ -39,11 +40,12 @@ docker exec -u 0 gptchat_bot chown 1000:1000 /app/user_settings
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/conv
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/uploads
 docker exec -u 0 gptchat_bot chown -R 1000:1000 /app/logs
-docker exec -u 0 gptchat_bot chown 1000:1000 /app/schedules
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_words
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_learned
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_stats
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_word_forms
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_audio_cache
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_quizzes
+docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_dungeon
+docker exec -u 0 gptchat_bot chown 1000:1000 /app/greek_talks
 docker exec -u 0 gptchat_bot chown 1000:1000 /app/webapp/apps

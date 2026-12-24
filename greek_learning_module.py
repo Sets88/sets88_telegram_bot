@@ -53,6 +53,8 @@ import asyncio
 from aiohttp import web
 import os
 
+from lib.greek_dungeon import Dungeon, DungeonError
+from lib.greek_talk import Talk, TalkError
 from lib.languages import STUDY_LANGUAGES
 from lib.user_settings import GREEK_LEVELS, get_settings, set_setting
 from lib.webapp_auth import is_user_allowed, validate_init_data
@@ -110,6 +112,17 @@ class GreekWebApp:
         self.app.router.add_delete('/greek/api/quizzes/{quiz_id}', self.delete_quiz)
         self.app.router.add_get('/greek/api/quizzes/{quiz_id}/session', self.get_quiz_session)
         self.app.router.add_post('/greek/api/quizzes/{quiz_id}/result', self.record_quiz_result)
+
+        # Labyrinth
+        self.app.router.add_get('/greek/api/dungeon', self.get_dungeon)
+        self.app.router.add_get('/greek/api/dungeon/audio', self.get_dungeon_audio)
+        self.app.router.add_post('/greek/api/dungeon/{action}', self.play_dungeon)
+
+        # Conversation practice
+        self.app.router.add_get('/greek/api/talk', self.get_talk)
+        self.app.router.add_post('/greek/api/talk/recognize', self.recognize_talk)
+        self.app.router.add_post('/greek/api/talk/say-audio', self.say_audio_in_talk)
+        self.app.router.add_post('/greek/api/talk/{action}', self.play_talk)
 
         logger.info("Greek Learning API routes configured")
 
@@ -728,6 +741,35 @@ class GreekWebApp:
             logger.exception(f"Error adding custom word: {exc}")
             return web.json_response({'error': 'Internal server error'}, status=500)
 
+    @staticmethod
+    def _get_speech_response(result: dict | None) -> web.StreamResponse:
+        if not result:
+            return web.json_response({'error': 'Failed to generate speech'}, status=500)
+
+        result_type = result.get('type')
+        result_path = result.get('path')
+
+        if result_type == 'file':
+            # Return audio file directly for words
+            if not os.path.exists(result_path):
+                return web.json_response({'error': 'Audio file not found'}, status=404)
+
+            return web.FileResponse(
+                result_path,
+                headers={
+                    'Content-Type': 'audio/mpeg',
+                    'Cache-Control': 'public, max-age=86400'  # Cache for 1 day
+                }
+            )
+        elif result_type == 'url':
+            # Return JSON with URL for sentences
+            return web.json_response({
+                'success': True,
+                'audio_url': result_path
+            })
+        else:
+            return web.json_response({'error': 'Invalid result type'}, status=500)
+
     async def generate_speech(self, request: web.Request) -> web.Response:
         """
         POST /api/greek/speak - Generate speech audio from text
@@ -751,34 +793,7 @@ class GreekWebApp:
 
             # Generate speech audio (returns dict with type and path)
             result = await manager.generate_speech(text, language)
-
-            if not result:
-                return web.json_response({'error': 'Failed to generate speech'}, status=500)
-
-            result_type = result.get('type')
-            result_path = result.get('path')
-
-            if result_type == 'file':
-                # Return audio file directly for words
-                if not os.path.exists(result_path):
-                    return web.json_response({'error': 'Audio file not found'}, status=404)
-
-                return web.FileResponse(
-                    result_path,
-                    headers={
-                        'Content-Type': 'audio/mpeg',
-                        'Cache-Control': 'public, max-age=86400'  # Cache for 1 day
-                    }
-                )
-            elif result_type == 'url':
-                # Return JSON with URL for sentences
-                return web.json_response({
-                    'success': True,
-                    'audio_url': result_path,
-                    'text': text
-                })
-            else:
-                return web.json_response({'error': 'Invalid result type'}, status=500)
+            return self._get_speech_response(result)
 
         except Exception as exc:
             logger.exception(f"Error generating speech: {exc}")
@@ -808,6 +823,132 @@ class GreekWebApp:
         except Exception as exc:
             logger.exception(f"Error rating anki card: {exc}")
             return web.json_response({'error': 'Internal server error'}, status=500)
+
+    # ========== Labyrinth ==========
+
+    async def get_dungeon(self, request: web.Request) -> web.Response:
+        """GET /greek/api/dungeon - The hero and the current run"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+        return web.json_response(await Dungeon(user['id']).get_state())
+
+    async def get_dungeon_audio(self, request: web.Request) -> web.StreamResponse:
+        """GET /greek/api/dungeon/audio - Sound of the current dictation, its text is not known to the app"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+        dungeon = Dungeon(user['id'])
+        try:
+            text = await dungeon.get_audio_text()
+        except DungeonError as exc:
+            return web.json_response({'error': str(exc)}, status=409)
+        response = self._get_speech_response(await dungeon.manager.generate_speech(text, 'greek'))
+        # The address is the same for all words
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    async def play_dungeon(self, request: web.Request) -> web.Response:
+        """POST /greek/api/dungeon/{action} - A move of the player, returns the new state"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+
+        dungeon = Dungeon(user['id'])
+        # Parameters of a move with their types
+        actions = {
+            'start': (dungeon.start, {}),
+            'give-up': (dungeon.give_up, {}),
+            'enter': (dungeon.enter, {'floor': int, 'room': int}),
+            'attack': (dungeon.attack, {'attack': str}),
+            'answer': (dungeon.answer, {'task_id': str, 'answer': str}),
+            'mute': (dungeon.mute, {}),
+            'use': (dungeon.use_item, {'item': str}),
+            'buy': (dungeon.buy, {'item': str}),
+            'leave': (dungeon.leave_merchant, {}),
+        }
+        if request.match_info['action'] not in actions:
+            return web.json_response({'error': 'Unknown action'}, status=404)
+        action, params = actions[request.match_info['action']]
+
+        try:
+            data = await request.json() if params else {}
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or any(type(data.get(x)) is not params[x] for x in params):
+            return web.json_response({'error': 'Invalid params'}, status=400)
+
+        try:
+            return web.json_response(await action(*(data[x] for x in params)))
+        except DungeonError as exc:
+            return web.json_response({'error': str(exc)}, status=409)
+
+    # ========== Conversation practice ==========
+
+    async def get_talk(self, request: web.Request) -> web.Response:
+        """GET /greek/api/talk - Topics and the current talk"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+        return web.json_response(await Talk(user['id']).get_state())
+
+    async def recognize_talk(self, request: web.Request) -> web.Response:
+        """POST /greek/api/talk/recognize - The body is a recording, returns its text"""
+        return await self._use_recording(request, is_answer=False)
+
+    async def say_audio_in_talk(self, request: web.Request) -> web.Response:
+        """POST /greek/api/talk/say-audio - The body is a recording, returns the new state of the talk"""
+        return await self._use_recording(request, is_answer=True)
+
+    async def _use_recording(self, request: web.Request, is_answer: bool) -> web.Response:
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+        talk = Talk(user['id'])
+        try:
+            recording = await request.read()
+            return web.json_response(
+                await talk.say_audio(recording) if is_answer else {'text': await talk.recognize(recording)}
+            )
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response({'error': 'The recording is too long'}, status=413)
+        except TalkError as exc:
+            return web.json_response({'error': str(exc)}, status=409)
+
+    async def play_talk(self, request: web.Request) -> web.Response:
+        """POST /greek/api/talk/{action} - Returns the new state of the talk"""
+        user = await self._authenticate(request)
+        if not user:
+            return web.json_response({'error': 'Unauthorized'}, status=401)
+
+        talk = Talk(user['id'])
+        # An action, its parameter and the type of it
+        actions = {
+            'start': (talk.start, 'topic', str),
+            'say': (talk.say, 'text', str),
+            'undo': (talk.undo, None, None),
+            'finish': (talk.finish, None, None),
+            'add-word': (talk.add_word, 'number', int),
+            'close': (talk.close, None, None),
+        }
+        if request.match_info['action'] not in actions:
+            return web.json_response({'error': 'Unknown action'}, status=404)
+        action, param, param_type = actions[request.match_info['action']]
+
+        args = []
+        if param:
+            try:
+                data = await request.json()
+            except ValueError:
+                data = None
+            if not isinstance(data, dict) or type(data.get(param)) is not param_type:
+                return web.json_response({'error': 'Invalid params'}, status=400)
+            args.append(data[param])
+
+        try:
+            return web.json_response(await action(*args))
+        except TalkError as exc:
+            return web.json_response({'error': str(exc)}, status=409)
 
     # ========== Settings Endpoints ==========
 

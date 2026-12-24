@@ -11,6 +11,8 @@ from aiohttp import web
 
 import config
 from logger import logger
+from lib import public_files
+from lib.audio import get_audio_format
 from lib.storage import write_json
 from lib.webapp_auth import create_app_token, is_user_allowed, is_valid_app_id, validate_app_token
 
@@ -224,8 +226,17 @@ class WebAppServer:
         self.app.router.add_post('/api/llm', self._handle_llm)
         self.app.router.add_post('/api/replicate', self._handle_replicate)
         self.app.router.add_get('/api/models', self._handle_models)
+        self.app.router.add_get(public_files.PUBLIC_PATH + '{name}', self._handle_media)
         self.app.router.add_get('/api/settings/get', self._handle_settings_get)
         self.app.router.add_post('/api/settings/set', self._handle_settings_set)
+
+    async def _handle_media(self, request: web.Request) -> web.Response:
+        """Input of a media model which accepts only urls, the random name is the only protection"""
+        data = public_files.get_file(request.match_info['name'])
+        if data is None:
+            raise web.HTTPNotFound()
+        content_type = 'audio/wav' if get_audio_format(data) == 'wav' else 'audio/mpeg'
+        return web.Response(body=data, content_type=content_type, headers={'Cache-Control': 'no-store'})
 
     async def _handle_llm(self, request: web.Request) -> web.Response:
         user_id, _, err = _authenticate_request(request)

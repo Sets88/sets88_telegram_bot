@@ -18,6 +18,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'rich_messages': True,
     'charts': True,
     'widgets': True,
+    'reply_context': True,  # the model sees the message the user replies to
+    # Media models used by LLM when the user has not named another one
+    'drawing_model': 'flux-3.1-image',
+    'video_model': 'gemini-omni-1.2-flash',
+    'music_model': 'lyria-4',
+    'tts_model': 'speech-2.8-turbo',  # also reads aloud in the Greek app
+    'stt_model': 'whisper-1',  # recognizes voice messages
     'greek_level': 'A2',
     'greek_language': 'ru',  # Greek words are translated into it
 }

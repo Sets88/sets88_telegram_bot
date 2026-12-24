@@ -18,15 +18,17 @@ from random import choice
 
 from logger import logger
 from lib.languages import LANGUAGES
-from lib.llm import openrouter_instance
+from lib.llm import claude_instance
 from lib.storage import write_bytes, write_json
 from lib.user_settings import get_settings
+from lib.utils import parse_json_answer
 import replicate_module
 from replicate.helpers import FileOutput
 import aiohttp
 
 
-DEFAULT_MODEL = "openai/gpt-5-mini"
+DEFAULT_MODEL = "claude-sonnet-5-6"
+DEFAULT_SPEECH_MODEL = "speech-2.8-turbo"
 
 
 @dataclass(frozen=True)
@@ -436,10 +438,21 @@ class GreekLearningManager:
             os.path.join(os.path.dirname(__file__), '..', 'greek_audio_cache')
         )
 
-    def _get_audio_cache_path(self, text: str, language: str) -> str:
-        """Get path to cached audio file based on text hash"""
-        # Create hash from text + language
-        text_hash = hashlib.md5(f"{text}:{language}".encode('utf-8')).hexdigest()
+    def _get_speech_model(self) -> str:
+        """The model chosen in "LLM preferences" of the bot"""
+        preferred = get_settings(self.user_id)['tts_model']
+        available = replicate_module.get_speech_models(self.user_id)
+        # The app has a voice even for users who can not run Replicate models
+        return replicate_module.choose_model(preferred, available) or DEFAULT_SPEECH_MODEL
+
+    @staticmethod
+    def _get_audio_key(text: str, language: str, model: str) -> str:
+        """Keys of the default model have no name, so the files made before the choice of models are still used"""
+        return f'{text}:{language}' + ('' if model == DEFAULT_SPEECH_MODEL else f':{model}')
+
+    def _get_audio_cache_path(self, key: str) -> str:
+        """Get path to cached audio file based on the hash of its key"""
+        text_hash = hashlib.md5(key.encode('utf-8')).hexdigest()
         filename = os.path.basename(f'{text_hash}.mp3')
         return os.path.join(self._get_audio_cache_dir(), filename)
 
@@ -693,6 +706,22 @@ class GreekLearningManager:
 
         await self.save_words(words)
 
+    async def record_answer(self, word_id: str, is_correct: bool, rating: Optional[int] = None) -> None:
+        """Statistics and schedule of a word at once. Without a rating the schedule stays as it is"""
+        words = await self.load_words()
+        word = next((x for x in words if x.id == word_id), None)
+        if word is None:
+            return
+
+        word.exercise_count += 1
+        word.correct_count += int(is_correct)
+        word.last_practiced = datetime.utcnow().isoformat() + "Z"
+        if rating is not None:
+            schedule = calculate_srs(word.to_dict(), rating)
+            for key in ('srs_interval', 'srs_ease_factor', 'srs_repetitions', 'srs_next_review'):
+                setattr(word, key, schedule[key])
+        await self.save_words(words)
+
     async def update_word_srs(self, word_id: str, rating: int) -> bool:
         """Update SRS fields for a word after Anki rating. rating: 0=Again, 3=Good, 5=Easy"""
         path = self._get_words_path()
@@ -823,11 +852,11 @@ class GreekLearningManager:
 
         return random.choice(words)
 
-    # ========== OpenRouter/OpenAI Integration ==========
+    # ========== Requests to LLM ==========
 
     async def fetch_words_from_openai(self, count: int = 5, topic: Optional[str] = None) -> List[Word]:
         """
-        Fetch new Greek words with translations of the user's level from OpenAI via OpenRouter
+        Fetch new Greek words with translations of the user's level from LLM
         """
         level = self.get_level()
         # Get already learned words to exclude
@@ -870,23 +899,11 @@ Format your response as a valid JSON object with this structure:
 Respond ONLY with the JSON object, no additional text."""
 
         try:
-            # Make request to OpenRouter (using GPT-4 mini via OpenRouter)
-            response = await openrouter_instance.client.responses.create(
-                model=DEFAULT_MODEL,  # Fast and cheap model via OpenRouter
-                input=[
-                    {"role": "user", "content": prompt}
-                ],
-                reasoning={
-                    "effort": "minimal",
-                }
-            )
-
-            # Parse response
-            content = response.output_text
-            logger.info(f"OpenRouter response for fetch_words: {content}")
+            content = await claude_instance.ask(DEFAULT_MODEL, prompt)
+            logger.info(f"LLM response for fetch_words: {content}")
 
             # Extract JSON from response
-            data = json.loads(content)
+            data = parse_json_answer(content)
 
             # Convert to Word objects
             new_words = []
@@ -903,11 +920,11 @@ Respond ONLY with the JSON object, no additional text."""
             return new_words
 
         except json.JSONDecodeError as exc:
-            logger.error(f"Failed to parse OpenRouter JSON response: {exc}")
+            logger.error(f"Failed to parse JSON of LLM: {exc}")
             logger.error(f"Response was: {content}")
             return []
         except Exception as exc:
-            logger.error(f"Error fetching words from OpenRouter: {exc}")
+            logger.error(f"Error fetching words: {exc}")
             return []
 
     async def generate_matching_cards_exercise(
@@ -967,7 +984,7 @@ Respond ONLY with the JSON object, no additional text."""
         topic: Optional[str] = None
     ) -> Exercise:
         """
-        Generate exercise sentence using OpenAI via OpenRouter
+        Generate exercise sentence using LLM
         Direction: from Greek or to Greek
         verb_preferences: Optional dict with 'tenses' and 'persons' lists
         topic: Optional topic to bias the sentence context (e.g. 'vacation', 'hospital')
@@ -1066,22 +1083,11 @@ Format as a valid JSON object:
 Respond ONLY with the JSON object, no additional text."""
 
         try:
-            # Make request to OpenRouter
-            response = await openrouter_instance.client.responses.create(
-                model=DEFAULT_MODEL,
-                input=[
-                    {"role": "user", "content": prompt}
-                ],
-                reasoning={
-                    "effort": "minimal",
-                }
-            )
-
-            content = response.output_text
-            logger.info(f"OpenRouter response for exercise: {content}")
+            content = await claude_instance.ask(DEFAULT_MODEL, prompt)
+            logger.info(f"LLM response for exercise: {content}")
 
             # Parse JSON
-            data = json.loads(content)
+            data = parse_json_answer(content)
 
             sentence = data['sentence']
             translation = data['translation']
@@ -1125,7 +1131,7 @@ Respond ONLY with the JSON object, no additional text."""
 
     async def generate_word_forms(self, greek_word: str, russian_word: str, word_type: str) -> List[Dict[str, str]]:
         """
-        Generate various forms of a Greek word with translations using OpenAI via OpenRouter
+        Generate various forms of a Greek word with translations using LLM
         Returns list of forms with labels
         Uses file cache (based on word hash) to avoid repeated API calls
         """
@@ -1214,22 +1220,11 @@ Rules:
 Respond ONLY with the JSON array, no other text."""
 
         try:
-            # Make request to OpenRouter
-            response = await openrouter_instance.client.responses.create(
-                model=DEFAULT_MODEL,
-                input=[
-                    {"role": "user", "content": prompt}
-                ],
-                reasoning={
-                    "effort": "minimal",
-                }
-            )
-
-            content = response.output_text
-            logger.info(f"OpenRouter response for word forms: {content}")
+            content = await claude_instance.ask(DEFAULT_MODEL, prompt)
+            logger.info(f"LLM response for word forms: {content}")
 
             # Parse JSON
-            forms = json.loads(content)
+            forms = parse_json_answer(content)
 
             if not isinstance(forms, list):
                 logger.error(f"Expected list, got: {type(forms)}")
@@ -1280,22 +1275,11 @@ Format as a valid JSON object:
 Respond ONLY with the JSON object, no additional text."""
 
         try:
-            # Make request to OpenRouter
-            response = await openrouter_instance.client.responses.create(
-                model=DEFAULT_MODEL,
-                input=[
-                    {"role": "user", "content": prompt}
-                ],
-                reasoning={
-                    "effort": "minimal",
-                }
-            )
-
-            content = response.output_text
-            logger.info(f"OpenRouter response for translation: {content}")
+            content = await claude_instance.ask(DEFAULT_MODEL, prompt)
+            logger.info(f"LLM response for translation: {content}")
 
             # Parse JSON
-            translation = json.loads(content)
+            translation = parse_json_answer(content)
 
             logger.info(f"Translated '{text}' to '{translation.get('greek')}'")
             return {
@@ -1364,20 +1348,10 @@ Format as a valid JSON object:
 
 Respond ONLY with the JSON object, no additional text."""
 
-                response = await openrouter_instance.client.responses.create(
-                    model=DEFAULT_MODEL,
-                    input=[
-                        {"role": "user", "content": prompt}
-                    ],
-                    reasoning={
-                        "effort": "minimal",
-                    }
-                )
+                content = await claude_instance.ask(DEFAULT_MODEL, prompt)
+                logger.info(f"LLM response for Greek word info: {content}")
 
-                content = response.output_text
-                logger.info(f"OpenRouter response for Greek word info: {content}")
-
-                translation = json.loads(content)
+                translation = parse_json_answer(content)
 
                 if not translation or not translation.get('translation'):
                     return {'success': False, 'error': f'Couldn’t translate the word into {self.language}'}
@@ -1438,7 +1412,7 @@ Respond ONLY with the JSON object, no additional text."""
 
     async def generate_speech(self, text: str, language: str = 'auto') -> Optional[Dict[str, Any]]:
         """
-        Generate speech audio from text using Replicate speech-2.8-turbo model
+        Generate speech audio from text using the Replicate model chosen by the user
         - Single words (≤3 words): cached to disk, returns {'type': 'file', 'path': local_path}
         - Sentences (>3 words): cached URL in LRU memory, returns {'type': 'url', 'path': remote_url}
 
@@ -1458,51 +1432,48 @@ Respond ONLY with the JSON object, no additional text."""
 
             # Determine if this is a word or sentence
             is_word = self._is_single_word(text)
+            model_name = self._get_speech_model()
+            audio_key = self._get_audio_key(text, language, model_name)
 
             if is_word:
                 # Check disk cache for words
-                cache_path = self._get_audio_cache_path(text, language)
+                cache_path = self._get_audio_cache_path(audio_key)
                 if os.path.exists(cache_path):
                     logger.info(f"Audio cache HIT (disk) for word: {text}")
                     return {'type': 'file', 'path': cache_path}
             else:
                 # Check LRU cache for sentences
-                cached_url = _sentence_audio_cache.get(f'{language}:{text}')
+                cached_url = _sentence_audio_cache.get(audio_key)
                 if cached_url:
                     logger.info(f"Audio cache HIT (LRU) for sentence: {text[:50]}...")
                     return {'type': 'url', 'path': cached_url}
 
             # Generate audio using Replicate
-            model_info = replicate_module.REPLICATE_MODELS.get('speech-2.8-turbo')
-            if not model_info:
-                logger.error("speech-2.8-turbo model not found in REPLICATE_MODELS")
-                return None
+            replicate_id = replicate_module.REPLICATE_MODELS[model_name]['replicate_id']
+            is_greek = language == 'greek'
+            input_data, hint = replicate_module.make_study_speech_input(
+                model_name, text, 'Greek' if is_greek else self.language, 'el' if is_greek else self.language_code
+            )
 
-            # Prepare input for speech model
-            input_data = {
-                'text': text,
-                'speed': 0.8,
-                'emotion': 'neutral'
-            }
-
-            logger.info(f"Generating speech for text: {text[:50]}... (language: {language}, is_word: {is_word})")
+            logger.info(f"Generating speech for text: {text[:50]}... (model: {model_name}, language: {language}, is_word: {is_word})")
 
             # Call replicate_execute synchronously (we'll wrap it in async context)
             result = None
-            if language != 'greek' and self.script == 'latin':
-                # Unlike Greek and Cyrillic, a single Latin word does not tell what language it is in
+            # MiniMax recognizes Greek and Cyrillic by itself, but a single Latin word does not tell what language it is in.
+            # ElevenLabs reads everything as English without the code
+            if hint and ('language_code' in hint or not is_greek and self.script == 'latin'):
                 try:
                     result = await asyncio.to_thread(
                         replicate_module.replicate_execute,
-                        model_info['replicate_id'],
-                        {**input_data, 'language_boost': self.language}
+                        replicate_id,
+                        {**input_data, **hint}
                     )
                 except Exception as exc:
-                    logger.warning(f'Speech with the language hint {self.language} failed: {exc}')
+                    logger.warning(f'Speech with the language hint {hint} failed: {exc}')
             if not result:
                 result = await asyncio.to_thread(
                     replicate_module.replicate_execute,
-                    model_info['replicate_id'],
+                    replicate_id,
                     input_data
                 )
 
@@ -1531,7 +1502,7 @@ Respond ONLY with the JSON object, no additional text."""
 
             if is_word:
                 # Download and cache to disk for words
-                cache_path = self._get_audio_cache_path(text, language)
+                cache_path = self._get_audio_cache_path(audio_key)
                 success = await self._download_and_cache_audio(audio_url, cache_path)
                 if success:
                     return {'type': 'file', 'path': cache_path}
@@ -1540,7 +1511,7 @@ Respond ONLY with the JSON object, no additional text."""
                     return {'type': 'url', 'path': audio_url}
             else:
                 # For sentences, cache URL in LRU and return URL
-                _sentence_audio_cache.set(f'{language}:{text}', audio_url)
+                _sentence_audio_cache.set(audio_key, audio_url)
                 return {'type': 'url', 'path': audio_url}
 
         except Exception as exc:

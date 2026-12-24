@@ -1,7 +1,20 @@
 from enum import Enum
 import json
+import re
 from datetime import datetime
 import dataclasses
+from typing import Any
+
+
+def parse_json_answer(text: str) -> Any:
+    """JSON from an answer of LLM: some models wrap it in a code block or add a sentence, even if asked not to"""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = re.search(r'[{\[]', text)
+        if not start:
+            raise
+        return json.JSONDecoder().raw_decode(text, start.start())[0]
 
 
 class MessageSplitter:

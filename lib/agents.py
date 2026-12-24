@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Type
 import abc
 import asyncio
+import copy
 from io import BytesIO
 from datetime import datetime
 from typing import Any, Literal
@@ -17,8 +18,12 @@ from mcp.client.sse import sse_client
 
 
 import config
-from replicate_module import replicate_execute_and_send
-from lib.permissions import is_replicate_available
+from replicate_module import (
+    REPLICATE_MODELS, InputError, choose_model, describe_model, get_drawing_models, get_images_field, get_input_field,
+    get_music_models, get_speech_models, get_transcription_models, get_video_models, replicate_execute_and_send
+)
+from lib.audio import get_audio_format, is_audio_url, make_audio_file
+from lib.permissions import get_allowed_replicate_models
 from logger import logger
 from lib.storage import write_text
 from lib.structs import AIProvider, ToolError, ToolParameter, MessageRole, MessageType
@@ -43,17 +48,6 @@ If the task can not be done, explain why.
 
 SUBAGENT_RESULT_LIMIT = 2000
 
-
-DEFAULT_DRAWING_MODEL = 'flux-2-max'
-
-
-DIFFUSION_MODELS_IMAGE_FIELDS: dict[str, str] = {
-    'flux-2-max': 'input_images',
-    'nano-banana-2': 'image_input',
-    'seedream-4.5': 'image_input',
-    'seedream-5-lite': 'image_input',
-    'qwen-image-edit': 'image',
-}
 
 OPENAI_IMAGE_MODELS: set[str] = {
     'gpt-image-1.5'
@@ -93,7 +87,11 @@ class AgentTool(abc.ABC):
 
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
         return True
-    
+
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        """The tool as the model sees it, may depend on what is allowed to the user"""
+        return self
+
     @abc.abstractmethod
     async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> Any:
         pass
@@ -141,6 +139,39 @@ class GetCurrentTimeAgentTool(AgentTool):
         return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
 
+def get_images_list(conversation: 'ConversationManager', images: list[str] | None) -> list[BytesIO]:
+    image_bytes_list: list[BytesIO] = []
+
+    for image_id in images or []:
+        img_data = conversation.get_cached_data(image_id)
+
+        if not img_data:
+            raise ToolError(f'image_id {image_id} is not available anymore, ask the user to send the image again')
+
+        if get_audio_format(img_data):
+            raise ToolError(f'{image_id} is audio, not an image')
+
+        image = BytesIO(img_data)
+        image.name = 'image.jpg'
+        image_bytes_list.append(image)
+    return image_bytes_list
+
+
+async def cache_files(conversation: 'ConversationManager', result: Any) -> list[str]:
+    file_ids: list[str] = []
+    for item in result if isinstance(result, list) else [result]:
+        if hasattr(item, 'read'):
+            try:
+                item = await asyncio.to_thread(item.read)
+            except Exception as exc:
+                # The user already has the file, only further edits are not possible
+                logger.warning(f'Failed to download the result: {type(exc).__name__}')
+                continue
+        if isinstance(item, bytes):
+            file_ids.append(conversation.cache_data(item))
+    return file_ids
+
+
 class ImageGenerationAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
@@ -167,21 +198,20 @@ class ImageGenerationAgentTool(AgentTool):
         if not user_id:
             return False
 
-        return is_replicate_available(user_id)
+        return bool(get_drawing_models(user_id))
 
-    def get_images_list(self, conversation: 'ConversationManager', images: list[str] | None) -> list[BytesIO]:
-        image_bytes_list: list[BytesIO] = []
-
-        for image_id in images or []:
-            img_data = conversation.get_cached_data(image_id)
-
-            if not img_data:
-                raise ToolError(f'image_id {image_id} is not available anymore, ask the user to send the image again')
-
-            image = BytesIO(img_data)
-            image.name = 'image.jpg'
-            image_bytes_list.append(image)
-        return image_bytes_list
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        tool = copy.copy(self)
+        names = [*get_drawing_models(params['user_id']), *OPENAI_IMAGE_MODELS]
+        tool.schema = {
+            **self.schema,
+            'model': ToolParameter(
+                name='model', description='Only when the user has named a model for this image, otherwise omit it: '
+                    'the model chosen in the settings is used',
+                ptype=Literal[tuple(names)], required=False
+            )
+        }
+        return tool
 
     async def execute(
         self,
@@ -194,8 +224,17 @@ class ImageGenerationAgentTool(AgentTool):
         botnav: TeleBotNav = params['botnav']
         user_id: int = params['user_id']
         prompt: str = params['prompt']
-        model = conversation.config.drawing_model
-        images = self.get_images_list(conversation, params.get('images'))
+        available = get_drawing_models(user_id)
+        if not available:
+            raise ToolError('image generation is not available for this user')
+        model = params.get('model') or conversation.config.drawing_model
+        if model not in available and model not in OPENAI_IMAGE_MODELS:
+            if params.get('model'):
+                raise ToolError(
+                    f'model {model} is not available, choose one of: {", ".join([*available, *OPENAI_IMAGE_MODELS])}'
+                )
+            model = choose_model(model, available)
+        images = get_images_list(conversation, params.get('images'))
 
         try:
             if model in OPENAI_IMAGE_MODELS:
@@ -209,7 +248,7 @@ class ImageGenerationAgentTool(AgentTool):
             else:
                 input_data: dict[str, Any] = {'prompt': prompt}
                 if images:
-                    image_field = DIFFUSION_MODELS_IMAGE_FIELDS.get(model)
+                    image_field = get_images_field(model)
                     if not image_field:
                         raise ToolError(f'model {model} can not edit images')
                     input_data[image_field] = images
@@ -221,14 +260,150 @@ class ImageGenerationAgentTool(AgentTool):
             # Such errors explain what is wrong with the request, e.g. that the prompt is not allowed
             raise ToolError(f'image generation failed: {str(exc)[:500]}')
 
-        image_ids: list[str] = []
-        for item in result if isinstance(result, list) else [result]:
-            if hasattr(item, 'read'):
-                item = await asyncio.to_thread(item.read)
-            if isinstance(item, bytes):
-                image_ids.append(conversation.cache_data(item))
-
+        image_ids = await cache_files(conversation, result)
         return json.dumps({'status': 'the image is already sent to the user', 'image_ids': image_ids})
+
+
+class ReplicateAgentTool(AgentTool):
+    type = 'function'
+    providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
+    name = 'run_media_model'
+    timeout = 1800  # a long video takes many minutes
+    description = (
+        'Runs a media model: video, music, speech, transcription of audio, upscaling, restoration of photos, or an image with parameters '
+        'which image_generation does not have. For other pictures use image_generation instead. '
+        'If the user has named a model, use exactly it. '
+        'The result is sent to the user right away. Runs cost real money, video the most: make a video or music only '
+        'when the user asks for it, one at a time, and do not repeat a successful run. '
+        'Images are passed as image_id. Audio is passed as audio_id: you get it when the user attaches an audio file or '
+        'replies to it, and in results of this tool. A link given by the user can be passed instead of audio_id, but only '
+        'a direct one to an mp3 or wav file: pages of YouTube, Spotify and the like do not work, ask for a file then. '
+        'The prompt is better in English, lyrics in the language of the song.'
+    )
+
+    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+        return bool(params.get('user_id') and get_allowed_replicate_models(params['user_id']))
+
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        names = get_allowed_replicate_models(params['user_id'])
+        tool = copy.copy(self)
+        lines = [self.description]
+        for purpose, preferred, available in (
+            ('video', manager.config.video_model, get_video_models(params['user_id'])),
+            ('music', manager.config.music_model, get_music_models(params['user_id'])),
+            ('speech', manager.config.tts_model, get_speech_models(params['user_id'])),
+            ('transcription', manager.config.stt_model, get_transcription_models(params['user_id'])),
+        ):
+            model = choose_model(preferred, available)
+            if model:
+                lines.append(
+                    f'For {purpose} use {model}, it is chosen in the settings. Take another {purpose} model only if the '
+                    f'user has named it, or if {model} is not able to do what is asked, for example such a length.'
+                )
+        tool.description = '\n'.join([*lines, 'Models:', *(describe_model(x) for x in names)])
+        tool.schema = {
+            'model': ToolParameter(
+                name='model', description='Name of the model', ptype=Literal[tuple(names)], required=True
+            ),
+            'input': ToolParameter(
+                name='input', description='Input of the model, its fields are listed in the description of the tool',
+                ptype=dict, required=True
+            )
+        }
+        return tool
+
+    def prepare_param(self, conversation: 'ConversationManager', name: str, param: dict[str, Any], value: Any) -> Any:
+        ptype = param['type']
+        if ptype in ('photo', 'photo_list'):
+            ids = value if isinstance(value, list) else [value]
+            if not ids or not all(isinstance(x, str) for x in ids) or (ptype == 'photo' and len(ids) != 1):
+                raise ToolError(f'{name} has to be {"one image_id" if ptype == "photo" else "a list of image_id"}')
+            images = get_images_list(conversation, ids)
+            return images[0] if ptype == 'photo' else images
+
+        if ptype == 'audio':
+            if is_audio_url(value):
+                return value
+            data = conversation.get_cached_data(value) if isinstance(value, str) else None
+            if not data or not get_audio_format(data):
+                raise ToolError(f'{name} has to be an audio_id of an available file or a direct link, ask the user to send the audio again')
+            return make_audio_file(data)
+
+        if ptype == 'select':
+            for option in param['options']:
+                if str(option) == str(value):
+                    return option
+            raise ToolError(f'{name} has to be one of: {", ".join(str(x) for x in param["options"])}')
+
+        if ptype == 'bool':
+            if isinstance(value, bool) or str(value).lower() in ('true', 'false'):
+                return str(value).lower() == 'true'
+            raise ToolError(f'{name} has to be true or false')
+
+        if ptype in ('int', 'float'):
+            try:
+                value = int(value) if ptype == 'int' else float(value)
+            except (TypeError, ValueError):
+                raise ToolError(f'{name} has to be a number')
+            if not param.get('min', value) <= value <= param.get('max', value):
+                raise ToolError(f'{name} has to be from {param["min"]} to {param["max"]}')
+            return value
+
+        return str(value)
+
+    def prepare_input(self, conversation: 'ConversationManager', model_name: str, data: Any) -> dict[str, Any]:
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                pass
+        if not isinstance(data, dict):
+            raise ToolError('input has to be an object')
+
+        model = REPLICATE_MODELS[model_name]
+        main_field = get_input_field(model)
+        fields = {
+            main_field: {'type': 'str' if model['input_type'] == 'text' else model['input_type']},
+            **model.get('available_params', {})
+        }
+        data = {key: value for key, value in data.items() if value not in (None, '', [])}
+
+        unknown = [x for x in data if x not in fields]
+        if unknown:
+            raise ToolError(f'{model_name} has no input {", ".join(unknown)}, available: {", ".join(fields)}')
+        if main_field not in data:
+            raise ToolError(f'{main_field} is required in the input')
+        return {key: self.prepare_param(conversation, key, fields[key], value) for key, value in data.items()}
+
+    async def execute(
+        self,
+        conversation: 'ConversationManager',
+        params: dict[str, Any],
+    ) -> str:
+        user_id: int = params['user_id']
+        model_name = params.get('model')
+        allowed = get_allowed_replicate_models(user_id)
+        if model_name not in allowed:
+            raise ToolError(f'model {model_name} is not available, choose one of: {", ".join(allowed)}')
+
+        input_data = self.prepare_input(conversation, model_name, params.get('input'))
+        try:
+            result = await replicate_execute_and_send(params['botnav'], user_id, model_name, input_data)
+        except InputError as exc:
+            raise ToolError(str(exc))
+        except Exception as exc:
+            logger.exception(exc)
+            raise ToolError(f'{model_name} failed: {str(exc)[:500]}')
+
+        output_type = REPLICATE_MODELS[model_name]['output_type']
+        if output_type == 'text':
+            return json.dumps({'status': 'the text is already sent to the user', 'text': result}, ensure_ascii=False)
+        answer: dict[str, Any] = {'status': 'the result is already sent to the user'}
+        if output_type in ('photo', 'file'):
+            answer['image_ids'] = await cache_files(conversation, result)
+        if output_type == 'audio':
+            answer['audio_ids'] = await cache_files(conversation, result)
+        return json.dumps(answer)
 
 
 class MemoryAgentTool(AgentTool):
@@ -493,8 +668,16 @@ class CreateWebAppAgentTool(AgentTool):
         'delegate to the subagent with full details and context (what to build or change, existing app_id if editing). '
         'Do NOT search the internet for apps.'
     )
+    replicate_models: list[str] = []
+
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        tool = copy.copy(self)
+        tool.replicate_models = get_allowed_replicate_models(params['user_id']) if params.get('user_id') else []
+        return tool
+
     @property
     def description(self) -> str:
+        models = '\n'.join(describe_model(x) for x in self.replicate_models) or 'none, do not use this API'
         base = getattr(config, 'WEBAPP_BASE_URL', '').rstrip('/')
         return (
             'Creates or updates a web application from a single self-contained HTML file '
@@ -513,10 +696,8 @@ class CreateWebAppAgentTool(AgentTool):
             '  Body: {"messages": [{"role":"user","content":"..."}], "system":"optional", "model":"optional"}\n'
             '  Response: {"text": "..."}\n\n'
             f'POST {base}/api/replicate\n'
-            '  Body: {"model": "stable-diffusion", "input": {"prompt": "..."}}\n'
-            '  Available models: stable-diffusion, kandinsky, flux-2-max, nano-banana-2,\n'
-            '    seedream-4.5, seedream-5-lite, qwen-image-edit, veo-3.1, veo-3.1-fast,\n'
-            '    real-esrgan, speech-2.8-turbo\n'
+            '  Body: {"model": "...", "input": {"prompt": "..."}}, images and audio are passed as public or data URLs\n'
+            f'  Available models:\n{models}\n'
             '  Response: {"output": "url" or ["url1", "url2"]}\n\n'
             f'GET {base}/api/models\n'
             '  Response: {"llm": [...], "replicate": [...]}\n'

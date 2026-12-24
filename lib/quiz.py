@@ -16,11 +16,12 @@ from typing import Optional, List, Dict, Any
 
 from logger import logger
 from lib.languages import LANGUAGES
-from lib.llm import openrouter_instance
+from lib.llm import claude_instance
 from lib.storage import write_json
+from lib.utils import parse_json_answer
 
 
-DEFAULT_MODEL = "openai/gpt-5-mini"
+DEFAULT_MODEL = "claude-sonnet-5-6"
 
 MAX_SOURCE_CHARS = 150_000
 CHUNK_TARGET_CHARS = 2_500
@@ -696,7 +697,7 @@ class QuizManager:
         target_language: Optional[str] = None,
         doc_title: Optional[str] = None
     ) -> List[QuizQuestion]:
-        """Generate `count` questions from one chunk of material via OpenRouter"""
+        """Generate `count` questions from one chunk of material"""
         subject = f'\nSUBJECT OF THE WHOLE DOCUMENT: "{doc_title}"\n' if doc_title else ''
         if target_language:
             translation_rules = f"""
@@ -820,33 +821,15 @@ Respond ONLY with the JSON object, no additional text."""
         clean = True
 
         try:
-            response = await openrouter_instance.client.responses.create(
-                model=DEFAULT_MODEL,
-                input=[
-                    {"role": "user", "content": prompt}
-                ],
-                reasoning={
-                    "effort": "minimal",
-                },
-                text={
-                    "format": {
-                        "type": "json_schema",
-                        "name": "quiz_questions",
-                        "strict": True,
-                        "schema": schema,
-                    }
-                }
-            )
-
-            content = response.output_text
+            content = await claude_instance.ask(DEFAULT_MODEL, prompt, schema)
 
             try:
-                raws = json.loads(content).get('questions', [])
+                raws = parse_json_answer(content).get('questions', [])
             except json.JSONDecodeError as exc:
                 clean = False
                 raws = salvage_question_objects(content)
                 logger.error(
-                    f"Malformed JSON from OpenRouter ({exc}); salvaged {len(raws)} question objects"
+                    f"Malformed JSON from LLM ({exc}); salvaged {len(raws)} question objects"
                 )
                 if not raws:
                     logger.error(f"Response was: {content}")
@@ -860,7 +843,7 @@ Respond ONLY with the JSON object, no additional text."""
             return questions, clean
 
         except Exception as exc:
-            logger.error(f"Error generating quiz questions from OpenRouter: {exc}")
+            logger.error(f"Error generating quiz questions: {exc}")
             return [], False
 
     # ========== Practice Sessions ==========

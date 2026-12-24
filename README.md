@@ -4,19 +4,19 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 - **OpenAI Models**: GPT-4, GPT-5, O3, O4-mini, DALL-E, Whisper, TTS
 - **Anthropic Models**: Claude 3/3.5, Claude Haiku/Sonnet/Opus 4.x series
 - **Local Models via Ollama**: Qwen, Gemma, open-source GPT models
-- **Replicate Models**: Stable Diffusion, Flux Pro, Kandinsky, Llama, and 50+ others
+- **Replicate Models**: FLUX 3.1, Nano Banana 3, GPT Image 2, Seedream, Veo 3.1, Seedance, Lyria and others, in the menu and as tools of LLM
 
 ## 🛠️ Advanced Features
 - **Function Calling & Tools**: LLM models can call functions, generate images, search web
-- **Telegram Features**: Streaming answers with a stop button, rich messages, interactive charts and HTML widgets, each can be turned off per user
+- **Telegram Features**: Streaming answers with a stop button, rich messages, interactive charts and HTML widgets, questions about a replied message, quote or photo, each can be turned off per user
 - **Memory System**: AI remembers user preferences and information across conversations
-- **Video Generation**: Google Veo 3.1 models with context-aware audio
-- **Voice Processing**: Speech-to-text with Whisper, multi-modal conversations
+- **Video and Music Generation**: Google Veo 3.1, Seedance 2.6, Gemini Omni, Lyria 4, ElevenLabs Music and MiniMax songs, covers of your own audio
+- **Voice Processing**: Speech-to-text with Whisper or GPT-4o Transcribe, text-to-speech with MiniMax, Gemini 3.8 and ElevenLabs, the models are chosen in LLM preferences
+- **Greek Learning App**: exercises, cards, quizzes, a dungeon game and conversations by voice with corrections and pronunciation hints
 - **Image Analysis**: Upload and analyze images with AI
 - **Permissions System**: Granular access control per user and feature
 - **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian
 - **Video Downloads**: Support for various video hosting platforms
-- **Meta-language Scheduler**: Automated task execution with custom scripting language
 
 ## 🌐 Web App Builder
 The bot can generate and host fully functional web applications directly in Telegram:

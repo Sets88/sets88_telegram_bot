@@ -472,6 +472,103 @@ button.card .icon { color: var(--muted); }
 .quiz-char-counter { margin: 6px 2px 16px; font-size: 13px; color: var(--muted); text-align: right; }
 .quiz-char-counter.over { color: var(--bad); }
 
+/* ---------- Labyrinth: colors of Greek pottery, the same in both themes ---------- */
+
+.dungeon-card, .scene {
+    --clay: #e08a55;
+    background: #231712;
+    color: #f6e6d8;
+}
+.dungeon-card { display: flex; align-items: center; gap: 12px; width: 100%; margin-bottom: 12px; padding: 14px 16px; border-radius: var(--radius); text-align: left; }
+.dungeon-card:active { opacity: .85; }
+.dungeon-card-art { font-size: 30px; line-height: 1; }
+.dungeon-card-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.dungeon-card-text b { font-size: 17px; }
+.dungeon-card-text span { font-size: 14px; color: #d9bfac; }
+.dungeon-level { flex: none; font-size: 14px; font-weight: 600; color: var(--clay); }
+
+#dungeon-screen.busy #dungeon-content, #dungeon-screen.busy .result-panel { pointer-events: none; }
+#dungeon-content { padding-bottom: calc(24px + var(--safe-bottom)); }
+#dungeon-content:has(.scene-fight) { padding-bottom: calc(210px + var(--safe-bottom)); }
+.dungeon-status { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.dungeon-status .gold { margin-left: auto; font-size: 14px; font-weight: 600; color: var(--warn); white-space: nowrap; }
+.hearts { display: flex; flex-wrap: wrap; gap: 4px; }
+.hearts i {
+    width: 20px;
+    height: 18px;
+    background: #d8433a;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 18'%3E%3Cpath d='M10 18C4 13 0 10 0 5.500A5 5 0 0 1 10 3a5 5 0 0 1 10 2.500C20 10 16 13 10 18z'/%3E%3C/svg%3E") center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 18'%3E%3Cpath d='M10 18C4 13 0 10 0 5.500A5 5 0 0 1 10 3a5 5 0 0 1 10 2.500C20 10 16 13 10 18z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.hearts .lost { background: var(--line); }
+
+.scene { padding: 24px 18px; border-radius: var(--radius); text-align: center; }
+.scene-art { display: inline-block; font-size: 64px; line-height: 1.15; }
+.scene-title { font-size: 21px; font-weight: 700; }
+.scene-text { font-size: 14px; color: #d9bfac; }
+.scene-fight { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; padding: 14px 16px; text-align: left; }
+.scene-fight .scene-art { font-size: 52px; }
+.scene-side { flex: 1; min-width: 0; }
+.monster-hp { height: 8px; margin: 6px 0; border-radius: 4px; background: rgba(255, 255, 255, .16); overflow: hidden; }
+.monster-hp > div { height: 100%; border-radius: 4px; background: var(--clay); transition: width .35s; }
+.scene-art.hit { animation: shake .3s; }
+.scene-art.bite { animation: bite .35s; }
+.scene-art.dead { opacity: .3; transform: rotate(80deg); transition: transform .4s, opacity .4s; }
+@keyframes bite { 40% { transform: translateY(14px) scale(1.25); } }
+
+.dungeon-map { display: flex; align-items: center; justify-content: space-between; gap: 2px; margin-bottom: 22px; padding: 10px 6px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--line); }
+.map-floor { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 68px; border-radius: 10px; font-size: 21px; line-height: 1.3; }
+.map-floor.passed { opacity: .5; }
+.map-floor .skipped { opacity: .25; }
+.map-floor.current { background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--accent); }
+
+.doors { display: flex; gap: 10px; margin-bottom: 14px; }
+.door { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 22px 10px 18px; border: 2px solid var(--line); border-radius: 90px 90px var(--radius) var(--radius); background: var(--surface); }
+.door:active { border-color: var(--accent); background: var(--accent-soft); }
+.door.boss { border-radius: var(--radius); }
+.door-art { font-size: 46px; line-height: 1.2; }
+.door b { font-size: 17px; }
+.door small { font-size: 13px; line-height: 1.35; color: var(--muted); }
+
+.items { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.item { display: inline-flex; align-items: center; gap: 6px; min-height: 42px; padding: 6px 14px 6px 10px; border-radius: 21px; background: var(--fill); font-size: 14px; }
+.item span { font-size: 19px; line-height: 1; }
+.item:disabled { opacity: .45; cursor: default; }
+
+.attacks { display: flex; flex-direction: column; gap: 10px; }
+.attack { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 62px; padding: 10px 16px; border: 2px solid var(--line); border-radius: var(--radius-small); background: var(--surface); text-align: left; }
+.attack:active { border-color: var(--accent); background: var(--accent-soft); }
+.attack small { display: block; font-size: 14px; color: var(--muted); }
+.attack .damage { font-size: 20px; font-weight: 700; color: var(--bad); }
+.option-btn:disabled:not(.correct):not(.incorrect) { opacity: .45; }
+
+.shop-row { gap: 12px; padding: 12px; }
+.shop-art { font-size: 28px; line-height: 1; }
+.shop-row .btn { flex: none; padding: 8px 12px; }
+.trophies { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.trophy { display: flex; flex-direction: column; align-items: center; font-size: 14px; text-align: center; }
+.trophy span { font-size: 34px; line-height: 1.3; }
+.trophy.locked span { filter: grayscale(1); opacity: .4; }
+.trophy small { font-size: 12px; color: var(--muted); }
+.mistakes { margin-top: 6px; font-size: 18px; }
+
+.sound-row { margin-bottom: 12px; }
+.owl-hint { margin-bottom: 12px; font-size: 18px; }
+#dungeon-input { font-size: 22px; text-align: center; }
+.keyboard { display: flex; flex-direction: column; gap: 6px; margin: 12px -8px 0; }
+.keyboard > div { display: flex; justify-content: center; gap: 4px; }
+.keyboard button { flex: 1; max-width: 56px; min-width: 0; height: 46px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); font-size: 20px; -webkit-user-select: none; user-select: none; }
+.keyboard button:active { background: var(--fill); }
+.keyboard .key-space { flex: 2; max-width: none; font-size: 15px; color: var(--muted); }
+.keyboard .key-enter { flex: 1.4; max-width: none; background: var(--accent); border-color: transparent; color: var(--on-accent); font-size: 16px; font-weight: 600; }
+
+.phrase-answer, .phrase-tiles { display: flex; flex-wrap: wrap; gap: 8px; min-height: 48px; margin-bottom: 14px; }
+.phrase-answer { padding-bottom: 10px; border-bottom: 2px solid var(--line); min-height: 60px; }
+.tile { min-height: 46px; padding: 6px 14px; border-radius: var(--radius-small); background: var(--surface); border: 1px solid var(--line); font-size: 19px; }
+.phrase-tiles .tile:disabled { opacity: .25; }
+.result-answer { display: flex; align-items: center; gap: 4px; }
+.result-answer .greek { font-size: 24px; line-height: 1.3; }
+
 /* ---------- Sheets ---------- */
 
 .modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: flex-end; justify-content: center; background: rgba(0, 0, 0, .45); animation: fade .18s; }
@@ -531,6 +628,63 @@ button.card .icon { color: var(--muted); }
 .form-value .greek { font-size: 18px; line-height: 1.3; }
 .form-value small { display: block; font-size: 13px; color: var(--muted); }
 .form-row .icon-btn { margin-right: -10px; }
+
+/* ---------- Conversation ---------- */
+
+.talk-card { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.talk-card > span { flex: 1; min-width: 0; }
+.talk-card b { display: block; font-size: 17px; }
+.talk-card span span { font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+button.talk-card .icon:first-child { width: 28px; height: 28px; color: var(--link); }
+
+#talk-screen.active { display: flex; flex-direction: column; padding-bottom: 0; }
+#talk-content { flex: 1; padding-bottom: calc(16px + var(--safe-bottom)); }
+#talk-title { flex: 1; min-width: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.talk-head .btn { padding: 6px 14px; }
+.talk-intro { margin-bottom: 14px; color: var(--muted); }
+.talk-topics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.talk-topics .card { display: flex; align-items: center; gap: 10px; padding: 14px 12px; font-size: 15px; font-weight: 600; line-height: 1.25; }
+.talk-topics .card span { font-size: 24px; line-height: 1; }
+.talk-own-topic { display: flex; gap: 8px; margin: 14px 0; }
+
+.talk-hint { margin-top: 12px; }
+.talk-messages { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.bubble { max-width: 86%; align-self: flex-start; padding: 12px 14px 4px; border-radius: 4px var(--radius) var(--radius); background: var(--surface); border: 1px solid var(--line); overflow-wrap: anywhere; }
+.bubble .greek { font-size: 20px; line-height: 1.45; }
+.bubble-user { align-self: flex-end; padding: 10px 14px; border-radius: var(--radius) 4px var(--radius) var(--radius); background: var(--accent); border-color: transparent; color: var(--on-accent); font-family: var(--greek); font-size: 19px; }
+.bubble-translation { margin-top: 6px; font-size: 15px; color: var(--muted); }
+.bubble-actions { display: flex; align-items: center; gap: 4px; margin-left: -10px; }
+.link-btn { min-height: 42px; padding: 0 8px; font-size: 14px; font-weight: 600; color: var(--link); }
+.talk-word { cursor: pointer; border-radius: 5px; }
+.talk-word:active { background: var(--accent-soft); }
+.talk-correction { max-width: 86%; align-self: flex-end; padding: 10px 14px; border-radius: var(--radius); background: var(--warn-soft); font-size: 14px; overflow-wrap: anywhere; }
+.talk-correction .greek { margin-bottom: 2px; font-size: 18px; }
+.talk-pronunciation { background: var(--accent-soft); }
+.talk-pronunciation b { display: flex; align-items: center; gap: 4px; margin-bottom: 2px; font-size: 13px; }
+.talk-pronunciation .icon, .talk-voice .icon { width: 16px; height: 16px; }
+.bubble.talk-voice { display: flex; align-items: center; gap: 6px; font-family: inherit; font-size: 15px; }
+.talk-again { align-self: flex-end; display: flex; gap: 14px; }
+.talk-typing { display: flex; gap: 5px; padding: 16px; }
+.talk-typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: pulse 1s infinite; }
+.talk-typing i:nth-child(2) { animation-delay: .15s; }
+.talk-typing i:nth-child(3) { animation-delay: .3s; }
+
+#talk-composer { position: sticky; bottom: 0; display: flex; align-items: flex-end; gap: 8px; margin: 0 -16px; padding: 10px 12px calc(10px + var(--safe-bottom)); background: var(--page); border-top: 1px solid var(--line); }
+#talk-input { flex: 1; min-width: 0; resize: none; line-height: 1.5; background: var(--surface); }
+.talk-round { flex: none; min-width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 24px; background: var(--accent); color: var(--on-accent); }
+.talk-round:disabled { opacity: .45; cursor: default; }
+#talk-mic { background: var(--accent-soft); color: var(--link); }
+#talk-mic span { display: none; }
+#talk-mic.recording { padding: 0 14px; background: #c8352b; color: #ffffff; }
+#talk-mic.recording span { display: inline; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#talk-mic.loading .icon { animation: pulse 1s infinite; }
+
+.talk-heading { margin: 8px 0 -4px; font-size: 17px; }
+.talk-summary { margin-top: 8px; }
+.talk-wrong { font-size: 15px; color: var(--muted); text-decoration: line-through; overflow-wrap: anywhere; }
+.row .talk-added, .row [data-add] { margin-right: 8px; }
+.talk-added { display: inline-flex; align-items: center; gap: 4px; font-size: 14px; font-weight: 600; color: var(--good); }
+.talk-added .icon { width: 18px; height: 18px; }
 
 .toast {
     position: fixed;

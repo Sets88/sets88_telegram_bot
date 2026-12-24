@@ -24,6 +24,8 @@ def get_type_data(ptype: type) -> tuple[str, tuple[str] | None]:
         return "boolean", None
     elif ptype == list[str]:
         return "array", None
+    elif ptype == dict:
+        return "object", None
     elif hasattr(ptype, '__origin__') and ptype.__origin__ == Literal:
         return 'string', list(get_args(ptype))
 
@@ -37,6 +39,8 @@ def get_tool_parameters(tool: AgentTool, describe_enum: bool = False) -> dict[st
         properties[key] = {'type': ptype, 'description': value.description}
         if ptype == 'array':
             properties[key]['items'] = {'type': 'string'}
+        if ptype == 'object':
+            properties[key]['additionalProperties'] = True
         if enum_list:
             properties[key]['enum'] = enum_list
             if describe_enum:
@@ -69,7 +73,7 @@ class RequestDataConverter(ABC):
     def get_tools(self, extra_params: dict[str, Any]) -> list[dict[str, Any]]:
         conversation = self.conversation_manager
         return [
-            self.format_tool(tool) for tool in conversation.config.tools or []
+            self.format_tool(tool.for_request(conversation, extra_params)) for tool in conversation.config.tools or []
             if self.tools_provider in tool.providers and tool.is_enabled(conversation, extra_params)
         ]
 

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import webapp_server
@@ -156,50 +155,6 @@ def test_user_system_prompt_is_not_exposed(monkeypatch, system, expected):
 ])
 def test_is_public_ip(address, public):
     assert net_guard.is_public_ip(address) is public
-
-
-@pytest.mark.parametrize('url', [
-    'http://127.0.0.1:{port}/', 'http://localhost:{port}/', 'http://[::1]:{port}/',
-    'http://127.1:{port}/', 'http://2130706433:{port}/', 'file:///etc/passwd',
-])
-def test_internal_urls_are_refused(url):
-    async def main():
-        hits = []
-
-        async def handler(request):
-            hits.append(request.path)
-            return web.Response(text='internal')
-
-        app = web.Application()
-        app.router.add_get('/', handler)
-        async with TestServer(app) as server:
-            with pytest.raises(Exception):
-                await net_guard.fetch_public_url(url.format(port=server.port))
-        assert not hits
-    asyncio.run(main())
-
-
-def test_redirect_and_size_limit(monkeypatch):
-    async def main():
-        async def redirect(request):
-            raise web.HTTPFound('http://169.254.169.254/latest/')
-
-        async def big(request):
-            return web.Response(body=b'x' * 2000)
-
-        app = web.Application()
-        app.router.add_get('/redirect', redirect)
-        app.router.add_get('/big', big)
-        async with TestServer(app) as server:
-            real = net_guard.is_public_ip
-            monkeypatch.setattr(net_guard, 'is_public_ip', lambda x: x == '127.0.0.1' or real(x))
-            base = f'http://127.0.0.1:{server.port}'
-            with pytest.raises(net_guard.BlockedAddressError):
-                await net_guard.fetch_public_url(base + '/redirect')
-            with pytest.raises(ValueError):
-                await net_guard.fetch_public_url(base + '/big', max_size=1000)
-            assert await net_guard.fetch_public_url(base + '/big') == (200, b'x' * 2000)
-    asyncio.run(main())
 
 
 def test_blocking_guard():

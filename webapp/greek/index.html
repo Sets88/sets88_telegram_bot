@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>Greek</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <link rel="stylesheet" href="style.css?a=16">
+    <link rel="stylesheet" href="style.css?a=19">
 </head>
 <body>
     <!-- Icons: <svg class="icon"><use href="#i-name"/></svg> -->
@@ -26,6 +26,8 @@
         <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 6.500h16M4 12h6M4 17.500h9"/><rect x="12.500" y="9.500" width="7.500" height="5" rx="1.500"/></symbol>
         <symbol id="i-pairs" viewBox="0 0 24 24"><rect x="3.500" y="5" width="6.500" height="5" rx="1.500"/><rect x="14" y="14" width="6.500" height="5" rx="1.500"/><path d="M10 7.500h3.500a3.500 3.500 0 0 1 3.500 3.500v3"/></symbol>
         <symbol id="i-cards" viewBox="0 0 24 24"><rect x="4" y="8" width="12" height="12" rx="2.500"/><path d="M8 4.500h9.500a2.500 2.500 0 0 1 2.500 2.500V16"/></symbol>
+        <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.500" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
+        <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19.500v-15M5.500 11L12 4.500l6.500 6.500"/></symbol>
         <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.500 6l6 6-6 6"/></symbol>
         <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M3.500 12h17M12 3.500c5 5 5 12 0 17M12 3.500c-5 5-5 12 0 17"/></symbol>
         <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2-5l2 2M19 4.500V9h-4.500"/></symbol>
@@ -85,6 +87,13 @@
                     </div>
                     <button id="practice-btn" class="btn btn-hero" disabled>Start practice</button>
                 </section>
+
+                <button id="dungeon-card" class="dungeon-card" onclick="openDungeon()"></button>
+                <button id="talk-card" class="card talk-card hidden" onclick="openTalk()">
+                    <svg class="icon"><use href="#i-mic"/></svg>
+                    <span><b>Conversation</b><span id="talk-card-text"></span></span>
+                    <svg class="icon"><use href="#i-chevron"/></svg>
+                </button>
 
                 <div class="quick-actions">
                     <button id="fetch-words-btn" class="btn btn-soft"><svg class="icon"><use href="#i-spark"/></svg>Find words</button>
@@ -170,6 +179,31 @@
                         <button id="result-next-btn" class="btn btn-primary">Next</button>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <!-- Labyrinth -->
+        <div id="dungeon-screen" class="screen">
+            <header class="session-head">
+                <button class="icon-btn" onclick="exitDungeon()" aria-label="Leave, the run is saved"><svg class="icon"><use href="#i-close"/></svg></button>
+                <div id="dungeon-status" class="dungeon-status"></div>
+            </header>
+            <div id="dungeon-content"></div>
+            <div id="dungeon-result" class="result-panel hidden"><div class="result-panel-content"></div></div>
+        </div>
+
+        <!-- Conversation practice -->
+        <div id="talk-screen" class="screen">
+            <header class="session-head talk-head">
+                <button class="icon-btn" onclick="exitTalk()" aria-label="Leave, the conversation is saved"><svg class="icon"><use href="#i-close"/></svg></button>
+                <b id="talk-title"></b>
+                <button id="talk-finish" class="btn btn-soft btn-small" onclick="finishTalk()">Finish</button>
+            </header>
+            <div id="talk-content"></div>
+            <div id="talk-composer" class="hidden">
+                <button id="talk-mic" class="talk-round" onclick="toggleTalkRecording()"><svg class="icon"><use href="#i-mic"/></svg><span id="talk-timer"></span></button>
+                <textarea id="talk-input" class="input" rows="1" lang="el" aria-label="Your answer"></textarea>
+                <button id="talk-send" class="talk-round" onclick="sendTalkAnswer()" aria-label="Send"><svg class="icon"><use href="#i-send"/></svg></button>
             </div>
         </div>
 
@@ -479,6 +513,8 @@
 
     <div id="toast" class="toast hidden" role="status"></div>
 
-    <script src="app.js?a=17"></script>
+    <script src="app.js?a=19"></script>
+    <script src="dungeon.js?a=1"></script>
+    <script src="talk.js?a=2"></script>
 </body>
 </html>

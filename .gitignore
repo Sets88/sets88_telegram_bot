@@ -13,5 +13,7 @@ poetry.lock
 Pipfile.lock
 greek_audio_cache/
 greek_quizzes/
+greek_dungeon/
+greek_talks/
 logs/
 
