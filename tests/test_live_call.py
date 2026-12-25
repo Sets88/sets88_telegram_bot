@@ -401,9 +401,13 @@ def test_role_memory_and_history_get_into_the_call(monkeypatch):
         conversation.set_config_param('memory', True)
         conversation.memory = {'city': 'Limassol'}
         conversation.add_message(live_call.MessageRole.USER, 'My ship is called Aurora')
+        for kind, params in (('IMAGE', {'image_id': 'abc'}), ('DOCUMENT', {'file_name': 'map.pdf'})):
+            conversation.add_message(live_call.MessageRole.USER, 'base64', live_call.MessageType[kind], **params)
+        conversation.add_message(live_call.MessageRole.ASSISTANT, 'x' * 15_000)
         page, _ = await start(client)
         prompt = (await provider.wait('session.update'))['session']['instructions']
         assert all(x in prompt for x in ('You are a pirate', 'Limassol', 'Aurora', 'voice call'))
+        assert '[photo, image_id: abc' in prompt and '[PDF "map.pdf"' in prompt and 'base64' not in prompt
         await page.close()
         await provider.closed.wait()
         await until(lambda: not live_call.active_calls)

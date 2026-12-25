@@ -64,6 +64,7 @@ class AgentTool(abc.ABC):
     top_level_description: str | None = None
     timeout: int | None = 600
     # The same call can give a new result, so it is not a sign of a loop
+    parallel: bool = False  # only reads something, so several calls can be executed at once
     repeatable: bool = False
 
     def dump(self) -> dict[str, Any]:

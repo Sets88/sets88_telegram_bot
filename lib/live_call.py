@@ -41,7 +41,7 @@ TASK_TIMEOUT = 3600  # tools have their own timeouts
 MAX_TASK_TRANSCRIPT = 8000
 UPDATE_LENGTH = 900  # GPT-Live accepts up to 500 tokens at once
 MAX_UPDATES = 3
-MAX_HISTORY = 6000
+MAX_HISTORY = 20_000  # characters
 HISTORY_LIFETIME = 3600
 
 CALL_PROMPT = """This is a voice call, these rules are more important than any other ones about the form of the answer.
@@ -272,9 +272,19 @@ class LiveCall:
     def _get_history(self) -> str:
         if self.conversation.config.one_off or self.conversation.is_old_conversation(HISTORY_LIFETIME):
             return ''
-        return '\n'.join(
-            f'{x.role.value}: {x.content}' for x in self.conversation.messages if x.content_type == MessageType.TEXT
-        )[-MAX_HISTORY:]
+        lines: list[str] = []
+        for message in self.conversation.messages:
+            if message.content_type == MessageType.TEXT:
+                text = message.content
+            elif message.content_type == MessageType.IMAGE:
+                # The helper can still edit it by the id
+                text = f'[photo, image_id: {message.image_id}, you can not see it now]'
+            elif message.content_type == MessageType.DOCUMENT:
+                text = f'[PDF "{message.file_name}", you can not read it now]'
+            else:
+                continue
+            lines.append(f'{message.role.value}: {text}')
+        return '\n'.join(lines)[-MAX_HISTORY:]
 
     def _get_tools(self) -> list[AgentTool]:
         """Tools of the chat which the helper can use"""

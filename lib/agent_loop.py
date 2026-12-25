@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 
 MAX_TOOL_ROUNDS = 10
+MAX_PARALLEL_CALLS = 10
 MAX_TOOL_FAILURES = 3  # in a row, for one tool
 MAX_REFUSED_CALLS = 2  # after that the model has to answer without tools
 
@@ -147,6 +148,21 @@ class ToolGuard:
             return ToolResult(f'ERROR: {call.name} failed because of an internal error ({type(exc).__name__})', True)
 
 
+def split_calls(conversation: 'ConversationManager', calls: list[ToolCall]) -> list[list[ToolCall]]:
+    """Calls of one group are executed at once. The order is kept: a change may be between two reads"""
+    groups: list[list[ToolCall]] = []
+    can_join = False
+    for call in calls:
+        tool = conversation.get_tool(call.name)
+        is_parallel = bool(tool and tool.parallel)
+        if is_parallel and can_join and len(groups[-1]) < MAX_PARALLEL_CALLS:
+            groups[-1].append(call)
+        else:
+            groups.append([call])
+        can_join = is_parallel
+    return groups
+
+
 async def _notify(callback, *args) -> None:
     """Failed "typing" status is not a reason to lose the answer"""
     if not callback:
@@ -206,9 +222,10 @@ async def run_agent_loop(
 
         used_tools = True
         results: list[tuple[ToolCall, ToolResult]] = []
-        for call in result.tool_calls:
-            await _notify(extra_params.get('status_callback'), call.name)
-            results.append((call, await guard.run(conversation, call, extra_params)))
+        for group in split_calls(conversation, result.tool_calls):
+            await _notify(extra_params.get('status_callback'), group[0].name)
+            group_results = await asyncio.gather(*(guard.run(conversation, x, extra_params) for x in group))
+            results.extend(zip(group, group_results))
 
         # Stored together, a call without a result makes the whole conversation invalid
         for call, _ in results:

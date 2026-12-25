@@ -183,6 +183,27 @@ def test_parallel_tools_and_history(provider):
         assert sum('tool_calls' in x for x in request['messages']) == 2
 
 
+def test_only_reading_tools_run_at_once():
+    log = []
+
+    class SlowTool(EchoTool):
+        async def execute(self, conversation, params):
+            log.append(f'+{params["text"]}')
+            await asyncio.sleep(0.05 if params['text'] == 'a' else 0.01)
+            log.append(f'-{params["text"]}')
+            return params['text']
+
+    class ReadTool(SlowTool):
+        name = 'read'
+        parallel = True
+
+    calls = [call('a', 'read'), call('b', 'read'), call('c'), call('d'), call('e', 'read')]
+    _, conv, _ = run(AIProvider.ANTHROPIC, [{'calls': calls}, {'text': ['Done']}], [SlowTool(), ReadTool()])
+    assert log == ['+a', '+b', '-b', '-a', '+c', '-c', '+d', '-d', '+e', '-e']
+    # The results stay in the order of the calls
+    assert [x.content for x in conv.messages if x.content_type == MessageType.TOOL_RESULT] == list('abcde')
+
+
 @pytest.mark.parametrize('provider', PROVIDERS)
 def test_model_which_repeats_the_same_call_is_stopped(provider):
     tool = EchoTool()

@@ -42,6 +42,10 @@ from the search results or from the lists of the user, never make them up.
   links: active, will_check, skipped, completed
 - /list returns what the user already has, /search looks in the external catalog. Lists are paged: use limit=100 and \
 offset while has_more is true if you need everything.
+- Items of /list already have everything needed to choose or recommend something: ratings, year or release date, for \
+media also genres, overview and progress of TV shows, for games a short description. Details of one item \
+(/{provider}/...) and /episodes are slow, several seconds each: never open them for every item of a list, only for some \
+(up to 15) when the task needs something the list does not have, like the cast or the next episode.
 - "Collections" of the API are called "Lists" in the app: they are made by the user and mix items, kind is games, \
 movies (TV shows too) or books.
 - To change a note read it first and send it back whole with base_updated_at, otherwise the omitted fields are lost. \
@@ -51,7 +55,7 @@ in the report.
 - Secret notes are not available.
 
 Rules:
-- Make independent requests in parallel, there is a limit of steps.
+- Make independent requests in parallel, there is a limit of steps and 10 minutes for the whole task.
 - Delete anything, overwrite texts and make public links only when the task asks for it directly.
 - If the search gives several different matches, choose the one which fits the task best and name it with its year in \
 the report. If nothing fits, change nothing.
@@ -213,6 +217,7 @@ class InterestsReadTool(AgentTool):
     description = 'Makes a GET request to the API of Interests and returns JSON'
     timeout = REQUEST_TIMEOUT + 10
     repeatable = True  # to see the result of a change
+    parallel = True
     schema = {
         'path': ToolParameter(
             name='path', description='Path with the values filled in, like /api/games/list', ptype=str, required=True
