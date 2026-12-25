@@ -17,19 +17,6 @@ function formatTime(seconds) {
     return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 }
 
-function addCaption(speaker, text) {
-    const captions = el('captions');
-    let line = captions.lastElementChild;
-    if (line?.className !== speaker) {
-        if (!text.trim()) return;
-        line = document.createElement('p');
-        line.className = speaker;
-        captions.append(line);
-    }
-    line.textContent += text;
-    captions.scrollTop = captions.scrollHeight;
-}
-
 function saveChoice() {
     choice.model = el('model').value;
     choice[choice.model] = el('voice').value;
@@ -68,7 +55,6 @@ async function keepScreenOn(current) {
 async function startCall() {
     const current = { muted: false };
     call = current;
-    el('captions').textContent = '';
     el('timer').textContent = '';
     document.body.classList.add('active');
     el('call').textContent = 'End';
@@ -77,6 +63,7 @@ async function startCall() {
 
     try {
         // Safari allows sound only if the context is created right in the handler of the click
+        if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; // Safari
         const context = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
         current.context = context;
         context.resume();
@@ -88,7 +75,7 @@ async function startCall() {
             current.stream = stream;
             if (call !== current) stream.getTracks().forEach(x => x.stop());
         }, () => {});
-        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=2')]);
+        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=3')]);
         if (call !== current) return;
 
         const node = new AudioWorkletNode(context, 'call', { outputChannelCount: [1] });
@@ -131,8 +118,10 @@ function connect(current, node) {
         const event = JSON.parse(data);
         if (event.type === 'started') onStarted(current, event);
         else if (event.type === 'interrupted') node.port.postMessage('clear');
-        else if (event.type === 'answer') current.skipping = false;
-        else if (event.type === 'transcript') addCaption(event.speaker, event.text);
+        else if (event.type === 'answer') {
+            current.skipping = false;
+            showState(current);
+        }
         else if (event.type === 'working') {
             current.working = event.active;
             showState(current);
@@ -153,6 +142,7 @@ function onStarted(current, { limit, photos }) {
     current.timer = setInterval(tick, 1000);
     el('mute').hidden = false;
     el('photo').hidden = !photos;
+    el('hint').hidden = false;
     showState(current);
     tg?.HapticFeedback?.notificationOccurred?.('success');
 }
@@ -215,17 +205,12 @@ async function sendPhoto(file) {
         if (call !== current || current.socket.readyState !== WebSocket.OPEN) return;
         current.socket.send(JSON.stringify({ photo: canvas.toDataURL('image/jpeg', .85) }));
 
-        const line = document.createElement('p');
-        line.className = 'user photo';
-        image.alt = 'Sent photo';
-        line.append(image);
-        el('captions').append(line);
-        el('captions').scrollTop = el('captions').scrollHeight;
         setStatus('The photo is sent, ask about it');
     } catch (error) {
         console.error(error);
-        URL.revokeObjectURL(url);
         if (call === current) setStatus('Could not read the photo');
+    } finally {
+        URL.revokeObjectURL(url);
     }
 }
 
@@ -243,6 +228,7 @@ function endCall(reason) {
     el('orb').style.removeProperty('--level');
     el('mute').hidden = true;
     el('photo').hidden = true;
+    el('hint').hidden = true;
     el('mute').textContent = 'Mute';
     el('mute').setAttribute('aria-pressed', false);
     el('call').textContent = 'Call again';
@@ -276,7 +262,6 @@ document.addEventListener('visibilitychange', () => {
 loadModels();
 tg?.ready();
 tg?.expand();
-tg?.disableVerticalSwipes?.();
 if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
     el('call').disabled = true;
     setStatus('Calls are not supported on this device');

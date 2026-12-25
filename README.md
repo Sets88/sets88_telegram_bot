@@ -15,7 +15,7 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 - **Greek Learning App**: exercises, cards, quizzes, a dungeon game and conversations by voice with corrections and pronunciation hints
 - **Image Analysis**: Upload and analyze images with AI
 - **Permissions System**: Granular access control per user and feature
-- **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian
+- **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian, and your own ones with a prompt, model and other parameters
 - **Video Downloads**: Support for various video hosting platforms
 
 ## 🌐 Web App Builder
@@ -91,7 +91,7 @@ To enable the Web App Builder, configure the following in `config.json`:
     - Set `is_admin`, `can_use_tools`, `can_use_ollama_llm_models` per user
     - The `default` key provides fallback permissions for users without specific settings
     - Control access to specific features and models
-    - `can_use_live_calls` allows voice calls with Gemini Live and GPT-Live through OpenRouter, about $0.05 per minute. The length of a call is limited by `LIVE_CALL_MAX_MINUTES`. A reverse proxy in front of the bot has to pass WebSocket connections of `/call/api/ws`
+    - `can_use_live_calls` allows voice calls with Gemini Live and GPT-Live through OpenRouter, about $0.05 per minute. The length of a call is limited by `LIVE_CALL_MAX_MINUTES`. The call uses the role, memory and tools of the chat, its text is shown in the chat, and messages and photos sent there during the call go to the live model. A reverse proxy in front of the bot has to pass WebSocket connections of `/call/api/ws`
     - Example: `"USER_PERMISSIONS": {"123456789": {"is_admin": true}, "default": {"is_admin": false}}`
 
 10. Install dependencies, and start the bot by running the command:

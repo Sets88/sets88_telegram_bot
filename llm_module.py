@@ -2,6 +2,7 @@ import asyncio
 import base64
 from typing import Callable, Coroutine, Type
 import functools
+from types import SimpleNamespace
 from typing import Any
 from contextlib import aclosing
 from io import BytesIO
@@ -22,6 +23,8 @@ from lib.speech import OPENAI_STT_MODEL, recognize_speech
 from lib.storage import write_json
 from lib.telegram_format import RICH_OUTPUT_HINT
 from lib.telegram_reply import ReplySender, stop_generation
+from lib import user_roles
+from lib.user_roles import RoleError
 from lib.user_settings import DRAFT_INTERVALS, get_settings, set_setting
 from lib.utils import ConvEncoder
 from lib.widgets import are_widgets_blocked
@@ -100,6 +103,10 @@ MEDIA_PREFERENCES: dict[str, tuple[str, Callable[[int], list[str]]]] = {
 DEFAULT_ROLE = 'Assistant'
 DEFAULT_MAX_TOKENS = 32768
 
+MESSAGE_LIMIT = 4096
+SPLIT_MESSAGE = 3900  # a longer message may be a part of a text split by Telegram
+PROMPT_PREVIEW = 1000
+
 OLD_CONVERSATION_TIMEOUT = 3600 # 1 hour
 
 CONV_PATH = os.path.join(os.path.dirname(__file__), "conv")
@@ -176,32 +183,45 @@ def get_or_create_conversation(botnav: TeleBotNav, message: Message) -> Conversa
     return conversations[user_id]
 
 
+def get_user_conversation(botnav: TeleBotNav, user_id: int) -> ConversationManager:
+    """For places without a message, for example a call from a Mini App"""
+    return get_or_create_conversation(botnav, SimpleNamespace(from_user=SimpleNamespace(id=user_id), state_data={}))
+
+
 def save_conversation_to_file(user: str, conversation: ConversationManager) -> None:
     write_json(os.path.join(CONV_PATH, f"{user}_{conversation.id}.json"), conversation.dump(), cls=ConvEncoder)
 
 
-def set_role(botnav: TeleBotNav, message: Message, conversation: ConversationManager, role: str) -> None:
-    if role not in CHAT_ROLES:
-        role = DEFAULT_ROLE
+def get_role(user_id: int, name: str) -> dict[str, Any] | None:
+    if name in CHAT_ROLES:
+        return CHAT_ROLES[name]
+    role = user_roles.get_user_roles(user_id).get(name)
+    if role:
+        # The model may have been removed from the bot since then
+        model = AVAILABLE_LLM_MODELS.get(role['model']) or AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL]
+        return role | {'model': model}
+    return None
 
-    system_prompt: str = CHAT_ROLES[role]['system_prompt']
-    conversation.set_config_param('system_prompt', system_prompt)
-    message.state_data['current_role'] = role
+
+def set_role(botnav: TeleBotNav, message: Message, conversation: ConversationManager, name: str) -> None:
     user_id = botnav.get_user(message).id
+    role = get_role(user_id, name)
+    if not role:
+        name = DEFAULT_ROLE
+        role = CHAT_ROLES[name]
 
-    if 'one_off' in CHAT_ROLES[role]:
-        conversation.set_config_param('one_off', CHAT_ROLES[role]['one_off'])
-    if 'thinking' in CHAT_ROLES[role]:
-        conversation.set_config_param('thinking', CHAT_ROLES[role]['thinking'])
-    if 'model' in CHAT_ROLES[role]:
-        model: LLMModel = CHAT_ROLES[role]['model']
+    message.state_data['current_role'] = name
+    conversation.set_config_param('system_prompt', role['system_prompt'])
+    if 'one_off' in role:
+        conversation.set_config_param('one_off', role['one_off'])
 
-        if is_llm_model_allowed(user_id, model):
-            conversation.set_model(model)
-        else:
-            conversation.set_model(AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL])
-    else:
-        conversation.set_model(AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL])
+    model: LLMModel | None = role.get('model')
+    if not model or not is_llm_model_allowed(user_id, model):
+        model = AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL]
+    conversation.set_model(model)
+    # After the model: it turns thinking on
+    if 'thinking' in role:
+        conversation.set_config_param('thinking', role['thinking'])
 
 
 def get_new_conversation_manager(botnav: TeleBotNav, message: Message) -> ConversationManager:
@@ -271,6 +291,192 @@ class SpeechHelper:
         audio_file.name = 'speech.mp3'
         audio_file.seek(0)
         return audio_file
+
+
+class RoleEditor:
+    """Roles of the user: name, prompt, model, one off and thinking"""
+    @classmethod
+    async def _show(cls, botnav: TeleBotNav, message: Message, text: str, buttons: dict[str, Any], row_width: int = 1) -> None:
+        # An answer to a message of the user is a new message
+        await botnav.print_buttons(
+            message.chat.id, buttons, text=text, row_width=row_width,
+            message_to_rewrite=message if message.from_user.is_bot else None
+        )
+
+    @classmethod
+    async def show_roles(cls, botnav: TeleBotNav, message: Message) -> None:
+        botnav.clean_next_handler(message)
+        roles = user_roles.get_user_roles(botnav.get_user(message).id)
+        buttons: dict[str, Any] = {f'⭐ {x}': functools.partial(cls.show_role, x) for x in roles}
+        buttons['➕ New role'] = functools.partial(cls.request_name, None)
+        buttons['⬅️ Back'] = LLMRouter.show_roles_list
+        await cls._show(botnav, message, 'Your roles:' if roles else 'You have no roles yet', buttons, 2)
+
+    @classmethod
+    async def show_role(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        botnav.clean_next_handler(message)
+        role = user_roles.get_user_roles(botnav.get_user(message).id).get(name)
+        if not role:
+            # A button of an old message
+            await cls.show_roles(botnav, message)
+            return
+
+        model = AVAILABLE_LLM_MODELS.get(role['model'])
+        prompt = role['system_prompt']
+        if len(prompt) > PROMPT_PREVIEW:
+            prompt = f'{prompt[:PROMPT_PREVIEW]}…'
+        await cls._show(botnav, message, f'👥 {name}\n\n{prompt}', {
+            '▶️ Use this role': functools.partial(LLMRouter.set_role, name),
+            '🏷 Rename': functools.partial(cls.request_name, name),
+            '📝 System prompt': functools.partial(cls.request_prompt, name),
+            f'🤖 Model({get_model_title(model) if model else "default"})': functools.partial(cls.show_models, name),
+            f'🎯 One Off {"✅" if role["one_off"] else "❌"}': functools.partial(cls.toggle, name, 'one_off'),
+            f'🧠 Thinking {"✅" if role["thinking"] else "❌"}': functools.partial(cls.toggle, name, 'thinking'),
+            '🗑️ Delete': functools.partial(cls.request_delete, name),
+            '⬅️ Back': cls.show_roles,
+        })
+
+    @classmethod
+    async def _update(cls, name: str, botnav: TeleBotNav, message: Message, **params: Any) -> None:
+        user_roles.update_role(botnav.get_user(message).id, name, **params)
+        cls._apply(name, botnav, message)
+        await cls.show_role(name, botnav, message)
+
+    @classmethod
+    def _apply(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        """Changes of the role which is in use work at once"""
+        if message.state_data.get('current_role') == name:
+            set_role(botnav, message, get_or_create_conversation(botnav, message), name)
+
+    # Name
+
+    @classmethod
+    async def request_name(cls, name: str | None, botnav: TeleBotNav, message: Message, error: str = '') -> None:
+        botnav.set_next_handler(message, functools.partial(cls.receive_name, name))
+        text = f'Send a new name for the role "{name}"' if name else 'Send a name for the new role'
+        await cls._show(botnav, message, f'{error}\n\n{text}'.strip(), {'⬅️ Cancel': cls._get_way_back(name)})
+
+    @classmethod
+    def _get_way_back(cls, name: str | None) -> Callable[..., Coroutine[Any, Any, Any]]:
+        return functools.partial(cls.show_role, name) if name else LLMRouter.show_roles_list
+
+    @classmethod
+    async def receive_name(cls, name: str | None, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        try:
+            new_name = user_roles.check_name(user_id, message.text, CHAT_ROLES, name)
+        except RoleError as exc:
+            await cls.request_name(name, botnav, message, str(exc))
+            return
+        if not name:
+            await cls.request_prompt(new_name, botnav, message)
+            return
+        user_roles.rename_role(user_id, name, new_name)
+        if message.state_data.get('current_role') == name:
+            message.state_data['current_role'] = new_name
+        await cls.show_role(new_name, botnav, message)
+
+    # Prompt
+
+    @classmethod
+    async def request_prompt(cls, name: str, botnav: TeleBotNav, message: Message, error: str = '') -> None:
+        """Also the last step of creation, then there is no role with this name yet"""
+        botnav.set_next_handler(message, functools.partial(cls.receive_prompt, name, ''))
+        role = user_roles.get_user_roles(botnav.get_user(message).id).get(name)
+        text = f'Send the system prompt for the role "{name}" as a message or as a .txt file'
+        buttons = {'⬅️ Cancel': cls._get_way_back(name if role else None)}
+        if not role:
+            buttons = {'📋 Copy the current system prompt': functools.partial(cls.copy_prompt, name), **buttons}
+        elif not error:
+            prompt = role['system_prompt']
+            if len(prompt) <= MESSAGE_LIMIT:
+                await botnav.bot.send_message(message.chat.id, prompt)
+            else:
+                file = BytesIO(prompt.encode())
+                file.name = 'prompt.txt'
+                await botnav.bot.send_document(message.chat.id, file)
+            # The current prompt is above, so the question must be below it
+            await botnav.print_buttons(message.chat.id, buttons, text=text)
+            return
+        await cls._show(botnav, message, f'{error}\n\n{text}'.strip(), buttons)
+
+    @classmethod
+    async def copy_prompt(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        await cls._save_prompt(name, get_or_create_conversation(botnav, message).config.system_prompt, botnav, message)
+
+    @classmethod
+    async def receive_prompt(cls, name: str, beginning: str, botnav: TeleBotNav, message: Message) -> None:
+        text = message.text
+        if text and len(text) >= SPLIT_MESSAGE:
+            # Telegram splits long texts. The handler is set before any await: the rest may be already here
+            prompt = f'{beginning}\n{text}' if beginning else text
+            botnav.set_next_handler(message, functools.partial(cls.receive_prompt, name, prompt))
+            await cls._show(botnav, message, f'Received {len(prompt)} characters. If there is more, send the rest', {
+                '✅ That is all': functools.partial(cls._save_prompt, name, prompt),
+                '⬅️ Cancel': LLMRouter.show_roles_list
+            })
+            return
+        try:
+            if message.content_type == 'document':
+                text = await cls._read_document(botnav, message)
+        except RoleError as exc:
+            await cls.request_prompt(name, botnav, message, str(exc))
+            return
+        await cls._save_prompt(name, f'{beginning}\n{text}' if beginning and text else text, botnav, message)
+
+    @classmethod
+    async def _read_document(cls, botnav: TeleBotNav, message: Message) -> str:
+        if (message.document.file_size or 0) > user_roles.MAX_PROMPT * 4:
+            raise RoleError('The file is too big')
+        file_info = await botnav.bot.get_file(message.document.file_id)
+        try:
+            return (await botnav.bot.download_file(file_info.file_path)).decode('utf-8-sig')
+        except UnicodeDecodeError:
+            raise RoleError('The file must be a text in UTF-8') from None
+
+    @classmethod
+    async def _save_prompt(cls, name: str, prompt: str | None, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        try:
+            prompt = user_roles.check_prompt(prompt)
+            if name not in user_roles.get_user_roles(user_id):
+                user_roles.add_role(user_id, user_roles.check_name(user_id, name, CHAT_ROLES), prompt)
+        except RoleError as exc:
+            await cls.request_prompt(name, botnav, message, str(exc))
+            return
+        await cls._update(name, botnav, message, system_prompt=prompt)
+
+    # Other parameters
+
+    @classmethod
+    async def show_models(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        buttons: dict[str, Any] = {'Default model of the bot': functools.partial(cls.set_model, name, None)}
+        for key, model in get_available_models(botnav, message).items():
+            buttons[f'{get_model_title(model)} ({model.provider.value})'] = functools.partial(cls.set_model, name, key)
+        buttons['⬅️ Back'] = functools.partial(cls.show_role, name)
+        await cls._show(botnav, message, f'Model for the role "{name}":', buttons)
+
+    @classmethod
+    async def set_model(cls, name: str, model: str | None, botnav: TeleBotNav, message: Message) -> None:
+        await cls._update(name, botnav, message, model=model)
+
+    @classmethod
+    async def toggle(cls, name: str, key: str, botnav: TeleBotNav, message: Message) -> None:
+        role = user_roles.get_user_roles(botnav.get_user(message).id).get(name, {})
+        await cls._update(name, botnav, message, **{key: not role.get(key)})
+
+    @classmethod
+    async def request_delete(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        await cls._show(botnav, message, f'Delete the role "{name}"? It can not be restored', {
+            '🗑️ Yes, delete': functools.partial(cls.delete, name),
+            '⬅️ Cancel': functools.partial(cls.show_role, name)
+        })
+
+    @classmethod
+    async def delete(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        user_roles.delete_role(botnav.get_user(message).id, name)
+        cls._apply(name, botnav, message)  # there is no such role anymore, so it is the default one
+        await cls.show_roles(botnav, message)
 
 
 class LLMRouter:
@@ -391,9 +597,15 @@ class LLMRouter:
 
     @classmethod
     async def show_roles_list(cls, botnav: TeleBotNav, message: Message) -> None:
+        botnav.clean_next_handler(message)
+        own_roles = user_roles.get_user_roles(botnav.get_user(message).id)
         buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
             x: functools.partial(cls.set_role, x) for x in CHAT_ROLES.keys()
         }
+        buttons.update({f'⭐ {x}': functools.partial(cls.set_role, x) for x in own_roles})
+        buttons['➕ New role'] = functools.partial(RoleEditor.request_name, None)
+        if own_roles:
+            buttons['✏️ Edit my roles'] = RoleEditor.show_roles
         buttons['⬅️ Back'] = cls.show_chat_options
 
         await botnav.print_buttons(
@@ -406,13 +618,8 @@ class LLMRouter:
 
     @classmethod
     async def set_role(cls, role: str, botnav: TeleBotNav, message: Message) -> None:
-        conversation = get_or_create_conversation(botnav, message)
-        set_role(botnav, message, conversation, role)
-
-        conversation.set_config_param('system_prompt', CHAT_ROLES[role]['system_prompt'])
-        if 'one_off' in CHAT_ROLES[role]:
-            conversation.set_config_param('one_off', CHAT_ROLES[role]['one_off'])
-
+        botnav.clean_next_handler(message)
+        set_role(botnav, message, get_or_create_conversation(botnav, message), role)
         await cls.show_chat_options(botnav, message)
 
     @classmethod

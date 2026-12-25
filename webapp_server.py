@@ -353,7 +353,7 @@ async def start_server(botnav) -> None:
 
         server = get_server(botnav)
         GreekWebApp(botnav, server.app)
-        LiveCallWebApp(server.app)
+        LiveCallWebApp(botnav, server.app)
 
         runner = web.AppRunner(server.app)
         await runner.setup()

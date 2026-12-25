@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Live call</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <link rel="stylesheet" href="style.css?a=2">
+    <link rel="stylesheet" href="style.css?a=3">
 </head>
 <body>
     <main>
@@ -17,13 +17,13 @@
             <select id="model" aria-label="Model"></select>
             <select id="voice" aria-label="Voice"></select>
         </div>
-        <div id="captions"></div>
+        <p id="hint" hidden>The conversation is shown in the chat. You can minimize this page, write and send photos there.</p>
     </main>
     <footer>
         <label id="photo" hidden>Photo<input type="file" accept="image/*"></label>
         <button id="mute" type="button" aria-pressed="false" hidden>Mute</button>
         <button id="call" type="button">Call</button>
     </footer>
-    <script src="call.js?a=2"></script>
+    <script src="call.js?a=3"></script>
 </body>
 </html>

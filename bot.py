@@ -108,6 +108,7 @@ async def main() -> None:
 
     await botnav.send_init_commands({'start': '🏁 Start the bot'})
     await botnav.set_global_default_handler(start)
+    botnav.interceptor = live_call_module.handle_chat_message
     botnav.bot.register_stopped_message_generation_handler(
         llm_module.LLMRouter.stop_generation_handler, func=lambda update: True
     )

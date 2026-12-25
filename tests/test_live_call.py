@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -9,15 +10,64 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import config
+import llm_module
 import webapp_server
 from lib import live_call
-from live_call_module import LiveCallWebApp
+from live_call_module import LiveCallWebApp, handle_chat_message
 from test_web_security import make_init_data
 
 
 AUDIO = b'\x01\x02' * 960
 PHOTO = 'data:image/jpeg;base64,' + base64.b64encode(b'\xff\xd8\xff\xe0jpeg').decode()
 GEMINI, GPT = live_call.CALL_TYPES
+
+
+class Bot:
+    def __init__(self):
+        self.sent = []
+        self.reactions = []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        assert chat_id == 1
+        self.sent.append(text)
+
+    async def send_rich_message(self, chat_id, message, **kwargs):
+        await self.send_message(chat_id, message.markdown)
+
+    async def send_message_draft(self, *args, **kwargs):
+        pass
+
+    send_rich_message_draft = send_message_draft
+
+    async def set_message_reaction(self, chat_id, message_id, reaction):
+        self.reactions.append(message_id)
+
+    async def get_file(self, file_id):
+        return SimpleNamespace(file_path=file_id)
+
+    async def download_file(self, path):
+        return b'\xff\xd8\xff\xe0' + path.encode()
+
+
+class Nav:
+    def __init__(self):
+        self.bot = Bot()
+
+    def get_user(self, message):
+        return message.from_user
+
+
+def make_message(text=None, photo=None, chat_type='private'):
+    return SimpleNamespace(
+        from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1, type=chat_type), message_id=7,
+        content_type='photo' if photo else 'text', text=None if photo else text, caption=text if photo else None,
+        photo=[SimpleNamespace(file_id=photo)], reply_to_message=None, quote=None, external_reply=None
+    )
+
+
+async def until(condition):
+    while not condition():
+        await asyncio.sleep(.01)
 
 
 class Provider:
@@ -66,12 +116,14 @@ def run(monkeypatch, scenario, status=None):
         app = web.Application()
         app.router.add_get('/realtime', provider.handle)
         server = webapp_server.WebAppServer(None)
-        LiveCallWebApp(server.app)
+        provider.nav = Nav()
+        LiveCallWebApp(provider.nav, server.app)
         async with TestServer(app) as upstream, TestClient(TestServer(server.app)) as client:
             monkeypatch.setattr(live_call, 'LIVE_URL', str(upstream.make_url('/realtime')))
             async with asyncio.timeout(10):
                 await scenario(client, provider)
         assert not live_call.active_calls
+    monkeypatch.setattr(llm_module, 'conversations', {})
     monkeypatch.setattr(config, 'USER_PERMISSIONS', {'1': {'can_use_live_calls': True}, 'default': {}})
     asyncio.run(main())
 
@@ -125,7 +177,7 @@ def test_gemini(monkeypatch):
         await provider.send('input_audio_buffer.speech_started')
         assert (await page.receive_json())['type'] == 'interrupted'
         await provider.send('conversation.item.input_audio_transcription.completed', transcript='Weather?')
-        assert await page.receive_json() == {'type': 'transcript', 'speaker': 'user', 'text': 'Weather?'}
+        await until(lambda: '🎤 Weather?' in provider.nav.bot.sent)
 
         await provider.send('response.function_call_arguments.done', call_id='c1', arguments='{"request": "weather"}')
         assert [(await page.receive_json())['active'] for _ in range(2)] == [True, False]
@@ -223,6 +275,108 @@ def test_page(monkeypatch):
         models = await (await client.get('/call/api/models')).json()
         assert [x['id'] for x in models] == [GEMINI, GPT] and all(x['voices'] for x in models)
         assert (await client.get('/call/worklet.js')).status == 200
+    run(monkeypatch, scenario)
+
+
+def test_chat_is_a_part_of_the_call(monkeypatch):
+    async def scenario(client, provider):
+        nav = provider.nav
+        assert not await handle_chat_message(nav, make_message('no call yet'))
+        page, _ = await start(client)
+        await provider.wait('response.create')
+
+        assert not await handle_chat_message(nav, make_message('/start'))
+        assert not await handle_chat_message(nav, make_message('in a group', chat_type='group'))
+
+        assert await handle_chat_message(nav, make_message('Hello from the chat'))
+        item = (await provider.wait('conversation.item.create'))['item']
+        assert item['content'] == [{'type': 'input_text', 'text': 'Hello from the chat'}]
+        await provider.wait('response.create')
+
+        assert await handle_chat_message(nav, make_message(photo='cat'))
+        item = (await provider.wait('conversation.item.create'))['item']
+        assert base64.b64decode(item['content'][0]['image_url'].split(',')[1]).endswith(b'cat')
+        assert nav.bot.reactions == [7]
+
+        for text in ('It is ', 'a cat.'):
+            await provider.send('response.output_audio_transcript.delta', delta=text)
+        await provider.send('response.done')
+        await until(lambda: any('It is a cat.' in x for x in nav.bot.sent))
+
+        await page.close()
+        await until(lambda: any('📞' in x for x in nav.bot.sent) and not live_call.active_calls)
+        messages = llm_module.conversations[1].messages
+        assert [x.role.value for x in messages] == ['user', 'assistant']
+        assert 'Hello from the chat' in messages[0].content and 'image_id' in messages[0].content
+        assert messages[1].content == 'It is a cat.'
+        assert not await handle_chat_message(nav, make_message('the call is over'))
+    run(monkeypatch, scenario)
+
+
+def test_memory_is_saved_by_the_model_itself(monkeypatch):
+    async def scenario(client, provider):
+        conversation = llm_module.get_user_conversation(provider.nav, 1)
+        conversation.set_config_param('memory', True)
+        conversation.memory = {}
+        saved = []
+        monkeypatch.setattr(conversation, 'save_memory', lambda: saved.append(dict(conversation.memory)))
+        page, _ = await start(client)
+        session = (await provider.wait('session.update'))['session']
+        assert [x['name'] for x in session['tools']] == ['ask_helper', 'remember']
+
+        for arguments, result in (('{"key": "dog", "value": "Rex"}', 'saved'), ('{"key": "a b", "value": "x"}', 'ERROR'), ('[', 'ERROR')):
+            await provider.send('response.function_call_arguments.done', name='remember', call_id='c1', arguments=arguments)
+            item = (await provider.wait('conversation.item.create'))['item']
+            assert item['call_id'] == 'c1' and item['output'].startswith(result)
+        assert saved == [{'dog': 'Rex'}]
+        await page.close()
+        await until(lambda: not live_call.active_calls)
+    run(monkeypatch, scenario)
+
+
+def test_role_memory_and_history_get_into_the_call(monkeypatch):
+    async def scenario(client, provider):
+        conversation = llm_module.get_user_conversation(provider.nav, 1)
+        conversation.set_config_param('system_prompt', 'You are a pirate')
+        conversation.set_config_param('memory', True)
+        conversation.memory = {'city': 'Limassol'}
+        conversation.add_message(live_call.MessageRole.USER, 'My ship is called Aurora')
+        page, _ = await start(client)
+        prompt = (await provider.wait('session.update'))['session']['instructions']
+        assert all(x in prompt for x in ('You are a pirate', 'Limassol', 'Aurora', 'voice call'))
+        await page.close()
+        await provider.closed.wait()
+        await until(lambda: not live_call.active_calls)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('hang_up', [False, True])
+def test_slow_task(monkeypatch, hang_up):
+    monkeypatch.setattr(live_call, 'SLOW_TASK', .05)
+    ready = []
+
+    async def ask(self, request):
+        await until(lambda: ready)
+        return 'The video is in the chat'
+    monkeypatch.setattr(live_call.LiveCall, '_ask_llm', ask)
+
+    async def scenario(client, provider):
+        page, _ = await start(client)
+        await provider.wait('response.create')
+        await provider.send('response.function_call_arguments.done', call_id='c1', arguments='{"request": "video"}')
+        item = (await provider.wait('conversation.item.create'))['item']
+        assert item['type'] == 'function_call_output' and item['output'] == live_call.SLOW_ANSWER
+        if hang_up:
+            await page.close()
+            await until(lambda: not live_call.active_calls)
+        ready.append(True)
+        if hang_up:
+            await until(lambda: any('The video is in the chat' in x for x in provider.nav.bot.sent))
+        else:
+            item = (await provider.wait('conversation.item.create'))['item']
+            assert 'The video is in the chat' in item['content'][0]['text']
+            await page.close()
+        await until(lambda: not live_call.active_calls and not live_call.running_tasks)
     run(monkeypatch, scenario)
 
 

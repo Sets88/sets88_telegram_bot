@@ -57,6 +57,8 @@ class TeleBotNav:
         self.commands = {}
         self.handlers = {}
         self.global_default_handler = None
+        # Gets messages before default handlers, returns True if the message needs nothing else
+        self.interceptor: Optional[Callable[..., Coroutine[Any, Any, bool]]] = None
 
         if not state_storage:
             state_storage = SharedStateStorage()
@@ -183,6 +185,8 @@ class TeleBotNav:
                 elif state_data and 'next_handler' in state_data:
                     func = state_data.pop('next_handler')
                     await func(self, message)
+                elif self.interceptor and await self.interceptor(self, message):
+                    pass
                 elif state_data and 'default_handler' in state_data:
                     await state_data['default_handler'](self, message)
                 elif self.global_default_handler:

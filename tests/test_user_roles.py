@@ -1,0 +1,208 @@
+"""Creating, changing and deleting roles with the buttons and messages"""
+import asyncio
+import os
+from types import SimpleNamespace
+
+import pytest
+
+import llm_module
+from lib import user_roles, user_settings
+from llm_module import DEFAULT_ROLE, LLMRouter
+from telebot_nav import TeleBotNav
+
+
+class Bot:
+    def __init__(self):
+        self.sent = []
+        self.files = {}
+
+    def __getattr__(self, name):
+        async def method(*args, **kwargs):
+            self.sent.append((name, args))
+        return method
+
+    async def get_file(self, file_id):
+        return SimpleNamespace(file_path=file_id)
+
+    async def download_file(self, path):
+        return self.files[path]
+
+
+class Chat:
+    """The user who sees only the last menu"""
+    set_next_handler = TeleBotNav.set_next_handler
+    clean_next_handler = TeleBotNav.clean_next_handler
+
+    def __init__(self):
+        self.bot = Bot()
+        self.state = {}
+        self.text = ''
+        self.buttons = {}
+
+    def get_user(self, message):
+        return SimpleNamespace(id=1)
+
+    async def print_buttons(self, chat_id, buttons, text='', message_to_rewrite=None, **kwargs):
+        assert len(text) <= 4096
+        self.text, self.buttons = text, {x: y for x, y in buttons.items() if y}
+
+    def make_message(self, is_bot, **kwargs):
+        return SimpleNamespace(**{
+            'chat': SimpleNamespace(id=1), 'message_id': 1, 'state_data': self.state, 'text': None, 'content_type': 'text',
+            'from_user': SimpleNamespace(id=1, is_bot=is_bot)
+        } | kwargs)
+
+    def press(self, title):
+        name, = [x for x in self.buttons if title in x]
+        asyncio.run(self.buttons[name](self, self.make_message(True)))
+
+    def send(self, text=None, **kwargs):
+        asyncio.run(self.state.pop('next_handler')(self, self.make_message(False, text=text, **kwargs)))
+
+    @property
+    def config(self):
+        return llm_module.conversations[1].config
+
+
+@pytest.fixture
+def chat(monkeypatch, tmp_path):
+    monkeypatch.setattr(llm_module, 'conversations', {})
+    monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path))
+    monkeypatch.setattr(user_settings, '_cache', {})
+    chat = Chat()
+    asyncio.run(LLMRouter.show_roles_list(chat, chat.make_message(True)))
+    return chat
+
+
+def create(chat, name='Pirate', prompt='You are a pirate'):
+    chat.press('New role')
+    chat.send(name)
+    chat.send(prompt)
+
+
+def test_create_and_use(chat):
+    create(chat)
+    assert 'Pirate' in chat.text and 'You are a pirate' in chat.text and 'next_handler' not in chat.state
+    chat.press('Model(')
+    chat.press('claude-sonnet-5-6')
+    chat.press('One Off ❌')
+    chat.press('Thinking ✅')
+    chat.press('Use this role')
+    assert any('Role(Pirate)' in x for x in chat.buttons)
+    config = chat.config
+    assert (config.system_prompt, config.model.name, config.one_off, config.thinking) == (
+        'You are a pirate', 'claude-sonnet-5-6', True, False
+    )
+    # Nothing of it stays in the next role
+    chat.press('Role(')
+    assert any('⭐ Pirate' == x for x in chat.buttons)
+    chat.press('Assistant')
+    assert chat.config.model.name == 'claude-haiku-5-5' and chat.config.thinking and not chat.config.one_off
+
+
+def test_changes_of_the_current_role_work_at_once(chat):
+    create(chat)
+    chat.press('Use this role')
+    chat.press('Role(')
+    chat.press('Edit my roles')
+    chat.press('Pirate')
+    chat.press('System prompt')
+    assert chat.bot.sent[-1] == ('send_message', (1, 'You are a pirate'))
+    chat.send('You are a parrot')
+    assert chat.config.system_prompt == 'You are a parrot'
+    chat.press('Rename')
+    chat.send('Parrot')
+    assert chat.state['current_role'] == 'Parrot' and list(user_roles.get_user_roles(1)) == ['Parrot']
+    chat.press('Delete')
+    chat.press('Cancel')
+    chat.press('Delete')
+    chat.press('Yes')
+    assert not user_roles.get_user_roles(1) and chat.state['current_role'] == DEFAULT_ROLE
+    assert chat.config.system_prompt == llm_module.CHAT_ROLES[DEFAULT_ROLE]['system_prompt']
+
+
+@pytest.mark.parametrize('name', ['', None, 'x' * 33, '/start', 'a\nb', 'assistant', 'PIRATE'])
+def test_wrong_name_is_asked_again(chat, name):
+    create(chat)
+    chat.press('Back')
+    chat.press('New role')
+    chat.send(name)
+    assert 'Send a name' in chat.text and 'next_handler' in chat.state
+    chat.press('Cancel')
+    assert 'next_handler' not in chat.state and list(user_roles.get_user_roles(1)) == ['Pirate']
+
+
+def test_name_can_be_changed_to_the_same_with_another_case(chat):
+    create(chat)
+    chat.press('Rename')
+    chat.send('PIRATE')
+    assert list(user_roles.get_user_roles(1)) == ['PIRATE']
+
+
+def test_long_prompt(chat):
+    chat.press('New role')
+    chat.send('Long')
+    chat.send('a' * 4096)
+    assert 'next_handler' in chat.state and not user_roles.get_user_roles(1)
+    chat.send('the end')
+    assert user_roles.get_user_roles(1)['Long']['system_prompt'] == 'a' * 4096 + '\nthe end'
+    chat.press('System prompt')
+    assert chat.bot.sent[-1][0] == 'send_document'
+    chat.send('b' * 4000)
+    chat.press('That is all')
+    assert user_roles.get_user_roles(1)['Long']['system_prompt'] == 'b' * 4000 and 'next_handler' not in chat.state
+
+
+def test_prompt_from_a_file_and_a_copy(chat):
+    chat.bot.files = {'good': 'Привет'.encode(), 'bad': b'\xff\xfe\x00'}
+    chat.press('New role')
+    chat.send('File')
+    for file_id, size, error in (('bad', 3, 'UTF-8'), ('good', 10 ** 9, 'too big')):
+        chat.send(content_type='document', document=SimpleNamespace(file_id=file_id, file_size=size))
+        assert error in chat.text
+    chat.send(content_type='photo')
+    assert 'must be a text' in chat.text
+    chat.send(content_type='document', document=SimpleNamespace(file_id='good', file_size=12))
+    assert user_roles.get_user_roles(1)['File']['system_prompt'] == 'Привет'
+
+    chat.press('Back')
+    chat.press('New role')
+    chat.send('Copy')
+    chat.press('Copy the current')
+    assert user_roles.get_user_roles(1)['Copy']['system_prompt'] == chat.config.system_prompt
+
+
+def test_old_buttons_and_removed_models(chat):
+    create(chat)
+    old = dict(chat.buttons)
+    user_roles.update_role(1, 'Pirate', model='removed-model')
+    chat.press('Use this role')
+    assert chat.config.model.name == 'claude-haiku-5-5'
+    user_roles.delete_role(1, 'Pirate')
+    for button in old.values():
+        asyncio.run(button(chat, chat.make_message(True)))
+        chat.state.pop('next_handler', None)
+    assert not user_roles.get_user_roles(1) and chat.state['current_role'] == DEFAULT_ROLE
+
+
+def test_broken_file_is_not_overwritten(chat, tmp_path):
+    path = os.path.join(tmp_path, '1_roles.json')
+    with open(path, 'w') as fh:
+        fh.write('{"a": ')
+    with pytest.raises(ValueError):
+        user_roles.add_role(1, 'b', 'c')
+    with open(path) as fh:
+        assert fh.read() == '{"a": '
+
+
+def test_limit(chat, monkeypatch):
+    monkeypatch.setattr(user_roles, 'MAX_ROLES', 1)
+    create(chat)
+    chat.press('Back')
+    create(chat, 'Second')
+    assert 'delete some' in chat.text and list(user_roles.get_user_roles(1)) == ['Pirate']
+
+
+def test_builtin_role_turns_thinking_off(chat):
+    chat.press('Greek')
+    assert chat.config.thinking is False

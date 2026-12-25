@@ -50,6 +50,7 @@ HELP_CONTENT = """
 • Greek: Greek language translator
 • English Translator: English translator and corrector
 • And other specialized roles...
+• ➕ New role: your own role with its prompt, model, One Off and thinking, ✏️ Edit my roles: change or delete it
 
 ---
 
@@ -85,7 +86,7 @@ Use "English Translator" or "Greek" role for quality translations
 **10. Voice messages:**
 Send a voice message - bot will recognize speech and respond
 Models with 👂 hear your voice messages and audio files themselves, without recognition
-Press **📞 Live call** in the main menu to talk to a model like on the phone, if it is allowed to you
+Press **📞 Live call** in the main menu to talk to a model like on the phone, if it is allowed to you. During the call you can minimize the page, write and send photos in the chat
 Send an audio file and ask for its text, or ask to read a text aloud
 
 **11. Web app creation:**
