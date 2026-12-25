@@ -31,8 +31,6 @@ YT_DL_URL = configdata.get('YT_DL_URL', None)
 
 USER_PERMISSIONS = configdata.get('USER_PERMISSIONS', {})
 
-MCP_FETCH_URL = configdata.get('MCP_FETCH_URL', None)
-
 # The app with games, movies, books, links and notes, every user sets their own API token
 INTERESTS_BASE_URL = configdata.get('INTERESTS_BASE_URL', None)
 

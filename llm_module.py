@@ -34,7 +34,7 @@ from lib.chat_roles import get_chat_roles
 from lib.agents import (
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool, AgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
+    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool, LoadImagesAgentTool
 )
 from lib.agents import OPENAI_IMAGE_MODELS
 from replicate_module import (
@@ -81,7 +81,7 @@ DEFAULT_TOOLS: list[Type[AgentTool]] = [
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
     ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool,
-    SubAgentInterestsTool
+    SubAgentInterestsTool, LoadImagesAgentTool
 ]
 
 SPEECH_MODELS = [

@@ -10,8 +10,8 @@ from aiohttp.test_utils import TestServer
 from openai import AsyncOpenAI
 
 from lib import agent_loop, llm
-from lib.agents import AgentTool, SubAgentTool
-from lib.structs import AIProvider, LLMModel, MessageRole, MessageType, ToolError, ToolParameter
+from lib.agents import AgentTool, AntropicWebSearchAgentTool, OpenAiWebSearchAgentTool, SubAgentTool
+from lib.structs import AIProvider, LLMModel, MessageRole, MessageType, ToolError, ToolParameter, ToolTargetError
 
 
 PROVIDERS = [AIProvider.ANTHROPIC, AIProvider.OPENAI, AIProvider.OLLAMA]
@@ -47,6 +47,10 @@ def anthropic_events(step, number):
     blocks = [({'type': 'thinking', 'thinking': '', 'signature': ''}, [
         {'type': 'signature_delta', 'signature': f'sig{number}'}
     ])]
+    if step.get('found'):
+        blocks.append(({'type': 'web_search_tool_result', 'tool_use_id': 'srv', 'content': [
+            {'type': 'web_search_result', 'url': step['found'], 'title': 'x', 'encrypted_content': 'x'}
+        ]}, []))
     if step.get('text'):
         blocks.append(({'type': 'text', 'text': ''}, [{'type': 'text_delta', 'text': x} for x in step['text']]))
     for index, item in enumerate(step.get('calls', [])):
@@ -66,6 +70,10 @@ def anthropic_events(step, number):
 
 def openai_events(step, number):
     items = [{'type': 'reasoning', 'id': f'rs_{number}', 'summary': [], 'encrypted_content': f'sig{number}'}]
+    if step.get('found'):
+        items.append({'type': 'web_search_call', 'id': 'ws', 'status': 'completed', 'action': {
+            'type': 'search', 'query': 'movie', 'sources': [{'type': 'url', 'url': step['found']}]
+        }})
     if step.get('text'):
         for text in step['text']:
             yield {
@@ -231,6 +239,43 @@ def test_failing_tool_is_not_called_until_the_limit(provider):
     assert chunks[-1] == 'Sorry'
     assert 'service is down' in json.dumps(server.requests[1])
     assert conv.messages[-1].content == 'Sorry'
+
+
+def test_unavailable_sites_do_not_disable_the_tool():
+    class SiteTool(EchoTool):
+        parallel = True
+
+        async def execute(self, conversation, params):
+            self.calls.append(params)
+            if params['text'].startswith('bad'):
+                raise ToolTargetError('404')
+            return 'page'
+
+    tool = SiteTool()
+    _, conv, _ = run(AIProvider.ANTHROPIC, [
+        {'calls': [call(f'bad {x}') for x in range(5)]}, {'calls': [call('good')]}, {'text': ['Done']}
+    ], [tool])
+    assert len(tool.calls) == 6
+    assert [x.content for x in conv.messages if x.content_type == MessageType.TOOL_RESULT] == ['ERROR: 404'] * 5 + ['page']
+
+
+@pytest.mark.parametrize('provider,search', [
+    (AIProvider.ANTHROPIC, AntropicWebSearchAgentTool), (AIProvider.OPENAI, OpenAiWebSearchAgentTool)
+])
+def test_addresses_found_by_search_are_known(provider, search):
+    url = 'https://found.test/movie'
+    known = []
+
+    class CheckTool(EchoTool):
+        async def execute(self, conversation, params):
+            known.append(conversation.get_unknown_urls([url, 'https://other.test']))
+            return 'ok'
+
+    _, _, server = run(provider, [{'found': url, 'calls': [call('a')]}, {'text': ['Done']}], [CheckTool(), search()])
+    assert known == [{'https://other.test'}]
+    if provider == AIProvider.OPENAI:
+        assert 'web_search_call.action.sources' in server.requests[0]['include']
+        assert 'web_search_call' in json.dumps(server.requests[1]['input']) and 'sources' not in json.dumps(server.requests[1]['input'])
 
 
 def test_user_always_gets_an_answer_when_the_limit_is_reached():

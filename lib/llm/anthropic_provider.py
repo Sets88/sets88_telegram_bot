@@ -172,6 +172,8 @@ class ClaudeTurn(ProviderTurn):
         for block in message.content:
             if block.type == 'tool_use':
                 self.result.tool_calls.append(ToolCall(block.id, block.name, dict(block.input or {})))
+            elif block.type == 'web_search_tool_result' and isinstance(block.content, list):  # not an error
+                self.result.found_urls.extend(x.url for x in block.content)
 
     def add_tool_results(self, results: list[tuple[ToolCall, ToolResult]]) -> None:
         # Nothing except tool results is allowed in this message

@@ -1,6 +1,6 @@
 telebot
 pyTelegramBotAPI>=4.38.0
-aiohttp
+aiohttp>=3.12
 openai
 pydub
 replicate
@@ -9,7 +9,9 @@ anthropic
 audioop-lts
 ollama
 telegramify_markdown==0.5.2
-mcp==1.21.2
+beautifulsoup4
+lxml
+markdownify
 matplotlib
 python-docx
 openpyxl

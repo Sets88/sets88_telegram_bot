@@ -14,7 +14,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
-from lib.structs import MessageRole, MessageType, ToolError
+from lib.structs import MessageRole, MessageType, ToolError, ToolTargetError
 from logger import logger
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ class ToolCall:
 class ToolResult:
     content: str
     is_error: bool = False
+    is_tool_broken: bool = True  # only for errors, otherwise they do not count against the tool
 
 
 @dataclass
@@ -49,6 +50,7 @@ class StepResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     notice: str | None = None  # the answer was cut, the text explains why
     paused: bool = False  # the provider asks to repeat the request to continue
+    found_urls: list[str] = field(default_factory=list)  # by the web search of the provider
 
 
 class ProviderTurn(abc.ABC):
@@ -120,7 +122,10 @@ class ToolGuard:
         result = await self._execute(conversation, tool, call, extra_params)
         self.attempts[key] += 1
         self.finished[key] = result
-        self.failures[call.name] = self.failures[call.name] + 1 if result.is_error else 0
+        if not result.is_error:
+            self.failures[call.name] = 0
+        elif result.is_tool_broken:
+            self.failures[call.name] += 1
         return result
 
     async def _execute(self, conversation, tool, call: ToolCall, extra_params: dict[str, Any]) -> ToolResult:
@@ -139,7 +144,7 @@ class ToolGuard:
             return ToolResult(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str))
         except ToolError as exc:
             logger.warning(f'Tool {call.name} failed: {exc}')
-            return ToolResult(f'ERROR: {exc}', True)
+            return ToolResult(f'ERROR: {exc}', True, is_tool_broken=not isinstance(exc, ToolTargetError))
         except TimeoutError:
             logger.warning(f'Tool {call.name} timed out')
             return ToolResult(f'ERROR: {call.name} did not finish in {tool.timeout} seconds', True)
@@ -200,6 +205,7 @@ async def run_agent_loop(
 
         answered = answered or bool(text)
         result = turn.result
+        conversation.found_urls.update(result.found_urls)
 
         if result.notice:
             logger.info(result.notice)

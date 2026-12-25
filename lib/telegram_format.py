@@ -16,7 +16,7 @@ IMAGE_RE = re.compile(
 UNFINISHED_IMAGE_RE = re.compile(
     r'!\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*(?:\[[^\[\]\n]*)?(?:\](?:\([^)\n]*)?)?$'
 )
-MAX_INLINE_IMAGES = 10  # in one message, Telegram allows 50
+MAX_INLINE_IMAGES = 20  # in one message, Telegram allows 50
 
 RICH_OUTPUT_HINT = (
     'Your answer is shown in Telegram, which supports GitHub Flavored Markdown: headings, tables (up to 20 columns), '
@@ -24,7 +24,10 @@ RICH_OUTPUT_HINT = (
     '(not \\( \\) or \\[ \\]), and collapsible blocks: <details><summary>Title</summary>text</details>. '
     'Use this formatting only where it makes the answer clearer, short answers should stay plain. '
     'You can put a picture between paragraphs: write ![caption](image:IMAGE_ID) on a separate line, not inside of a '
-    'sentence, a list or a table. Only an image_id from this conversation works, pictures from the internet are not shown. '
+    'sentence, a list or a table. Only an image_id from this conversation works. '
+    'Pictures from the internet are not shown by their address: get an image_id for them with load_images if you have this '
+    'tool. For a list with pictures, like movies with posters, make a short heading or paragraph for every item and put '
+    'its picture right after it. '
     'Do not repeat pictures which are already sent to the user. Other HTML tags are not supported.'
 )
 

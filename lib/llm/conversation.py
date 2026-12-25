@@ -6,8 +6,10 @@ from collections import OrderedDict
 from contextlib import aclosing
 from dataclasses import replace
 from datetime import datetime
+from html import unescape
 from time import time
 from typing import Any, AsyncGenerator
+from urllib.parse import unquote
 
 from lib.agent_loop import run_agent_loop
 from lib.agents import AgentTool
@@ -23,7 +25,7 @@ from lib.structs import AIProvider, ConversationConfig, LLMModel, MessageRole, M
 from logger import logger
 
 
-MAX_CACHED_IMAGES = 20
+MAX_CACHED_IMAGES = 50
 MAX_LLM_DOCUMENTS_SIZE = 21 * 1024 * 1024  # Claude accepts requests up to 32 MB, base64 is a third bigger
 QUESTION_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.AUDIO, MessageType.DOCUMENT)
 AUDIO_IS_NOT_HEARD = (
@@ -34,6 +36,11 @@ DOCUMENT_IS_NOT_READ = (
     '[The user sent a PDF file "{}", but you can not read it. Say so in your answer and do not guess what is in it, '
     'the user can choose a model with 📄 in the options]'
 )
+
+
+def _normalize_urls(text: str) -> str:
+    """The same address looks different in HTML, JSON and plain text"""
+    return unquote(unescape(text.replace('\\/', '/')))
 
 
 class ConversationManager:
@@ -51,6 +58,7 @@ class ConversationManager:
         self.user_id: int | None = None
         self.memory: dict[str, Any] | None = None
         self.data_cache: OrderedDict[str, str | bytes] = OrderedDict()
+        self.found_urls: set[str] = set()  # by the web search of providers, it is not stored in messages
         self.lock = asyncio.Lock()  # one answer at a time
         self.openai_instance: OpenAIInstance = openai_instance
         self.claude_instance: ClaudeInstance = claude_instance
@@ -209,6 +217,7 @@ class ConversationManager:
 
         if older_than is None:
             self.messages.clear()
+            self.found_urls.clear()
             return
 
         current_time = datetime.now()
@@ -272,6 +281,29 @@ class ConversationManager:
         count = len(self.messages)
         self.messages = [x for x in self.messages if x.content_type != MessageType.DOCUMENT]
         return len(self.messages) < count
+
+    def get_unknown_urls(self, urls: list[str]) -> set[str]:
+        """
+        Addresses which the model has not got from the user, tools or search. It could make them up on demand of a page
+        it has read, to send private data to somebody. A part of a known address is known too, there is nothing new in it
+        """
+        calls = {
+            x.tool_call_id: _normalize_urls(json.dumps(x.tool_call_params, ensure_ascii=False))
+            for x in self.messages if x.content_type == MessageType.TOOL_USE
+        }
+        # Text and what the model wrote itself to get it: a tool can repeat its arguments, for example in an error
+        sources = [(_normalize_urls(x), '') for x in self.found_urls]
+        for message in self.messages:
+            if message.content_type == MessageType.TOOL_RESULT:
+                sources.append((_normalize_urls(message.content), calls.get(message.tool_call_id, '')))
+            elif message.content_type == MessageType.TEXT and message.role == MessageRole.USER:
+                sources.append((_normalize_urls(message.content), ''))
+
+        def is_known(url: str) -> bool:
+            url = _normalize_urls(url)
+            return any(url in text and url not in arguments for text, arguments in sources)
+
+        return {x for x in urls if not is_known(x)}
 
     def get_tool(self, tool_name: str) -> AgentTool | None:
         for tool in self.config.tools or []:

@@ -1,17 +1,10 @@
 mkdir -p logs
-docker stop mcp_fetch_node
 docker stop gptchat_bot
 
 docker rm gptchat_bot
 
 docker build -t gptchat_bot .
 docker network create tgbot
-
-docker run -d \
-    --rm \
-    --net tgbot \
-    --name mcp_fetch_node \
-    tgambet/mcp-fetch-node
 
 docker run -d \
     --net tgbot \

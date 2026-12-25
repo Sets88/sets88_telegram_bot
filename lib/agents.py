@@ -13,8 +13,6 @@ import uuid
 from telebot import types
 from telebot.types import WebAppInfo
 from telebot.asyncio_helper import ApiTelegramException
-from mcp import ClientSession
-from mcp.client.sse import sse_client
 
 
 import config
@@ -27,9 +25,12 @@ from lib.audio import get_audio_format, is_audio_url, make_audio_file
 from lib.permissions import get_allowed_replicate_models
 from logger import logger
 from lib.storage import write_text
-from lib.structs import AIProvider, ToolError, ToolParameter, MessageRole, MessageType
+from lib.structs import AIProvider, ToolError, ToolParameter, ToolTargetError, MessageRole, MessageType
 from lib.webapp_auth import is_valid_app_id
 from lib.chart_image import render_chart
+from lib.web_images import load_image
+from lib.web_client import WebError, is_trusted_site
+from lib.web_pages import load_page
 from lib.widgets import (
     CHART_TYPES, MAX_CAPTION, are_widgets_blocked, build_chart_html, check_widget_html, mark_widgets_blocked, prepare_chart
 )
@@ -489,12 +490,16 @@ class MemoryAgentTool(AgentTool):
         return 'saved'
 
 
+MAX_UNKNOWN_URL_LENGTH = 300
+
+
 class FetchUrlAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'fetch_http_content'
     description = 'Fetches and returns the textual content of the specified HTTP or HTTPS URL'
-    timeout = 120
+    timeout = 60
+    parallel = True
     schema = {
         'url': ToolParameter(
             name='url', description='The URL of the webpage to fetch',
@@ -502,31 +507,90 @@ class FetchUrlAgentTool(AgentTool):
         )
     }
 
-    def is_enabled(self, manager: ConversationManager, params: dict[str, Any]) -> bool:
-        return config.MCP_FETCH_URL is not None
-
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
     ) -> str:
         url = params.get('url')
-        if not url:
+        if not url or not isinstance(url, str):
             raise ToolError('url is required')
-
+        url = url.strip()
+        # A page could ask the model to send private data in an address, so there is little room for it in a made up one
+        if len(url) > MAX_UNKNOWN_URL_LENGTH and not is_trusted_site(url) and conversation.get_unknown_urls([url]):
+            raise ToolError(
+                f'the address is too long, only addresses from the user, tools and search results '
+                f'may be longer than {MAX_UNKNOWN_URL_LENGTH} characters'
+            )
         try:
-            async with sse_client(config.MCP_FETCH_URL) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    result = await session.call_tool('fetch', arguments={'url': url, 'max_length': 100000})
-        except Exception as exc:
-            logger.exception(exc)
-            raise ToolError('the fetching service is not available, answer without this page')
+            return await load_page(url) or 'The page is empty'
+        except WebError as exc:
+            raise ToolTargetError(f'the page could not be fetched: {exc}') from exc
 
-        text = '\n'.join(x.text for x in result.content if getattr(x, 'text', None))
-        if result.isError:
-            raise ToolError(f'the page could not be fetched: {text[:500]}')
-        return text or 'The page is empty'
+
+MAX_LOADED_IMAGES = 10
+
+
+class LoadImagesAgentTool(AgentTool):
+    type = 'function'
+    providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
+    name = 'load_images'
+    description = (
+        'Loads existing pictures from the internet, so that you can show them inside of your answer: posters of movies, '
+        'covers of books and games, photos of places, people or products. Always use it when the user asks for something '
+        'with posters, covers or photos: links to pictures are not shown in the chat, never send them instead. '
+        'The address may lead to the picture itself or to a page about the subject (Wikipedia, Steam), then the '
+        'main picture of the page is taken. Only addresses from messages of the user, other tools and search results are '
+        'opened, exactly as they are written there, and any pages of Wikipedia and Steam, which are a good choice if you have '
+        'nothing else. If some of them fail, try another address once. Load everything first and then write the answer.'
+    )
+    timeout = 120
+    schema = {
+        'urls': ToolParameter(
+            name='urls', description=f'Full addresses, up to {MAX_LOADED_IMAGES} in one call, call it again for the rest',
+            ptype=list[str], required=True
+        )
+    }
+
+    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+        return params.get('inline_images') is not None
+
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
+        urls = params.get('urls')
+        if isinstance(urls, str):
+            urls = [urls]
+        if not isinstance(urls, list) or not urls or not all(isinstance(x, str) for x in urls):
+            raise ToolError('urls must be a list of addresses')
+        if len(urls) > MAX_LOADED_IMAGES:
+            raise ToolError(f'too many addresses, load up to {MAX_LOADED_IMAGES} in one call')
+        if params.get('inline_images') is None:
+            raise ToolError('this answer can not have pictures inside')
+
+        urls = list(dict.fromkeys(x.strip() for x in urls))
+        unknown = conversation.get_unknown_urls([x for x in urls if not is_trusted_site(x)])
+        allowed = [x for x in urls if x not in unknown]
+        results = await asyncio.gather(*(load_image(x) for x in allowed), return_exceptions=True)
+        loaded: dict[str, str] = {}
+        failed: dict[str, str] = {
+            x: 'this address is not from the user, tools or search results, take one from there or a page of Wikipedia'
+            for x in urls if x in unknown
+        }
+        for url, result in zip(allowed, results):
+            if isinstance(result, bytes):
+                image_id = conversation.cache_data(result)
+                params['inline_images'][image_id] = result
+                loaded[url] = f'![caption](image:{image_id})'
+            else:
+                if not isinstance(result, WebError):
+                    logger.error(f'Failed to load a picture: {type(result).__name__}: {result}')
+                failed[url] = str(result) if isinstance(result, WebError) else 'internal error'
+        if not loaded:
+            raise ToolTargetError(f'nothing is loaded: {json.dumps(failed, ensure_ascii=False)}')
+        return json.dumps({
+            'status': 'put the markup of every picture on a separate line of the answer you are writing now, next to the text '
+                'it belongs to. Pictures you do not put there are sent after the answer',
+            'loaded': loaded, 'failed': failed
+        }, ensure_ascii=False)
 
 
 class ShowChartAgentTool(AgentTool):

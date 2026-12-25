@@ -135,6 +135,9 @@ class OpenAIConverter(RequestDataConverter):
             # Lets the model continue its reasoning after a tool call
             request_data['include'] = ['reasoning.encrypted_content']
 
+        if any(x['type'] == 'web_search' for x in request_data.get('tools', [])):
+            request_data['include'] = [*request_data.get('include', []), 'web_search_call.action.sources']
+
         return request_data
 
 
@@ -166,12 +169,17 @@ class OpenAITurn(ProviderTurn):
                 yield ''
 
         self.request_data['input'] = [
-            *self.request_data['input'], *(item.model_dump(mode='json', exclude_none=True) for item in items)
+            *self.request_data['input'], *(
+                # Sources of the search are only for us
+                item.model_dump(mode='json', exclude_none=True, exclude={'action': {'sources'}}) for item in items
+            )
         ]
         for item in items:
             if item.type == 'function_call':
                 arguments, error = parse_arguments(item.arguments)
                 self.result.tool_calls.append(ToolCall(item.call_id, item.name, arguments, error))
+            elif item.type == 'web_search_call' and item.action and item.action.type == 'search':
+                self.result.found_urls.extend(x.url for x in item.action.sources or [] if getattr(x, 'url', None))
 
     def add_tool_results(self, results: list[tuple[ToolCall, ToolResult]]) -> None:
         self.request_data['input'] = [*self.request_data['input'], *(

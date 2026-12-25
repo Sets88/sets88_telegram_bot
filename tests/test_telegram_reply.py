@@ -20,6 +20,7 @@ from lib.agents import ShowChartAgentTool, ShowWidgetAgentTool
 from lib.llm import ConversationManager
 from lib.structs import ToolError
 from lib.telegram_format import (
+    MAX_INLINE_IMAGES,
     close_fence, get_open_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message, split_head,
     split_text
 )
@@ -304,7 +305,7 @@ def test_message_is_not_repeated_after_a_timeout(telegram, rich, illustrated, co
 
 def test_pictures_over_the_limit_are_sent_separately(telegram):
     conversation = ConversationManager()
-    ids = [conversation.cache_data(make_picture()) for _ in range(12)]
+    ids = [conversation.cache_data(make_picture()) for _ in range(MAX_INLINE_IMAGES + 2)]
 
     async def scenario(bot):
         async with ReplySender(bot, 1, settings(streaming=False), get_image=conversation.get_cached_data) as sender:
@@ -313,7 +314,7 @@ def test_pictures_over_the_limit_are_sent_separately(telegram):
 
     telegram.run(scenario)
     message, = telegram.get('sendRichMessage')
-    assert [x['id'] for x in message['rich_message']['media']] == ids[:10]
+    assert [x['id'] for x in message['rich_message']['media']] == ids[:-2]
     assert [x for x, _ in telegram.calls] == ['sendRichMessage', 'sendPhoto', 'sendPhoto']
 
 

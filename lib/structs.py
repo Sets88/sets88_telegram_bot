@@ -13,6 +13,10 @@ class ToolError(Exception):
     """Tool failed. The text is shown to the model, so it has to explain what to do about it"""
 
 
+class ToolTargetError(ToolError):
+    """Only what was asked for is not available, like one site. The tool itself works and stays enabled"""
+
+
 class AIProvider(Enum):
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
