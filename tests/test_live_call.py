@@ -18,8 +18,7 @@ from test_web_security import make_init_data
 
 
 AUDIO = b'\x01\x02' * 960
-PHOTO = 'data:image/jpeg;base64,' + base64.b64encode(b'\xff\xd8\xff\xe0jpeg').decode()
-GEMINI, GPT = live_call.CALL_TYPES
+GEMINI, GROK, GPT = live_call.CALL_TYPES
 
 
 class Bot:
@@ -158,16 +157,12 @@ def test_gemini(monkeypatch):
 
     async def scenario(client, provider):
         page, event = await start(client)
-        assert event['photos'] and provider.model == GEMINI
+        assert provider.model == GEMINI
         assert 'Greet' in (await provider.wait('response.create'))['response']['instructions']
 
         await page.send_bytes(AUDIO)
         assert base64.b64decode((await provider.wait('input_audio_buffer.append'))['audio']) == AUDIO
         await page.send_str('{}')
-        await page.send_json({'photo': 'data:image/jpeg;base64,' + base64.b64encode(b'<html>').decode()})
-        await page.send_json({'photo': PHOTO})
-        item = (await provider.wait('conversation.item.create'))['item']
-        assert item['content'] == [{'type': 'input_image', 'image_url': PHOTO}]
 
         await provider.send('error', error={'code': 'session_option_ignored'})  # not fatal
         await provider.send('response.output_audio.delta', delta=base64.b64encode(AUDIO).decode())
@@ -191,13 +186,78 @@ def test_gemini(monkeypatch):
     run(monkeypatch, scenario)
 
 
+def test_grok(monkeypatch):
+    fake_llm(monkeypatch, 'Sunny')
+
+    async def scenario(client, provider):
+        async def no_request():
+            await asyncio.sleep(.05)
+            assert not [x for x in provider.events if x['type'] == 'response.create']
+
+        page, event = await start(client, model=GROK)
+        assert event['ahead'] and provider.model == GROK
+        session = (await provider.wait('session.update'))['session']
+        assert session['audio']['output']['voice'] == 'eve'
+        await provider.wait('response.create')
+        call = live_call.active_calls[1]
+        sent = provider.nav.bot.sent
+
+        # The phrase is recognized in several steps
+        await provider.send('input_audio_buffer.speech_started')
+        for text in ('Weather', 'Weather in Athens?'):
+            await provider.send('conversation.item.input_audio_transcription.completed', item_id='u1', transcript=text)
+        await provider.send('response.created')
+        await until(lambda: '🎤 Weather in Athens?' in sent)
+        assert '🎤 Weather' not in sent
+
+        # The answer about the result waits for the end of the current one
+        await provider.send('response.output_audio_transcript.delta', delta='Let me see.')
+        await provider.send('response.function_call_arguments.done', name='ask_helper', call_id='c1', arguments='{"request": "w"}')
+        assert (await provider.wait('conversation.item.create'))['item']['output'] == 'Sunny'
+        await no_request()
+        await provider.send('response.done')
+        await provider.wait('response.create')
+        await provider.send('response.created')
+        await provider.send('response.output_audio_transcript.delta', delta='It is sunny.')
+
+        # 2 seconds of sound come at once, a message from the chat stops them
+        for _ in range(2):
+            await provider.send('response.output_audio.delta', item_id='a1', delta=base64.b64encode(bytes(48000)).decode())
+        await provider.send('response.done')
+        await until(lambda: call.item_length == 1 * 2)
+        await until(lambda: any('Let me see. It is sunny.' in x for x in sent))
+        assert await handle_chat_message(provider.nav, make_message('And in Paris?'))
+        event = await provider.wait('conversation.item.truncate')
+        assert event['item_id'] == 'a1' and 0 <= event['audio_end_ms'] < 1000
+        await provider.wait('response.create')
+
+        # The user has started to speak: the answer to them tells about the result
+        await provider.send('response.created')
+        await provider.send('response.done')
+        await provider.send('input_audio_buffer.speech_started')
+        await until(lambda: call.is_user_speaking)
+        await call._send_result('c2', 'Rain')
+        await no_request()
+        await provider.send('response.created')
+        await provider.send('response.done')
+        await no_request()
+        assert not [x for x in provider.events if x['type'] == 'conversation.item.truncate']
+
+        assert await handle_chat_message(provider.nav, make_message(photo='cat'))
+        assert 'can not see photos' in sent[-1]
+        await page.close()
+        await until(lambda: not live_call.active_calls)
+    run(monkeypatch, scenario)
+
+
 def test_gpt_live(monkeypatch):
     fake_llm(monkeypatch, RuntimeError('no llm'))
 
     async def scenario(client, provider):
         page, event = await start(client, model=GPT)
-        assert not event['photos'] and provider.model == GPT
-        await page.send_json({'photo': PHOTO})  # is ignored
+        assert provider.model == GPT
+        assert await handle_chat_message(provider.nav, make_message(photo='cat'))
+        assert 'can not see photos' in provider.nav.bot.sent[-1]
         await page.send_bytes(AUDIO)
         await provider.wait('session.input_audio.append')
         await provider.send('session.delegation.created', delegation={'id': 'd1'})
@@ -273,7 +333,7 @@ def test_page(monkeypatch):
         assert 'wss:' in response.headers['Content-Security-Policy']
         assert 'call.js' in html
         models = await (await client.get('/call/api/models')).json()
-        assert [x['id'] for x in models] == [GEMINI, GPT] and all(x['voices'] for x in models)
+        assert [x['id'] for x in models] == [GEMINI, GROK, GPT] and all(x['voices'] for x in models)
         assert (await client.get('/call/worklet.js')).status == 200
     run(monkeypatch, scenario)
 

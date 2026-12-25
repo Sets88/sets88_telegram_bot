@@ -85,6 +85,7 @@ class CallProcessor extends AudioWorkletProcessor {
         this.sum = 0;
 
         this.gate = new NoiseGate();
+        this.isAhead = false;     // the model sends sound faster than it is played, then a long queue is not a delay
         this.blocked = false;     // don't listen while the model speaks
         this.played = 0;          // the sum of squares since the last chunk
         this.playedCount = 0;
@@ -95,6 +96,7 @@ class CallProcessor extends AudioWorkletProcessor {
         this.port.onmessage = ({ data }) => {
             if (data === 'clear') this.clear();
             else if ('blocked' in data) this.blocked = data.blocked;
+            else if ('ahead' in data) this.isAhead = data.ahead;
             else this.enqueue(new Int16Array(data));
         };
     }
@@ -115,7 +117,7 @@ class CallProcessor extends AudioWorkletProcessor {
             samples[i] = pcm[i] / 32768;
             peak = Math.max(peak, Math.abs(samples[i]));
         }
-        if (peak < SILENCE && this.queued > MAX_DELAY * NET_RATE) return;
+        if (peak < SILENCE && this.queued > MAX_DELAY * NET_RATE && !this.isAhead) return;
         this.queue.push(samples);
         this.queued += samples.length;
     }

@@ -33,7 +33,7 @@ USER_PERMISSIONS = configdata.get('USER_PERMISSIONS', {})
 
 MCP_FETCH_URL = configdata.get('MCP_FETCH_URL', None)
 
-# A live call costs about $0.05 per minute, OpenRouter ends it after 30 minutes anyway
+# A live call costs about $0.05-0.08 per minute, OpenRouter ends it after 30 minutes anyway
 LIVE_CALL_MAX_MINUTES = configdata.get('LIVE_CALL_MAX_MINUTES', 15)
 
 # Web App server configuration

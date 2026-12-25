@@ -1,7 +1,6 @@
 const tg = window.Telegram?.WebApp;
 const MAX_UNSENT = 192000; // 4 seconds of audio
 const PING_INTERVAL = 5000;
-const PHOTO_SIZE = 1280;
 const CHOICE_KEY = 'callOptions';
 
 const el = id => document.getElementById(id);
@@ -75,7 +74,7 @@ async function startCall() {
             current.stream = stream;
             if (call !== current) stream.getTracks().forEach(x => x.stop());
         }, () => {});
-        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=3')]);
+        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=4')]);
         if (call !== current) return;
 
         const node = new AudioWorkletNode(context, 'call', { outputChannelCount: [1] });
@@ -106,7 +105,7 @@ function connect(current, node) {
     socket.onopen = () => {
         socket.send(JSON.stringify({ init_data: tg?.initData || '', model: el('model').value, voice: el('voice').value }));
         current.authorized = true;
-        // The microphone may stop while the camera is open
+        // The microphone may stop while the page is minimized
         current.ping = setInterval(() => socket.send('{}'), PING_INTERVAL);
     };
     socket.onmessage = ({ data }) => {
@@ -132,8 +131,9 @@ function connect(current, node) {
     };
 }
 
-function onStarted(current, { limit, photos }) {
+function onStarted(current, { limit, ahead }) {
     current.started = true;
+    current.node.port.postMessage({ ahead });
     const start = Date.now();
     const tick = () => {
         el('timer').textContent = `${formatTime((Date.now() - start) / 1000)} / ${formatTime(limit)}`;
@@ -141,7 +141,6 @@ function onStarted(current, { limit, photos }) {
     tick();
     current.timer = setInterval(tick, 1000);
     el('mute').hidden = false;
-    el('photo').hidden = !photos;
     el('hint').hidden = false;
     showState(current);
     tg?.HapticFeedback?.notificationOccurred?.('success');
@@ -149,7 +148,7 @@ function onStarted(current, { limit, photos }) {
 
 function showState(current) {
     if (!current.started) return;
-    setStatus(current.working ? 'Looking it up…' : current.muted ? 'The microphone is off'
+    setStatus(current.working ? 'Working on it…' : current.muted ? 'The microphone is off'
         : el('noisy').checked ? 'Speak, tap the circle to interrupt' : 'Speak, you can interrupt');
 }
 
@@ -186,34 +185,6 @@ function toggleMute() {
     showState(call);
 }
 
-async function sendPhoto(file) {
-    const current = call;
-    if (!file || !current?.started) return;
-    const url = URL.createObjectURL(file);
-    try {
-        const image = new Image();
-        image.src = url;
-        await image.decode();
-        const scale = Math.min(1, PHOTO_SIZE / Math.max(image.naturalWidth, image.naturalHeight));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(image.naturalWidth * scale);
-        canvas.height = Math.round(image.naturalHeight * scale);
-        const context = canvas.getContext('2d');
-        context.fillStyle = '#fff'; // JPEG has no transparency
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        if (call !== current || current.socket.readyState !== WebSocket.OPEN) return;
-        current.socket.send(JSON.stringify({ photo: canvas.toDataURL('image/jpeg', .85) }));
-
-        setStatus('The photo is sent, ask about it');
-    } catch (error) {
-        console.error(error);
-        if (call === current) setStatus('Could not read the photo');
-    } finally {
-        URL.revokeObjectURL(url);
-    }
-}
-
 function endCall(reason) {
     const ended = call;
     call = null;
@@ -227,7 +198,6 @@ function endCall(reason) {
     document.body.classList.remove('active', 'muted');
     el('orb').style.removeProperty('--level');
     el('mute').hidden = true;
-    el('photo').hidden = true;
     el('hint').hidden = true;
     el('mute').textContent = 'Mute';
     el('mute').setAttribute('aria-pressed', false);
@@ -238,11 +208,6 @@ function endCall(reason) {
 
 el('call').addEventListener('click', () => (call ? endCall('The call is over') : startCall()));
 el('mute').addEventListener('click', toggleMute);
-el('photo').querySelector('input').addEventListener('change', event => {
-    sendPhoto(event.target.files[0]);
-    event.target.value = ''; // the same photo may be sent again
-    call?.context?.resume();
-});
 el('orb').addEventListener('click', interrupt);
 el('noisy').addEventListener('change', () => {
     choice.noisy = el('noisy').checked;

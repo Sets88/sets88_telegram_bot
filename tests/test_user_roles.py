@@ -48,7 +48,7 @@ class Chat:
 
     def make_message(self, is_bot, **kwargs):
         return SimpleNamespace(**{
-            'chat': SimpleNamespace(id=1), 'message_id': 1, 'state_data': self.state, 'text': None, 'content_type': 'text',
+            'chat': SimpleNamespace(id=1, type='private'), 'message_id': 1, 'state_data': self.state, 'text': None, 'content_type': 'text',
             'from_user': SimpleNamespace(id=1, is_bot=is_bot)
         } | kwargs)
 
@@ -201,6 +201,14 @@ def test_limit(chat, monkeypatch):
     chat.press('Back')
     create(chat, 'Second')
     assert 'delete some' in chat.text and list(user_roles.get_user_roles(1)) == ['Pirate']
+
+
+@pytest.mark.parametrize('chat_type,is_allowed,expected', [('private', True, True), ('group', True, False), ('private', False, False)])
+def test_call_button(chat, monkeypatch, chat_type, is_allowed, expected):
+    monkeypatch.setattr(llm_module.config, 'USER_PERMISSIONS', {'default': {'can_use_live_calls': is_allowed}})
+    message = chat.make_message(True, chat=SimpleNamespace(id=1, type=chat_type))
+    asyncio.run(LLMRouter.show_chat_options(chat, message))
+    assert ('📞 Live call' in chat.buttons) is expected
 
 
 def test_builtin_role_turns_thinking_off(chat):

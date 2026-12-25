@@ -17,6 +17,7 @@ from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType, L
 from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
 from lib.audio import AudioError, get_audio, get_audio_title, load_audio, make_llm_audio
+from lib.live_call import is_call_available
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
 from lib.reply_context import get_replied_photo_id, get_replied_source, get_reply_context
 from lib.speech import OPENAI_STT_MODEL, recognize_speech
@@ -39,6 +40,7 @@ from replicate_module import (
     accepts_audio, choose_model, get_drawing_models, get_music_models, get_speech_models, get_transcription_models,
     get_video_models
 )
+from live_call_module import start_call
 from telebot_nav import TeleBotNav
 from logger import logger
 from help_content import HELP_CONTENT
@@ -871,11 +873,14 @@ class LLMRouter:
         prettyfy_answers = "✅" if message.state_data.get('prettify_answers', True) else "❌"
         speech_model = message.state_data.get('speech_model', 'Off')
         model_title = get_model_title(model)
+        # Telegram opens Mini Apps only from private chats
+        can_call = message.chat.type == 'private' and is_call_available(user_id)
 
         try:
             await botnav.print_buttons(
                 message.chat.id,
                 {
+                    '📞 Live call': start_call if can_call else None,
                     f'🎨 Prettify answers {prettyfy_answers}': cls.toggle_prettyfy_answers,
                     '✨ Telegram features': cls.show_telegram_features,
                     f'🎯 One Off {one_off_status}': cls.set_one_off,

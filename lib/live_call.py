@@ -8,6 +8,7 @@ text and photos from there, and what was said is added to the conversation.
 import asyncio
 import base64
 import json
+import time
 from datetime import datetime
 from typing import Any
 
@@ -32,7 +33,7 @@ CLOSE_TIMEOUT = 5
 # but the call is still paid
 # Timers of a minimized page may fire once a minute
 SILENCE_TIMEOUT = 75
-MAX_PAGE_MESSAGE = 2 * 1024 * 1024  # a photo is the biggest one, the page makes it smaller
+MAX_PAGE_MESSAGE = 64 * 1024
 
 MAX_TASKS = 3
 SLOW_TASK = 20  # seconds, then the model stops waiting and gets the result later
@@ -108,18 +109,6 @@ def split_update(text: str) -> list[str]:
     return parts
 
 
-def get_photo(data: str) -> str | None:
-    """A message of the page is either a photo or a ping"""
-    try:
-        photo = json.loads(data).get('photo')
-        if isinstance(photo, str) and photo.startswith(PHOTO_PREFIX):
-            if base64.b64decode(photo[len(PHOTO_PREFIX):], validate=True)[:3] == b'\xff\xd8\xff':
-                return photo
-    except (AttributeError, ValueError):
-        pass
-    return None
-
-
 class SendToChatTool(AgentTool):
     type = 'function'
     providers = list(AIProvider)
@@ -147,6 +136,7 @@ class LiveCall:
     model: str
     title: str
     accepts_photos = False
+    sends_ahead = False  # sound comes faster than it is played
     voices: dict[str, str]  # name -> description, the first one is the default
 
     def __init__(
@@ -336,11 +326,7 @@ class LiveCall:
                 # Audio before the start is an error
                 if self.started and message.data and len(message.data) % 2 == 0:
                     await self._send_audio(base64.b64encode(message.data).decode())
-            elif message.type == aiohttp.WSMsgType.TEXT:
-                photo = get_photo(message.data)
-                if photo:
-                    await self.add_photo(photo)
-            else:
+            elif message.type != aiohttp.WSMsgType.TEXT:  # texts are pings
                 raise CallEnd('')
 
     async def _listen_to_model(self) -> None:
@@ -358,7 +344,7 @@ class LiveCall:
 
     async def _on_started(self) -> None:
         self.started = True
-        await self._notify('started', limit=config.LIVE_CALL_MAX_MINUTES * 60, photos=self.accepts_photos)
+        await self._notify('started', limit=config.LIVE_CALL_MAX_MINUTES * 60, ahead=self.sends_ahead)
 
     async def add_photo(self, photo: str) -> bool:
         """`photo` is a data URL"""
@@ -462,29 +448,25 @@ class LiveCall:
         return answer
 
 
-class GeminiCall(LiveCall):
-    """OpenAI Realtime protocol, translated by OpenRouter"""
-    model = 'google/gemini-4-live'
-    title = 'Gemini 4 Live'
-    accepts_photos = True
-    voices = {
-        'Kore': 'female, firm', 'Aoede': 'female, breezy', 'Leda': 'female, youthful',
-        'Puck': 'male, upbeat', 'Charon': 'male, calm', 'Orus': 'male, firm'
-    }
+class RealtimeCall(LiveCall):
+    """OpenAI Realtime protocol, OpenRouter translates it for the models which have their own one"""
     cost = 0.0
     is_calling = False  # the phrase goes on after a call of the helper
 
     async def _start(self) -> None:
-        # The only update which is accepted, it has to be the first message
+        # Some models accept only one update, and it has to be the first message
         await self._send('session.update', session={
             'type': 'realtime',
             'instructions': self._get_instructions(),
-            'audio': {
-                'input': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'transcription': {}},
-                'output': {'voice': self.voice}
-            },
+            'audio': self._get_audio_options(),
             'tools': self._get_functions()
         })
+
+    def _get_audio_options(self) -> dict[str, Any]:
+        return {
+            'input': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'transcription': {}},
+            'output': {'voice': self.voice}
+        }
 
     def _get_functions(self) -> list[dict[str, Any]]:
         functions = [{
@@ -556,6 +538,8 @@ class GeminiCall(LiveCall):
             self.quiet.set()
             if not self.is_calling:
                 self._on_phrase_end()
+            elif not self.is_phrase_over and self.transcript[-1][0] == 'assistant':
+                self._on_transcript('assistant', ' ')
             self.is_calling = False
         elif event_type == 'input_audio_buffer.speech_started':
             # The rest of the answer is already on the page
@@ -579,6 +563,112 @@ class GeminiCall(LiveCall):
     async def _hang_up(self) -> None:
         await super()._hang_up()
         logger.info(f'Live call of {self.user_id} with {self.model}: ${self.cost:.3f}')
+
+
+class GeminiCall(RealtimeCall):
+    """Answers to the results of functions by itself, and stops by itself when the user speaks or writes"""
+    model = 'google/gemini-4-live'
+    title = 'Gemini 4 Live'
+    accepts_photos = True
+    voices = {
+        'Kore': 'female, firm', 'Aoede': 'female, breezy', 'Leda': 'female, youthful',
+        'Puck': 'male, upbeat', 'Charon': 'male, calm', 'Orus': 'male, firm'
+    }
+
+
+class GrokCall(RealtimeCall):
+    """Sound comes much faster than it is played: the answer may be ready long before the user has heard it"""
+    model = 'x-ai/grok-voice'
+    title = 'Grok Voice'
+    sends_ahead = True
+    voices = {
+        'eve': 'female, energetic', 'ara': 'female, warm', 'rex': 'male, confident',
+        'sal': 'neutral, smooth', 'leo': 'male, authoritative'
+    }
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.play_end = 0.0  # when the page finishes playing everything it has got
+        self.item_id = ''  # the phrase which is being played, and its length in seconds
+        self.item_length = 0.0
+        self.is_user_speaking = False
+        self.heard = ''
+        self.heard_item = ''
+        self.shown_item = ''
+        self.is_result_ready = False
+
+    def _get_audio_options(self) -> dict[str, Any]:
+        audio_format = {'type': 'audio/pcm', 'rate': 24000}
+        return {
+            'input': {'format': audio_format, 'transcription': {}, 'turn_detection': {'type': 'server_vad'}},
+            'output': {'format': audio_format, 'voice': self.voice}
+        }
+
+    async def add_text(self, text: str) -> bool:
+        if self.started and not self.ended:
+            await self._interrupt()
+        return await super().add_text(text)
+
+    async def _interrupt(self) -> None:
+        await self._notify('interrupted')
+        left = self.play_end - time.monotonic()
+        self.play_end = 0.0
+        if left > 0 and self.item_id:
+            # Otherwise the model would think that the user has heard everything
+            await self._send(
+                'conversation.item.truncate', item_id=self.item_id, content_index=0,
+                audio_end_ms=int(max(self.item_length - left, 0) * 1000)
+            )
+
+    async def _send_result(self, task_id: str, result: str) -> None:
+        await super()._send_result(task_id, result)
+        self.is_result_ready = True
+        await self._continue()
+
+    async def _continue(self) -> None:
+        """A request in the middle of an answer would cut it, and the answer to the user takes the result into account"""
+        if self.is_result_ready and self.quiet.is_set() and not self.is_user_speaking:
+            self.is_result_ready = False
+            self.quiet.clear()
+            await self._send('response.create')
+
+    def _show_heard(self) -> None:
+        text, self.heard = self.heard, ''
+        if text:
+            self._on_transcript('user', text)
+            self._on_phrase_end()
+
+    async def _handle_event(self, event_type: str, event: dict[str, Any]) -> None:
+        if event_type == 'conversation.item.input_audio_transcription.completed':
+            # Comes several times with the text recognized so far, the last one is before the answer
+            item_id = event.get('item_id') or ''
+            if not item_id or item_id != self.shown_item:
+                self.heard = event.get('transcript') or ''
+                self.heard_item = item_id
+                if not self.is_user_speaking:
+                    self.shown_item = item_id
+                    self._show_heard()
+            return
+        if event_type == 'input_audio_buffer.speech_started':
+            self.is_user_speaking = True
+            await self._interrupt()
+            return
+        if event_type == 'response.output_audio.delta':
+            length = len(event['delta']) * 3 / 4 / 48000
+            self.play_end = max(self.play_end, time.monotonic()) + length
+            if event.get('item_id') != self.item_id:
+                self.item_id, self.item_length = event.get('item_id') or '', 0.0
+            self.item_length += length
+        elif event_type == 'response.created':
+            if self.heard:
+                self.shown_item = self.heard_item
+                self._show_heard()
+            if self.is_user_speaking:
+                self.is_user_speaking = False
+                self.is_result_ready = False  # the model already knows the result
+        await super()._handle_event(event_type, event)
+        if event_type == 'response.done':
+            await self._continue()
 
 
 class GptLiveCall(LiveCall):
@@ -656,4 +746,4 @@ class GptLiveCall(LiveCall):
 
 
 # The first one is the default
-CALL_TYPES: dict[str, type[LiveCall]] = {x.model: x for x in (GeminiCall, GptLiveCall)}
+CALL_TYPES: dict[str, type[LiveCall]] = {x.model: x for x in (GeminiCall, GrokCall, GptLiveCall)}

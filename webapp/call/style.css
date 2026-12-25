@@ -50,11 +50,7 @@ footer {
 }
 body.active #options { display: none; }
 
-#photo { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-#photo input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
-#photo:focus-within { outline: 2px solid var(--accent); }
-
-button, #photo {
+button {
     flex: 1;
     max-width: 240px;
     min-height: 52px;
@@ -82,7 +78,7 @@ button:disabled { opacity: .5; }
 }
 #noisy-label { margin: 4px 0 12px; font-size: 14px; color: var(--muted); }
 #noisy-label input { width: 18px; height: 18px; vertical-align: -4px; accent-color: var(--accent); }
-#mute, #photo { color: var(--text); background: var(--fill); }
+#mute { color: var(--text); background: var(--fill); }
 #mute[aria-pressed="true"] { color: var(--page); background: var(--text); }
 body.active #call { color: #fff; background: var(--bad); }
 

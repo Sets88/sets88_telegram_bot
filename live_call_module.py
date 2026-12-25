@@ -23,7 +23,6 @@ PAGE_CSP = (
     "default-src 'self'; "
     "script-src 'self' https://telegram.org; "
     "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' blob:; "
     "connect-src 'self' wss:; "  # old Safari doesn't include WebSocket in 'self'
     "frame-ancestors 'none'"
 )
