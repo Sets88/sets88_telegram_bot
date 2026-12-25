@@ -32,6 +32,7 @@ VOICE_MODEL = 'google/gemini-3.8-flash'  # It has to accept audio, TALK_MODEL do
 MAX_TEXT = 500       # Characters of one answer
 MAX_TOPIC = 200
 MAX_ANSWERS = 30     # Of the user in one talk, every one makes the next request longer
+MAX_QUESTIONS = 10   # About one line of the user
 REVIEW_WORDS = 8
 
 # Name -> title for the app and the situation for LLM
@@ -118,7 +119,7 @@ class Talk:
 
     def _check_same(self, old: dict[str, Any]) -> None:
         def get_version(talk: dict[str, Any]) -> tuple[Any, ...]:
-            return talk['id'], talk['phase'], [x['id'] for x in talk['messages']]
+            return talk['id'], talk['phase'], [(x['id'], len(x.get('questions', []))) for x in talk['messages']]
 
         talk = self._load()
         if not talk or get_version(talk) != get_version(old):
@@ -167,7 +168,7 @@ Your lines:
             return await ask(prompt, mp3)
         except Exception as exc:
             logger.error(f'Talk: LLM request failed: {type(exc).__name__}: {exc}')
-            raise TalkError('No answer from the partner, please try again') from exc
+            raise TalkError('No answer, please try again') from exc
 
     async def start(self, topic: str) -> dict[str, Any]:
         """`topic` is one of TOPICS or a situation described by the user"""
@@ -287,6 +288,57 @@ Respond ONLY with the JSON object, no additional text.""", mp3)
         if len(talk['messages']) < 3:
             raise TalkError('There is nothing to say again')
         del talk['messages'][-2:]
+        return self._save(talk)
+
+    async def ask_about(self, message_id: str, text: str) -> dict[str, Any]:
+        """A question about the correction or the pronunciation hint, it is not a part of the talk itself"""
+        text = ' '.join(text.split())
+        if not text or len(text) > MAX_TEXT:
+            raise TalkError(f'Write a question, up to {MAX_TEXT} characters')
+        talk = self._load()
+        message = next((x for x in talk['messages'] if x['id'] == message_id), None) if talk else None
+        if not talk or not message or not (message.get('correction') or message.get('pronunciation')):
+            raise TalkError('This correction is not there anymore')
+        questions = message.setdefault('questions', [])
+        if len(questions) >= MAX_QUESTIONS:
+            raise TalkError('There are too many questions about this correction')
+
+        language = self.manager.language
+        correction = message.get('correction') or {}
+        remarks = {
+            'line of the learner': message['greek'], 'corrected line': correction.get('greek'),
+            'note about the mistake': correction.get('note'), 'note about the pronunciation': message.get('pronunciation')
+        }
+        earlier = '\n'.join(f'Learner: {x["question"]}\nTeacher: {x["answer"]}' for x in questions) or 'none'
+        data = await self._ask(f"""You are a teacher of Modern Greek. A learner at {talk['level']} level (CEFR), whose language is {language},
+has got a remark about a line in a practice talk and asks about it.
+Situation of the talk: {talk['situation']}
+
+The talk, the partner is "You":
+{self._get_transcript(talk)}
+
+The remark:
+{json.dumps({k: v for k, v in remarks.items() if v}, ensure_ascii=False)}
+
+Earlier questions about it:
+{earlier}
+
+The new question of the learner:
+{json.dumps(text, ensure_ascii=False)}
+
+Answer in {language}, clearly and briefly: up to five sentences, with one or two short Greek examples with translation if they help.
+The remark may be wrong: if it is, say so honestly. If the question is not about Greek, say that you help only with Greek.
+Plain text without Markdown.
+
+Format as a valid JSON object:
+{{"answer": "..."}}
+
+Respond ONLY with the JSON object, no additional text.""")
+        answer = get_text(data, 'answer')
+        if not answer:
+            raise TalkError('No answer from the teacher, please try again')
+        self._check_same(talk)
+        questions.append({'question': text, 'answer': answer})
         return self._save(talk)
 
     async def recognize(self, recording: bytes) -> str:

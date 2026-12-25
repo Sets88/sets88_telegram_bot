@@ -8,6 +8,7 @@ from telebot import types
 import os
 
 import config
+from typing import Any
 from telebot_nav import TeleBotNav
 from logger import logger
 from lib.greek_learning import GreekLearningManager, ExerciseDirection
@@ -922,28 +923,29 @@ class GreekWebApp:
             return web.json_response({'error': 'Unauthorized'}, status=401)
 
         talk = Talk(user['id'])
-        # An action, its parameter and the type of it
-        actions = {
-            'start': (talk.start, 'topic', str),
-            'say': (talk.say, 'text', str),
-            'undo': (talk.undo, None, None),
-            'finish': (talk.finish, None, None),
-            'add-word': (talk.add_word, 'number', int),
-            'close': (talk.close, None, None),
+        # An action, its parameters and their types
+        actions: dict[str, tuple[Any, dict[str, type]]] = {
+            'start': (talk.start, {'topic': str}),
+            'say': (talk.say, {'text': str}),
+            'ask': (talk.ask_about, {'message_id': str, 'text': str}),
+            'undo': (talk.undo, {}),
+            'finish': (talk.finish, {}),
+            'add-word': (talk.add_word, {'number': int}),
+            'close': (talk.close, {}),
         }
         if request.match_info['action'] not in actions:
             return web.json_response({'error': 'Unknown action'}, status=404)
-        action, param, param_type = actions[request.match_info['action']]
+        action, params = actions[request.match_info['action']]
 
         args = []
-        if param:
+        if params:
             try:
                 data = await request.json()
             except ValueError:
                 data = None
-            if not isinstance(data, dict) or type(data.get(param)) is not param_type:
+            if not isinstance(data, dict) or any(type(data.get(x)) is not param_type for x, param_type in params.items()):
                 return web.json_response({'error': 'Invalid params'}, status=400)
-            args.append(data[param])
+            args = [data[x] for x in params]
 
         try:
             return web.json_response(await action(*args))

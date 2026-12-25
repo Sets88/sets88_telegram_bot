@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Live call</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <link rel="stylesheet" href="style.css?a=1">
+</head>
+<body>
+    <main>
+        <div id="orb" aria-hidden="true"></div>
+        <p id="status" role="status">Press the button to start</p>
+        <p id="timer"></p>
+        <div id="options">
+            <select id="model" aria-label="Model"></select>
+            <select id="voice" aria-label="Voice"></select>
+        </div>
+        <div id="captions"></div>
+    </main>
+    <footer>
+        <label id="photo" hidden>Photo<input type="file" accept="image/*"></label>
+        <button id="mute" type="button" aria-pressed="false" hidden>Mute</button>
+        <button id="call" type="button">Call</button>
+    </footer>
+    <script src="call.js?a=1"></script>
+</body>
+</html>

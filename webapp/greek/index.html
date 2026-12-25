@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>Greek</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <link rel="stylesheet" href="style.css?a=19">
+    <link rel="stylesheet" href="style.css?a=20">
 </head>
 <body>
     <!-- Icons: <svg class="icon"><use href="#i-name"/></svg> -->
@@ -26,6 +26,7 @@
         <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 6.500h16M4 12h6M4 17.500h9"/><rect x="12.500" y="9.500" width="7.500" height="5" rx="1.500"/></symbol>
         <symbol id="i-pairs" viewBox="0 0 24 24"><rect x="3.500" y="5" width="6.500" height="5" rx="1.500"/><rect x="14" y="14" width="6.500" height="5" rx="1.500"/><path d="M10 7.500h3.500a3.500 3.500 0 0 1 3.500 3.500v3"/></symbol>
         <symbol id="i-cards" viewBox="0 0 24 24"><rect x="4" y="8" width="12" height="12" rx="2.500"/><path d="M8 4.500h9.500a2.500 2.500 0 0 1 2.500 2.500V16"/></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.500" y="8.500" width="11" height="11.500" rx="2.500"/><path d="M15.500 5.500a2 2 0 0 0-2-2h-7a2.500 2.500 0 0 0-2.500 2.500v7.500a2 2 0 0 0 2 2"/></symbol>
         <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.500" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
         <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19.500v-15M5.500 11L12 4.500l6.500 6.500"/></symbol>
         <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.500 6l6 6-6 6"/></symbol>
@@ -475,6 +476,7 @@
                     <div class="word-head-greek">
                         <span id="word-details-greek" class="greek" lang="el"></span>
                         <button id="word-details-speak" class="icon-btn" aria-label="Pronounce"><svg class="icon"><use href="#i-sound"/></svg></button>
+                        <button id="word-details-copy" class="icon-btn" aria-label="Copy"><svg class="icon"><use href="#i-copy"/></svg></button>
                     </div>
                     <div id="word-details-russian"></div>
                     <div id="word-details-meta" class="muted"></div>
@@ -511,10 +513,27 @@
         </div>
     </div>
 
+    <!-- Questions about a correction in a conversation -->
+    <div id="talk-ask-modal" class="modal hidden">
+        <div class="sheet sheet-tall">
+            <header class="sheet-head">
+                <h2>Ask about the correction</h2>
+                <button class="icon-btn" data-close aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
+            </header>
+            <div class="sheet-body" id="talk-ask-content"></div>
+            <footer class="sheet-foot">
+                <form id="talk-ask-form">
+                    <textarea id="talk-ask-input" class="input" rows="1" placeholder="Your question" aria-label="Your question"></textarea>
+                    <button id="talk-ask-send" class="talk-round" aria-label="Send"><svg class="icon"><use href="#i-send"/></svg></button>
+                </form>
+            </footer>
+        </div>
+    </div>
+
     <div id="toast" class="toast hidden" role="status"></div>
 
-    <script src="app.js?a=19"></script>
+    <script src="app.js?a=20"></script>
     <script src="dungeon.js?a=1"></script>
-    <script src="talk.js?a=2"></script>
+    <script src="talk.js?a=3"></script>
 </body>
 </html>

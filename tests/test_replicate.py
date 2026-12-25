@@ -520,7 +520,7 @@ def test_audio_is_refused_without_music_models(run, router, monkeypatch):  # noq
     message = make(audio=AUDIO)
     asyncio.run(LLMRouter.chat_message_handler(router.nav, message))
     assert not requests and not conversation.messages
-    assert 'not available to you' in router.nav.bot.sent[0][1][1]
+    assert 'can not listen' in router.nav.bot.sent[0][1][1]
 
 
 def test_menu_cover(run):

@@ -12,6 +12,7 @@
     "REPLICATE_API_KEY": "",
     "YT_DL_DIR": "/var/data/uploads",
     "YT_DL_URL": "https://somehost.com/uploads",
+    "LIVE_CALL_MAX_MINUTES": 15,
     "MCP_FETCH_URL": "http://mcp_fetch_node:8080/sse",
     "WEBAPP_PORT": 8180,
     "WEBAPP_BASE_URL": "https://somehost.com",
@@ -23,6 +24,7 @@
             "can_use_ollama_llm_models": true,
             "can_use_replicate_models": true,
             "can_use_memory_tool": true,
+            "can_use_live_calls": true,
             "exclude_replicate_models": []
         },
         "default": {
@@ -31,6 +33,7 @@
             "can_use_ollama_llm_models": false,
             "can_use_replicate_models": false,
             "can_use_memory_tool": false,
+            "can_use_live_calls": false,
             "exclude_replicate_models": ["veo-3.1", "veo-3.1-fast", "seedance-2.6-flash", "gemini-omni-1.2-flash", "elevenlabs-music"]
         }
     }

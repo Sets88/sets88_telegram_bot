@@ -30,6 +30,7 @@ class MessageRole(Enum):
 class MessageType(Enum):
     TEXT = "text"
     IMAGE = "image"
+    AUDIO = "audio"
     TOOL_USE = "tool_use"
     TOOL_RESULT = "tool_result"
 
@@ -42,6 +43,7 @@ class LLMModel:
     thinking: bool = True
     tool_calling: bool = True
     vision: bool = True
+    audio: bool = False  # listens to recordings itself, only OpenAI and OpenRouter providers support it
 
 
 @dataclass

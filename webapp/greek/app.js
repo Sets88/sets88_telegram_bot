@@ -1067,6 +1067,9 @@ function renderWordDetailsHead({ greek, russian, word_type, note }) {
     const speak = document.getElementById('word-details-speak');
     speak.classList.toggle('hidden', !greek);
     speak.onclick = () => playSpeech(greek, 'greek', speak);
+    const copy = document.getElementById('word-details-copy');
+    copy.classList.toggle('hidden', !greek);
+    copy.onclick = () => copyText(greek);
 }
 
 function renderAddWordAction(greek) {
@@ -1119,7 +1122,10 @@ function renderWordForms(forms) {
             <div class="form-row">
                 <div class="form-label">${escapeHtml(label)}</div>
                 <div class="form-value"><span class="greek" lang="el">${escapeHtml(form.greek)}</span><small>${escapeHtml(form.russian)}</small></div>
-                ${speakButton(form.greek, 'greek')}
+                <div class="form-actions">
+                    ${speakButton(form.greek, 'greek')}
+                    <button class="icon-btn" onclick="copyText(${jsArg(form.greek)})" aria-label="Copy">${icon('copy')}</button>
+                </div>
             </div>
         `;
     }).join('') || '<p class="muted">No forms found for this word</p>';
@@ -2102,6 +2108,27 @@ function icon(name) {
 
 function speakButton(text, language) {
     return `<button class="icon-btn" onclick="event.stopPropagation(); playSpeech(${jsArg(text)}, '${language}', this)" aria-label="Pronounce">${icon('sound')}</button>`;
+}
+
+async function copyText(text) {
+    let isCopied = false;
+    try {
+        await navigator.clipboard.writeText(text);
+        isCopied = true;
+    } catch (error) {
+        // Some webviews have no access to the clipboard API
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.readOnly = true;
+        area.style.cssText = 'position: fixed; top: 0; opacity: 0';
+        document.body.append(area);
+        area.select();
+        area.setSelectionRange(0, text.length);
+        isCopied = document.execCommand('copy');
+        area.remove();
+    }
+    if (isCopied) notify(`Copied: ${text}`);
+    else notify('Couldn’t copy the word', { isError: true });
 }
 
 function emptyState(iconName, title, text) {

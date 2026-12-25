@@ -1,5 +1,6 @@
 """Audio files sent by the user as an input of media models"""
 import asyncio
+import base64
 import subprocess
 from io import BytesIO
 from tempfile import NamedTemporaryFile
@@ -10,6 +11,9 @@ from logger import logger
 
 
 MAX_TELEGRAM_FILE = 20 * 1024 * 1024  # bots can not download more
+# Recordings for LLM have a constant bitrate, so their size limits the duration too: OpenAI accepts up to 20 minutes
+LLM_AUDIO_BITRATE = 64000
+MAX_LLM_AUDIO_SIZE = 20 * 60 * LLM_AUDIO_BITRATE // 8
 
 
 class AudioError(Exception):
@@ -26,15 +30,27 @@ def get_audio_format(data: bytes) -> str | None:
     return None
 
 
-def convert_to_mp3(data: bytes) -> bytes:
+def convert_to_mp3(data: bytes, options: tuple[str, ...] = ('-b:a', '192k')) -> bytes:
     # The index of mp4 may be at its end, so ffmpeg can't read it from a pipe
     with NamedTemporaryFile() as file:
         file.write(data)
         file.flush()
         return subprocess.run(
-            ['ffmpeg', '-v', 'error', '-i', file.name, '-vn', '-b:a', '192k', '-f', 'mp3', 'pipe:1'],
+            ['ffmpeg', '-v', 'error', '-i', file.name, '-vn', *options, '-f', 'mp3', 'pipe:1'],
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=120
         ).stdout
+
+
+async def make_llm_audio(data: bytes) -> str | None:
+    """Compact copy of the recording as a data URL, None if it is too long for LLM"""
+    try:
+        mp3 = await asyncio.to_thread(convert_to_mp3, data, ('-ac', '1', '-b:a', str(LLM_AUDIO_BITRATE)))
+    except Exception as exc:
+        logger.warning(f'Failed to convert audio: {type(exc).__name__}')
+        raise AudioError('Could not read the audio file, try to send it as mp3') from exc
+    if len(mp3) > MAX_LLM_AUDIO_SIZE:
+        return None
+    return 'data:audio/mpeg;base64,' + base64.b64encode(mp3).decode()
 
 
 def make_audio_file(data: bytes) -> BytesIO:

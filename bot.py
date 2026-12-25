@@ -9,6 +9,7 @@ from telebot import types
 from telebot_nav import TeleBotNav
 from config import TELEGRAM_TOKEN
 
+from lib.live_call import is_call_available
 from lib.permissions import is_replicate_available
 from lib.state_storage import SharedStateStorage
 from lib.user_helpers import get_user_display_name
@@ -19,6 +20,7 @@ import replicate_module
 import youtube_dl_module
 import tools_module
 import greek_learning_module
+import live_call_module
 import webapp_server
 import webapp_apps_module
 from lib.webapp_auth import is_user_allowed, is_valid_app_id
@@ -86,6 +88,7 @@ async def start(botnav: TeleBotNav, message: Message) -> None:
             '🧠 OpenAI': openai_module.start_openai if config.OPENAI_API_KEY else None,
             '🧠 LLM': llm_module.LLMRouter.run if config.OPENAI_API_KEY or config.ANTHROPIC_API_KEY else None,
             '🇬🇷 Greek Learning': greek_learning_module.start_greek if config.GREEK_LEARNING_WEBAPP_URL else None,
+            '📞 Live call': live_call_module.start_call if is_call_available(user_id) else None,
             '💻 Replicate': replicate_module.start_replicate if is_replicate_available(user_id) else None,
             '📱 My Web Apps': webapp_apps_module.start_my_apps if config.WEBAPP_BASE_URL else None,
             '📼 Youtube-DL': youtube_dl_module.start_youtube_dl,

@@ -1,6 +1,6 @@
 """
 Shared aiohttp web server for all web applications.
-Serves Greek learning app (/greek/) and user-generated apps (/apps/).
+Serves Greek learning app (/greek/), live calls (/call/) and user-generated apps (/apps/).
 """
 import os
 import re
@@ -349,9 +349,11 @@ async def start_server(botnav) -> None:
     """Start the shared web server, registering all sub-apps."""
     try:
         from greek_learning_module import GreekWebApp
+        from live_call_module import LiveCallWebApp
 
         server = get_server(botnav)
         GreekWebApp(botnav, server.app)
+        LiveCallWebApp(server.app)
 
         runner = web.AppRunner(server.app)
         await runner.setup()

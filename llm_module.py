@@ -15,7 +15,7 @@ import config
 from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType, LLMModel
 from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
-from lib.audio import AudioError, get_audio, get_audio_title, load_audio
+from lib.audio import AudioError, get_audio, get_audio_title, load_audio, make_llm_audio
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
 from lib.reply_context import get_replied_photo_id, get_replied_source, get_reply_context
 from lib.speech import OPENAI_STT_MODEL, recognize_speech
@@ -45,7 +45,7 @@ from lib.user_helpers import get_user_display_name
 AVAILABLE_LLM_MODELS = {
     'gpt-6-luna': LLMModel(AIProvider.OPENAI, 'gpt-6-luna'),
     'gpt-6.2-sol': LLMModel(AIProvider.OPENAI, 'gpt-6.2-sol'),
-    'gpt-6.3-astra': LLMModel(AIProvider.OPENAI, 'gpt-6.3-astra'),
+    'gpt-6.3-astra': LLMModel(AIProvider.OPENAI, 'gpt-6.3-astra', audio=True),
     'claude-haiku-5-5': LLMModel(AIProvider.ANTHROPIC, 'claude-haiku-5-5'),
     'claude-sonnet-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-sonnet-5-6'),
     'claude-opus-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-opus-5-6'),
@@ -57,11 +57,11 @@ AVAILABLE_LLM_MODELS = {
     'anthropic/claude-haiku': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-haiku-latest', 'or/claude-haiku'),
     'anthropic/claude-sonnet': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-sonnet-latest', 'or/claude-sonnet'),
     'anthropic/claude-opus': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-opus-latest', 'or/claude-opus'),
-    '~openai/gpt-astra-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-astra-latest', 'or/gpt-astra'),
+    '~openai/gpt-astra-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-astra-latest', 'or/gpt-astra', audio=True),
     '~openai/gpt-sol-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-sol-latest', 'or/gpt-sol'),
     '~openai/gpt-luna-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-luna-latest', 'or/gpt-luna'),
-    'google/gemini-3.1-pro-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3.1-pro-preview', 'or/gemini-3.1-pro-preview'),
-    'google/gemini-3-flash-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3-flash-preview', 'or/gemini-3-flash-preview'),
+    'google/gemini-3.1-pro-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3.1-pro-preview', 'or/gemini-3.1-pro-preview', audio=True),
+    'google/gemini-3-flash-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3-flash-preview', 'or/gemini-3-flash-preview', audio=True),
     '~x-ai/grok-latest': LLMModel(AIProvider.OPENROUTER, '~x-ai/grok-latest', 'or/grok'),
     '~deepseek/deepseek-pro-latest': LLMModel(AIProvider.OPENROUTER, '~deepseek/deepseek-pro-latest', 'or/deepseek-pro'),
     'deepseek/deepseek-r1-0528:free': LLMModel(AIProvider.OPENROUTER, 'deepseek/deepseek-r1-0528:free', 'or/deepseek-r1-0528-free', tool_calling=False)
@@ -125,6 +125,8 @@ def get_model_title(model: LLMModel) -> str:
         title += "🔧"
     if model.vision:
         title += "👁️"
+    if model.audio:
+        title += "👂"
     return title
 
 
@@ -694,10 +696,16 @@ class LLMRouter:
     @classmethod
     async def attach_audio(
         cls, botnav: TeleBotNav, message: Message, conversation: ConversationManager, media: Any, title: str
-    ) -> str:
-        """The model can not listen to it, but can pass its id to media models"""
+    ) -> tuple[str, str | None]:
+        """Note about the audio with its id for media models, and the recording itself if the model can listen to it"""
         data = await botnav.await_coro_sending_action(message.chat.id, load_audio(botnav.bot, media), 'typing')
-        return f'[{title} "{get_audio_title(media)}", audio_id: {conversation.cache_data(data)}]'
+        recording = None
+        note = ''
+        if conversation.config.model.audio:
+            recording = await botnav.await_coro_sending_action(message.chat.id, make_llm_audio(data), 'typing')
+            if not recording:
+                note = ' [It is too long, so you can not hear it]'
+        return f'[{title} "{get_audio_title(media)}", audio_id: {conversation.cache_data(data)}]{note}', recording
 
     @classmethod
     async def get_replied_image(cls, botnav: TeleBotNav, message: Message) -> bytes | None:
@@ -720,24 +728,41 @@ class LLMRouter:
 
         text = ''
         image = None
+        recordings: list[str] = []
         user_id = botnav.get_user(message).id
         conversation = get_or_create_conversation(botnav, message)
+        can_attach_audio = conversation.config.model.audio or accepts_audio(user_id)
 
         if audio:
-            if not accepts_audio(user_id):
+            if not can_attach_audio:
                 await botnav.bot.send_message(
-                    message.chat.id, 'Audio files are used only by music and speech recognition models, and they are not available to you'
+                    message.chat.id, 'This model can not listen to audio, choose the one with 👂 in the options'
                 )
                 return
             try:
-                text = await cls.attach_audio(botnav, message, conversation, audio, 'The user attached audio')
+                text, recording = await cls.attach_audio(botnav, message, conversation, audio, 'The user attached audio')
             except AudioError as exc:
                 await botnav.bot.send_message(message.chat.id, str(exc))
                 return
+            if recording:
+                recordings.append(recording)
             if message.caption:
                 text += f'\n\n{message.caption}'
 
-        if message.content_type == 'voice':
+        if message.content_type == 'voice' and conversation.config.model.audio:
+            try:
+                note, recording = await cls.attach_audio(
+                    botnav, message, conversation, message.voice, 'The user speaks to you in the recording, answer them:'
+                )
+            except AudioError as exc:
+                await botnav.bot.send_message(message.chat.id, str(exc))
+                return
+            if recording:
+                text = note
+                recordings.append(recording)
+
+        # Too long recordings are recognized even if the model can listen
+        if message.content_type == 'voice' and not recordings:
             result = await botnav.await_coro_sending_action(
                 message.chat.id,
                 SpeechHelper.extract_text_from_voice(botnav, message),
@@ -770,11 +795,13 @@ class LLMRouter:
             if replied_image:
                 images.insert(0, replied_image)
             replied_audio = get_audio(get_replied_source(message))
-            if replied_audio and accepts_audio(user_id):
+            if replied_audio and can_attach_audio:
                 try:
-                    note = await cls.attach_audio(
+                    note, recording = await cls.attach_audio(
                         botnav, message, conversation, replied_audio, 'Audio of the replied message'
                     )
+                    if recording:
+                        recordings.insert(0, recording)
                 except AudioError as exc:
                     note = f'[Audio of the replied message is not available: {exc}]'
                 text = f'{note}\n{text}'
@@ -787,6 +814,13 @@ class LLMRouter:
                 conversation.add_message(
                     role=MessageRole.USER,
                     content=text
+                )
+
+            for recording in recordings:
+                conversation.add_message(
+                    role=MessageRole.USER,
+                    content=recording,
+                    content_type=MessageType.AUDIO
                 )
 
             for image in images:

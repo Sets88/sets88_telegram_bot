@@ -11,6 +11,7 @@ from typing import Any, AsyncGenerator
 
 from lib.agent_loop import run_agent_loop
 from lib.agents import AgentTool
+from lib.audio import MAX_LLM_AUDIO_SIZE
 from lib.llm.anthropic_provider import AnthropicConverter, ClaudeInstance, claude_instance
 from lib.llm.base import RequestDataConverter
 from lib.llm.ollama_provider import OllamaConverter, OllamaInstance, ollama_instance
@@ -23,6 +24,11 @@ from logger import logger
 
 
 MAX_CACHED_IMAGES = 20
+QUESTION_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.AUDIO)
+AUDIO_IS_NOT_HEARD = (
+    '[You can not hear the recording sent here. If its content is needed, recognize it by audio_id with a tool '
+    'or ask the user, do not guess]'
+)
 
 
 class ConversationManager:
@@ -170,7 +176,7 @@ class ConversationManager:
 
         # Only a new question starts from scratch: a photo and its caption are two messages of one question,
         # and calls of the tools are parts of one answer
-        is_question = role == MessageRole.USER and content_type in (MessageType.TEXT, MessageType.IMAGE)
+        is_question = role == MessageRole.USER and content_type in QUESTION_TYPES
         if self.config.one_off is True and is_question and not self.has_unanswered_question():
             self.messages.clear()
 
@@ -206,17 +212,33 @@ class ConversationManager:
         if not self.messages:
             return False
         last = self.messages[-1]
-        return last.role == MessageRole.USER and last.content_type in (MessageType.TEXT, MessageType.IMAGE)
+        return last.role == MessageRole.USER and last.content_type in QUESTION_TYPES
 
     def get_valid_messages(self) -> list[UniversalMessage]:
-        """Messages without tool calls which lost their pair, providers reject such conversations"""
+        """Messages which the current model accepts: without tool calls which lost their pair and extra recordings"""
         calls = {x.tool_call_id for x in self.messages if x.content_type == MessageType.TOOL_USE}
         results = {x.tool_call_id for x in self.messages if x.content_type == MessageType.TOOL_RESULT}
         paired = calls & results
         return [
-            x for x in self.messages
+            x for x in self._replace_unheard_audio()
             if x.content_type not in (MessageType.TOOL_USE, MessageType.TOOL_RESULT) or x.tool_call_id in paired
         ]
+
+    def _replace_unheard_audio(self) -> list[UniversalMessage]:
+        """The model may have been switched to a deaf one, others limit the total duration, so the newest are kept"""
+        available = MAX_LLM_AUDIO_SIZE if self.config.model and self.config.model.audio else 0
+        messages: list[UniversalMessage] = []
+        for message in reversed(self.messages):
+            if message.content_type == MessageType.AUDIO:
+                size = len(message.content) * 3 // 4  # base64
+                # An older recording must not be heard instead of a newer one which doesn't fit
+                if size <= available:
+                    available -= size
+                else:
+                    available = 0
+                    message = replace(message, content=AUDIO_IS_NOT_HEARD, content_type=MessageType.TEXT)
+            messages.append(message)
+        return messages[::-1]
 
     def get_tool(self, tool_name: str) -> AgentTool | None:
         for tool in self.config.tools or []:

@@ -135,6 +135,48 @@ def test_voice(llm, monkeypatch):
     asyncio.run(run())
 
 
+def test_questions(llm, monkeypatch):
+    async def run():
+        monkeypatch.setattr(greek_talk, 'MAX_QUESTIONS', 2)
+        llm.answers = [LINE, {**LINE, 'correction': 'Θέλω έναν καφέ', 'note': 'Мужской род'}, LINE]
+        await Talk(1).start('cafe')
+        await Talk(1).say('Θέλω ένα καφέ')
+        messages = (await Talk(1).say('Ναι'))['talk']['messages']
+        wrong, correct = messages[1]['id'], messages[3]['id']
+        for message_id, text in ((wrong, ' '), (wrong, 'x' * 501), (correct, 'Почему?'), (messages[0]['id'], 'x'), ('x', 'x')):
+            with pytest.raises(TalkError):
+                await Talk(1).ask_about(message_id, text)
+        assert len(llm.prompts) == 3
+
+        llm.answers = [{'answer': ' '}, {'answer': 'Потому что ο καφές'}]
+        with pytest.raises(TalkError, match='try again'):
+            await Talk(1).ask_about(wrong, 'Почему?')
+        message = (await Talk(1).ask_about(wrong, 'Почему?'))['talk']['messages'][1]
+        assert message['questions'] == [{'question': 'Почему?', 'answer': 'Потому что ο καφές'}]
+        assert 'Мужской род' in llm.prompts[-1] and 'Θέλω έναν καφέ' in llm.prompts[-1]
+
+        llm.answers = [{'summary': 's', 'words': []}, {'answer': 'Да'}]
+        await Talk(1).finish()
+        assert 'Почему?' not in llm.prompts[-1]
+        message = (await Talk(1).ask_about(wrong, 'Всегда?'))['talk']['messages'][1]  # in the review too
+        assert len(message['questions']) == 2 and 'Teacher: Потому что ο καφές' in llm.prompts[-1]
+        with pytest.raises(TalkError, match='too many'):
+            await Talk(1).ask_about(wrong, 'x')
+    asyncio.run(run())
+
+
+def test_talk_is_closed_while_question_is_answered(llm):
+    async def run():
+        llm.answers = [LINE, {**LINE, 'correction': 'Θέλω έναν καφέ'}, {'answer': 'x'}]
+        await Talk(1).start('cafe')
+        message = (await Talk(1).say('Θέλω ένα καφέ'))['talk']['messages'][1]
+        llm.before = Talk(1).close
+        with pytest.raises(TalkError, match='changed'):
+            await Talk(1).ask_about(message['id'], 'Почему?')
+        assert (await Talk(1).get_state())['talk'] is None
+    asyncio.run(run())
+
+
 def test_answer_is_taken_back_while_llm_thinks(llm):
     async def run():
         llm.answers = [LINE] * 4
@@ -242,6 +284,9 @@ def test_api(llm, monkeypatch):
             llm.answers = [{**LINE, 'heard': 'Ναι'}]
             assert len((await post('say-audio', 200, data=WEBM))['talk']['messages']) == 5
             assert len((await post('undo', 200))['talk']['messages']) == 3
+            for data in ({'text': 'x'}, {'message_id': 1, 'text': 'x'}):
+                await post('ask', 400, json=data)
+            await post('ask', 409, json={'message_id': 'x', 'text': 'x'})
             await post('add-word', 409, json={'number': 0})
             assert (await post('close', 200))['talk'] is None
     asyncio.run(run())

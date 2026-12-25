@@ -2,9 +2,10 @@
 
 let talkData = null;       // The last state from the server
 let talkSession = 0;       // Changes with the language, answers for the old one are ignored
-let talkPending = null;    // An answer on its way: { text } or { isVoice }, {} when there is nothing to show
+let talkPending = null;    // An answer on its way: { text }, { isVoice } or { question }, {} when there is nothing to show
 let talkUnsent = null;     // A recording which didn't reach the partner: { talkId, blob }
 let talkShown = new Set(); // Lines whose hidden text or translation is opened: "text:id", "translation:id"
+let talkAskId = null;      // The line whose correction is discussed in the sheet
 let talkRecording = null;  // { recorder, stream, chunks, timer, startedAt, isCancelled }
 
 const TALK_ART = {
@@ -14,6 +15,8 @@ const TALK_ART = {
 const TALK_MAX_RECORDING = 60;  // Seconds
 const TALK_STORAGE_KEY = 'greek_talk';
 const TALK_SILENCE = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQQAAAAAAAAA';
+
+const TALK_TYPING = '<div class="bubble talk-typing" role="status" aria-label="Please wait"><i></i><i></i><i></i></div>';
 
 const talkOptions = { sound: true, hideText: false, directVoice: false };
 try {
@@ -48,8 +51,9 @@ async function loadTalk() {
 async function playTalk(action, params = {}, pending = {}) {
     if (talkPending) return null;
     const session = talkSession;
+    const isScrolling = !pending.question;  // Questions are asked in a sheet, the talk behind it stays in place
     talkPending = pending;
-    renderTalk();
+    renderTalk(isScrolling);
     try {
         const data = await apiRequest(`talk/${action}`, params instanceof Blob
             ? { method: 'POST', body: params, headers: { 'Content-Type': params.type || 'application/octet-stream' } }
@@ -65,7 +69,7 @@ async function playTalk(action, params = {}, pending = {}) {
         return false;
     } finally {
         talkPending = null;
-        renderTalk();
+        renderTalk(isScrolling);
     }
 }
 
@@ -83,7 +87,7 @@ function exitTalk() {
 
 // ========== Rendering ==========
 
-function renderTalk() {
+function renderTalk(isScrolling = true) {
     if (!isScreenActive('talk-screen') || !talkData) return;
     const { talk } = talkData;
     const isTalking = talk?.phase === 'talk';
@@ -92,9 +96,10 @@ function renderTalk() {
     document.getElementById('talk-finish').disabled = Boolean(talkPending);
     document.getElementById('talk-composer').classList.toggle('hidden', !isTalking);
     renderTalkComposer();
+    renderTalkQuestions();
 
     if (!talk) renderTalkLobby();
-    else if (isTalking) renderTalkMessages();
+    else if (isTalking) renderTalkMessages(isScrolling);
     else renderTalkReview();
 }
 
@@ -134,21 +139,37 @@ function renderTalkWords(text) {
     }).join(' ');
 }
 
-function renderTalkLine(line, canSayAgain) {
-    if (line.role === 'user') {
-        const { correction } = line;
-        return `
-            <div class="bubble bubble-user" lang="el">${escapeHtml(line.greek)}</div>
+function renderTalkAskButton(line) {
+    const count = line.questions?.length;
+    return `<button class="link-btn" data-ask="${line.id}">${count ? `Questions · ${count}` : 'Ask about it'}</button>`;
+}
+
+function renderTalkRemarks({ correction, pronunciation }) {
+    return `
             ${correction ? `
                 <div class="talk-correction">
                     <div class="greek" lang="el">${escapeHtml(correction.greek)}</div>
                     ${correction.note ? `<div>${escapeHtml(correction.note)}</div>` : ''}
                 </div>
             ` : ''}
-            ${line.pronunciation ? `
-                <div class="talk-correction talk-pronunciation"><b>${icon('mic')}Pronunciation</b><div>${escapeHtml(line.pronunciation)}</div></div>
+            ${pronunciation ? `
+                <div class="talk-correction talk-pronunciation"><b>${icon('mic')}Pronunciation</b><div>${escapeHtml(pronunciation)}</div></div>
             ` : ''}
-            ${canSayAgain ? '<button class="link-btn talk-again" data-again>Say again</button>' : ''}
+    `;
+}
+
+function renderTalkLine(line, canSayAgain) {
+    if (line.role === 'user') {
+        const canAsk = line.correction || line.pronunciation;
+        return `
+            <div class="bubble bubble-user" lang="el">${escapeHtml(line.greek)}</div>
+            ${renderTalkRemarks(line)}
+            ${canAsk || canSayAgain ? `
+                <div class="talk-again">
+                    ${canAsk ? renderTalkAskButton(line) : ''}
+                    ${canSayAgain ? '<button class="link-btn" data-again>Say again</button>' : ''}
+                </div>
+            ` : ''}
         `;
     }
     const isHidden = talkOptions.hideText && !talkShown.has(`text:${line.id}`);
@@ -181,7 +202,7 @@ function renderTalkMessages(isScrolling = true) {
                     <button class="link-btn" data-discard>Delete</button>
                 </div>
             ` : ''}
-            ${talkPending ? '<div class="bubble talk-typing" role="status" aria-label="Please wait"><i></i><i></i><i></i></div>' : ''}
+            ${talkPending && !talkPending.question ? TALK_TYPING : ''}
         </div>
         ${messages.length === 1 && !talkPending ? `<p class="hint">Tap a word to see what it means. If you are stuck, write in ${escapeHtml(getLanguageName())}: you’ll see how to say it in Greek.</p>` : ''}
     `);
@@ -200,14 +221,15 @@ function renderTalkReview() {
             </div>
             ${mistakes.length ? `
                 <h2 class="talk-heading">Corrections</h2>
-                <div class="rows">${mistakes.map(({ greek, correction }) => `
+                <div class="rows">${mistakes.map(line => `
                     <div class="row">
                         <div class="row-main">
-                            <div class="talk-wrong" lang="el">${escapeHtml(greek)}</div>
-                            <div class="row-greek" lang="el">${escapeHtml(correction.greek)}</div>
-                            ${correction.note ? `<div class="row-meta">${escapeHtml(correction.note)}</div>` : ''}
+                            <div class="talk-wrong" lang="el">${escapeHtml(line.greek)}</div>
+                            <div class="row-greek" lang="el">${escapeHtml(line.correction.greek)}</div>
+                            ${line.correction.note ? `<div class="row-meta">${escapeHtml(line.correction.note)}</div>` : ''}
+                            <div class="talk-row-ask">${renderTalkAskButton(line)}</div>
                         </div>
-                        ${speakButton(correction.greek, 'greek')}
+                        ${speakButton(line.correction.greek, 'greek')}
                     </div>
                 `).join('')}</div>
             ` : ''}
@@ -247,6 +269,56 @@ function renderTalkComposer() {
     input.maxLength = talkData?.max_text || 500;
     input.style.height = 'auto';
     input.style.height = `${Math.min(input.scrollHeight + 2, 130)}px`;
+}
+
+// ========== Questions about corrections ==========
+
+function openTalkQuestions(lineId) {
+    if (talkRecording) return;  // The sheet would cover the microphone
+    if (talkAskId !== lineId) document.getElementById('talk-ask-input').value = '';
+    talkAskId = lineId;
+    openModal('talk-ask-modal');
+    renderTalkQuestions();
+}
+
+function renderTalkQuestions() {
+    const line = talkData?.talk?.messages.find(x => x.id === talkAskId);
+    if (!line) return;
+    const content = document.getElementById('talk-ask-content');
+    const { question } = talkPending || {};
+    content.innerHTML = `
+        <div class="talk-messages">
+            <div class="bubble bubble-user" lang="el">${escapeHtml(line.greek)}</div>
+            ${renderTalkRemarks(line)}
+            ${(line.questions || []).map(x => `
+                <div class="bubble bubble-user talk-question">${escapeHtml(x.question)}</div>
+                <div class="bubble talk-reply">${escapeHtml(x.answer)}</div>
+            `).join('')}
+            ${question ? `<div class="bubble bubble-user talk-question">${escapeHtml(question)}</div>${TALK_TYPING}` : ''}
+        </div>
+    `;
+    content.scrollTop = content.scrollHeight;
+    renderTalkAskForm();
+}
+
+function renderTalkAskForm() {
+    const input = document.getElementById('talk-ask-input');
+    document.getElementById('talk-ask-send').disabled = Boolean(talkPending) || !input.value.trim();
+    input.maxLength = talkData?.max_text || 500;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight + 2, 130)}px`;
+}
+
+async function sendTalkQuestion() {
+    const input = document.getElementById('talk-ask-input');
+    const text = input.value.trim();
+    const lineId = talkAskId;
+    if (!text || talkPending) return;
+    input.value = '';
+    const isDone = await playTalk('ask', { message_id: lineId, text }, { question: text });
+    // The question isn't lost when there is no answer
+    if (isDone === false && talkAskId === lineId && !input.value) input.value = text;
+    renderTalkAskForm();
 }
 
 // ========== Actions ==========
@@ -446,12 +518,13 @@ async function recognizeTalkAnswer(recording) {
 document.addEventListener('DOMContentLoaded', () => {
     const content = document.getElementById('talk-content');
     content.addEventListener('click', (e) => {
-        const target = e.target.closest('[data-topic], [data-play], [data-show], [data-word], [data-add], [data-again], [data-resend], [data-discard]');
+        const target = e.target.closest('[data-topic], [data-play], [data-show], [data-word], [data-add], [data-ask], [data-again], [data-resend], [data-discard]');
         if (!target || target.disabled) return;
-        const { topic, play, show, word, add } = target.dataset;
+        const { topic, play, show, word, add, ask } = target.dataset;
         if (topic) startTalk(topic);
         else if (play) playTalkLine(play);
         else if (word) showWordDetailsModalByText(word);
+        else if (ask) openTalkQuestions(ask);
         else if ('again' in target.dataset) sayTalkAgain();
         else if ('resend' in target.dataset) {
             unlockTalkPlayer();
@@ -485,5 +558,18 @@ document.addEventListener('DOMContentLoaded', () => {
             e.preventDefault();
             sendTalkAnswer();
         }
+    });
+
+    const askInput = document.getElementById('talk-ask-input');
+    askInput.addEventListener('input', renderTalkAskForm);
+    askInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            sendTalkQuestion();
+        }
+    });
+    document.getElementById('talk-ask-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        sendTalkQuestion();
     });
 });

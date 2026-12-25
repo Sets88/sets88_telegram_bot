@@ -16,6 +16,7 @@ sys.modules.setdefault('config', SimpleNamespace(
     OLLAMA_HOST='http://127.0.0.1:1',
     DEFAULT_LLM_MODEL='claude-haiku-5-5',
     MCP_FETCH_URL=None,
+    LIVE_CALL_MAX_MINUTES=15,
     WEBAPP_BASE_URL='http://localhost:8180',
 ))
 

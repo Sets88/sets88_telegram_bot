@@ -84,6 +84,8 @@ Use "English Translator" or "Greek" role for quality translations
 
 **10. Voice messages:**
 Send a voice message - bot will recognize speech and respond
+Models with 👂 hear your voice messages and audio files themselves, without recognition
+Press **📞 Live call** in the main menu to talk to a model like on the phone, if it is allowed to you
 Send an audio file and ask for its text, or ask to read a text aloud
 
 **11. Web app creation:**

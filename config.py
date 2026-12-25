@@ -33,6 +33,9 @@ USER_PERMISSIONS = configdata.get('USER_PERMISSIONS', {})
 
 MCP_FETCH_URL = configdata.get('MCP_FETCH_URL', None)
 
+# A live call costs about $0.05 per minute, OpenRouter ends it after 30 minutes anyway
+LIVE_CALL_MAX_MINUTES = configdata.get('LIVE_CALL_MAX_MINUTES', 15)
+
 # Web App server configuration
 WEBAPP_PORT = configdata.get('WEBAPP_PORT', 8180)
 GREEK_LEARNING_WEBAPP_URL = configdata.get('GREEK_LEARNING_WEBAPP_URL', f'http://localhost:{WEBAPP_PORT}/greek/')

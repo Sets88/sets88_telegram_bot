@@ -65,6 +65,12 @@ class OpenAIConverter(RequestDataConverter):
                         ]
                     }
 
+            elif msg.content_type == MessageType.AUDIO:
+                message = {
+                    "role": msg.role.value,
+                    "content": [{"type": "input_audio", "audio_url": msg.content}]
+                }
+
             elif msg.content_type == MessageType.TOOL_USE and model.tool_calling:
                 message = {
                     "type": "function_call",
