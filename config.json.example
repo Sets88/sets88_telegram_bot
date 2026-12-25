@@ -14,6 +14,7 @@
     "YT_DL_URL": "https://somehost.com/uploads",
     "LIVE_CALL_MAX_MINUTES": 15,
     "MCP_FETCH_URL": "http://mcp_fetch_node:8080/sse",
+    "INTERESTS_BASE_URL": "https://interests.example.com",
     "WEBAPP_PORT": 8180,
     "WEBAPP_BASE_URL": "https://somehost.com",
     "GREEK_LEARNING_WEBAPP_URL": "https://somehost.com/greek/",

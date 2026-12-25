@@ -25,6 +25,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'music_model': 'lyria-4',
     'tts_model': 'speech-2.8-turbo',  # also reads aloud in the Greek app
     'stt_model': 'whisper-1',  # recognizes voice messages
+    'interests_token': '',  # gives access to the account of the user in Interests
     'greek_level': 'A2',
     'greek_language': 'ru',  # Greek words are translated into it
 }

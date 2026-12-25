@@ -33,6 +33,9 @@ USER_PERMISSIONS = configdata.get('USER_PERMISSIONS', {})
 
 MCP_FETCH_URL = configdata.get('MCP_FETCH_URL', None)
 
+# The app with games, movies, books, links and notes, every user sets their own API token
+INTERESTS_BASE_URL = configdata.get('INTERESTS_BASE_URL', None)
+
 # A live call costs about $0.05-0.08 per minute, OpenRouter ends it after 30 minutes anyway
 LIVE_CALL_MAX_MINUTES = configdata.get('LIVE_CALL_MAX_MINUTES', 15)
 

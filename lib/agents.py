@@ -951,6 +951,9 @@ class SubAgentTool(AgentTool):
         active_tools = [tool for tool in self.agent_tools if tool.is_enabled(manager, params)]
         return active_tools
 
+    async def get_system_prompt(self, params: dict[str, Any]) -> str:
+        return SUBAGENT_PROMPT
+
     async def execute(
         self,
         conversation: 'ConversationManager',
@@ -966,7 +969,7 @@ class SubAgentTool(AgentTool):
         }
         sub_conversation = conversation.invoke_subagent()
         sub_conversation.set_config_param('tools', self.get_active_tools(conversation, params))
-        sub_conversation.set_config_param('system_prompt', SUBAGENT_PROMPT)
+        sub_conversation.set_config_param('system_prompt', await self.get_system_prompt(params))
         sub_conversation.add_message(MessageRole.USER, content=prompt)
 
         report = ''

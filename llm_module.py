@@ -17,6 +17,7 @@ from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType, L
 from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
 from lib.audio import AudioError, get_audio, get_audio_title, load_audio, make_llm_audio
+from lib.documents import Document, DocumentError, describe_text, get_document, load_document
 from lib.live_call import is_call_available
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
 from lib.reply_context import get_replied_photo_id, get_replied_source, get_reply_context
@@ -40,6 +41,8 @@ from replicate_module import (
     accepts_audio, choose_model, get_drawing_models, get_music_models, get_speech_models, get_transcription_models,
     get_video_models
 )
+from interests_module import show_interests
+from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, get_token as get_interests_token
 from live_call_module import start_call
 from telebot_nav import TeleBotNav
 from logger import logger
@@ -48,28 +51,28 @@ from lib.user_helpers import get_user_display_name
 
 
 AVAILABLE_LLM_MODELS = {
-    'gpt-6-luna': LLMModel(AIProvider.OPENAI, 'gpt-6-luna'),
-    'gpt-6.2-sol': LLMModel(AIProvider.OPENAI, 'gpt-6.2-sol'),
-    'gpt-6.3-astra': LLMModel(AIProvider.OPENAI, 'gpt-6.3-astra', audio=True),
-    'claude-haiku-5-5': LLMModel(AIProvider.ANTHROPIC, 'claude-haiku-5-5'),
-    'claude-sonnet-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-sonnet-5-6'),
-    'claude-opus-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-opus-5-6'),
+    'gpt-6-luna': LLMModel(AIProvider.OPENAI, 'gpt-6-luna', documents=True),
+    'gpt-6.2-sol': LLMModel(AIProvider.OPENAI, 'gpt-6.2-sol', documents=True),
+    'gpt-6.3-astra': LLMModel(AIProvider.OPENAI, 'gpt-6.3-astra', audio=True, documents=True),
+    'claude-haiku-5-5': LLMModel(AIProvider.ANTHROPIC, 'claude-haiku-5-5', documents=True),
+    'claude-sonnet-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-sonnet-5-6', documents=True),
+    'claude-opus-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-opus-5-6', documents=True),
     'gpt-oss:20b': LLMModel(AIProvider.OLLAMA, 'gpt-oss-20-128k', vision=False),
     'gemma4:26b': LLMModel(AIProvider.OLLAMA, 'gemma4:26b'),
     'qwen4': LLMModel(AIProvider.OLLAMA, 'qwen4'),
     'medgemma:27b': LLMModel(AIProvider.OLLAMA, 'medgemma:27b', thinking=False, tool_calling=False),
     'qwen3:4b-instruct': LLMModel(AIProvider.OLLAMA, 'qwen3:4b-instruct', thinking=False, vision=False),
-    'anthropic/claude-haiku': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-haiku-latest', 'or/claude-haiku'),
-    'anthropic/claude-sonnet': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-sonnet-latest', 'or/claude-sonnet'),
-    'anthropic/claude-opus': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-opus-latest', 'or/claude-opus'),
-    '~openai/gpt-astra-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-astra-latest', 'or/gpt-astra', audio=True),
-    '~openai/gpt-sol-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-sol-latest', 'or/gpt-sol'),
-    '~openai/gpt-luna-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-luna-latest', 'or/gpt-luna'),
-    'google/gemini-3.1-pro-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3.1-pro-preview', 'or/gemini-3.1-pro-preview', audio=True),
-    'google/gemini-3-flash-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3-flash-preview', 'or/gemini-3-flash-preview', audio=True),
-    '~x-ai/grok-latest': LLMModel(AIProvider.OPENROUTER, '~x-ai/grok-latest', 'or/grok'),
+    'anthropic/claude-haiku': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-haiku-latest', 'or/claude-haiku', documents=True),
+    'anthropic/claude-sonnet': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-sonnet-latest', 'or/claude-sonnet', documents=True),
+    'anthropic/claude-opus': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-opus-latest', 'or/claude-opus', documents=True),
+    '~openai/gpt-astra-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-astra-latest', 'or/gpt-astra', audio=True, documents=True),
+    '~openai/gpt-sol-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-sol-latest', 'or/gpt-sol', documents=True),
+    '~openai/gpt-luna-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-luna-latest', 'or/gpt-luna', documents=True),
+    'google/gemini-3.1-pro-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3.1-pro-preview', 'or/gemini-3.1-pro-preview', audio=True, documents=True),
+    'google/gemini-3-flash-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3-flash-preview', 'or/gemini-3-flash-preview', audio=True, documents=True),
+    '~x-ai/grok-latest': LLMModel(AIProvider.OPENROUTER, '~x-ai/grok-latest', 'or/grok', documents=True),
     '~deepseek/deepseek-pro-latest': LLMModel(AIProvider.OPENROUTER, '~deepseek/deepseek-pro-latest', 'or/deepseek-pro'),
-    'deepseek/deepseek-r1-0528:free': LLMModel(AIProvider.OPENROUTER, 'deepseek/deepseek-r1-0528:free', 'or/deepseek-r1-0528-free', tool_calling=False)
+    'particle-ai/particle-1:free': LLMModel(AIProvider.OPENROUTER, 'particle-ai/particle-1:free', 'or/particle-1-free')
 }
 
 CHAT_ROLES = get_chat_roles(AVAILABLE_LLM_MODELS, config.DEFAULT_LLM_MODEL)
@@ -77,7 +80,8 @@ CHAT_ROLES = get_chat_roles(AVAILABLE_LLM_MODELS, config.DEFAULT_LLM_MODEL)
 DEFAULT_TOOLS: list[Type[AgentTool]] = [
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool
+    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool,
+    SubAgentInterestsTool
 ]
 
 SPEECH_MODELS = [
@@ -136,6 +140,8 @@ def get_model_title(model: LLMModel) -> str:
         title += "👁️"
     if model.audio:
         title += "👂"
+    if model.documents:
+        title += "📄"
     return title
 
 
@@ -840,11 +846,11 @@ class LLMRouter:
 
     @classmethod
     async def show_help(cls, botnav: TeleBotNav, message: Message) -> None:
-        await botnav.bot.send_message(
-            message.chat.id,
-            HELP_CONTENT,
-            parse_mode='Markdown'
-        )
+        # It is longer than one message
+        settings = get_settings(botnav.get_user(message).id) | {'streaming': False, 'rich_messages': False}
+        async with ReplySender(botnav.bot, message.chat.id, settings) as sender:
+            await sender.feed(HELP_CONTENT.strip())
+            await sender.finish()
 
     @classmethod
     async def continue_with_new_conversation(cls, botnav: TeleBotNav, message: Message) -> None:
@@ -860,6 +866,8 @@ class LLMRouter:
 
     @classmethod
     async def show_chat_options(cls, botnav: TeleBotNav, message: Message) -> None:
+        # Otherwise the next question would be taken for a token or another value which is not expected anymore
+        botnav.clean_next_handler(message)
         user_id = botnav.get_user(message).id
         conversation = get_or_create_conversation(botnav, message)
         one_off_status = "✅" if conversation.config.one_off else "❌"
@@ -874,6 +882,8 @@ class LLMRouter:
         speech_model = message.state_data.get('speech_model', 'Off')
         model_title = get_model_title(model)
         # Telegram opens Mini Apps only from private chats
+        can_connect = message.chat.type == 'private' and get_interests_url() and is_permitted(user_id, 'can_use_tools')
+        interests_status = "✅" if get_interests_token(user_id) else "❌"
         can_call = message.chat.type == 'private' and is_call_available(user_id)
 
         try:
@@ -892,6 +902,9 @@ class LLMRouter:
                     f'💾 Memory {memory_enabled}': cls.show_memory_list if memory_permited else None,
                     f'🗣️ Speech Model({speech_model})': cls.show_speech_models_list,
                     '🎛 LLM preferences': cls.show_llm_preferences if is_replicate_available(user_id) else None,
+                    f'📚 Interests {interests_status}': (
+                        functools.partial(show_interests, cls.show_chat_options) if can_connect else None
+                    ),
                     '🔄 Reset conversation': cls.reset_conversation,
                     f'🧹 Clean conversation({conversation_length})': cls.clean_conversation,
                     '❓ Help': cls.show_help,
@@ -935,12 +948,14 @@ class LLMRouter:
     @classmethod
     async def chat_message_handler(cls, botnav: TeleBotNav, message: Message):
         audio = get_audio(message) if message.content_type in ('audio', 'document') else None
-        if message.content_type not in ('text', 'voice', 'photo') and not audio:
+        file = get_document(message) if message.content_type == 'document' else None
+        if message.content_type not in ('text', 'voice', 'photo') and not audio and not file:
             return
 
         text = ''
         image = None
         recordings: list[str] = []
+        documents: list[Document] = []
         user_id = botnav.get_user(message).id
         conversation = get_or_create_conversation(botnav, message)
         can_attach_audio = conversation.config.model.audio or accepts_audio(user_id)
@@ -960,6 +975,19 @@ class LLMRouter:
                 recordings.append(recording)
             if message.caption:
                 text += f'\n\n{message.caption}'
+
+        if file:
+            try:
+                document = await botnav.await_coro_sending_action(
+                    message.chat.id, load_document(botnav.bot, file), 'typing'
+                )
+            except DocumentError as exc:
+                await botnav.bot.send_message(message.chat.id, str(exc))
+                return
+            text = message.caption or ''
+            image = document.picture
+            if not image:
+                documents.append(document)
 
         if message.content_type == 'voice' and conversation.config.model.audio:
             try:
@@ -994,7 +1022,7 @@ class LLMRouter:
             file_info = await botnav.bot.get_file(message.photo[-1].file_id)
             image = await botnav.bot.download_file(file_info.file_path)
 
-        if not text and not image:
+        if not text and not image and not documents:
             return
 
         images = [image] if image else []
@@ -1017,6 +1045,25 @@ class LLMRouter:
                 except AudioError as exc:
                     note = f'[Audio of the replied message is not available: {exc}]'
                 text = f'{note}\n{text}'
+            replied_file = get_document(get_replied_source(message))
+            # An old conversation may be cleared before the answer
+            is_known = replied_file and not conversation.is_old_conversation(OLD_CONVERSATION_TIMEOUT) \
+                and conversation.has_file(replied_file.file_unique_id)
+            if replied_file and not is_known:
+                try:
+                    document = await botnav.await_coro_sending_action(
+                        message.chat.id, load_document(botnav.bot, replied_file), 'typing'
+                    )
+                    if document.picture:
+                        images.insert(0, document.picture)
+                    else:
+                        documents.insert(0, document)
+                except DocumentError as exc:
+                    text = f'[The file of the replied message is not available: {exc}]\n{text}'
+
+        # One message with the question, otherwise "One Off" mode and models would see them as separate questions
+        text = '\n\n'.join([*(describe_text(x) for x in documents if x.text), text]).strip()
+        pdfs = [x for x in documents if x.pdf]
 
         # Wait for the current answer, otherwise the question would get in the middle of it
         async with conversation.lock:
@@ -1025,7 +1072,19 @@ class LLMRouter:
             if text:
                 conversation.add_message(
                     role=MessageRole.USER,
-                    content=text
+                    content=text,
+                    file_ids=[x.file_id for x in documents if x.text and x.file_id]
+                )
+
+            for document in pdfs:
+                if document.file_id:
+                    conversation.remove_document(document.file_id)
+                conversation.add_message(
+                    role=MessageRole.USER,
+                    content=document.pdf,
+                    content_type=MessageType.DOCUMENT,
+                    file_name=document.name,
+                    file_ids=[document.file_id] if document.file_id else []
                 )
 
             for recording in recordings:
@@ -1045,6 +1104,15 @@ class LLMRouter:
                     content_type=MessageType.IMAGE,
                     image_id=image_id
                 )
+
+        if pdfs and not conversation.config.model.documents:
+            await botnav.bot.send_message(
+                message.chat.id,
+                f'📄 {conversation.config.model.title or conversation.config.model.name} can not read PDF. '
+                'Choose a model with 📄 in the options, the file stays in the conversation'
+            )
+            if not text:
+                return
 
         if is_old_conversation:
             await botnav.print_buttons(
@@ -1154,6 +1222,12 @@ class LLMRouter:
             conversation.clear_conversation()
             await botnav.bot.send_message(
                 chat_id, 'The conversation is too long for this model, its history is cleared. Send your message again'
+            )
+        elif getattr(error, 'status_code', None) in (400, 413) and conversation.remove_documents():
+            await botnav.bot.send_message(
+                chat_id,
+                'The model did not accept the request, most likely because of the PDF: it may be protected by a password '
+                'or have too many pages. The file is removed from the conversation, send another one or ask without it'
             )
         elif conversation.has_unanswered_question():
             await botnav.print_buttons(chat_id, {'🔁 Retry': cls.get_reply}, describe_error(error))

@@ -25,6 +25,9 @@ class Bot:
 
 
 class Nav:
+    def clean_next_handler(self, message):
+        message.state_data.pop('next_handler', None)
+
     def __init__(self):
         self.bot = Bot()
         self.buttons = []

@@ -6,6 +6,7 @@ import config
 from logger import logger
 from lib.agent_loop import ProviderTurn, StepResult, ToolCall, ToolResult
 from lib.agents import AgentTool
+from lib.documents import PDF_PREFIX
 from lib.llm.base import LLM_RESPONSE_TIMEOUT, RequestDataConverter, get_tool_parameters
 from lib.structs import AIProvider, MessageRole, MessageType, UniversalMessage
 
@@ -46,6 +47,21 @@ class AnthropicConverter(RequestDataConverter):
                                 'type': 'base64',
                                 'media_type': 'image/jpeg',
                                 'data': image
+                            }
+                        }
+                    ]
+                })
+            elif msg.content_type == MessageType.DOCUMENT:
+                result_messages.append({
+                    "role": msg.role.value,
+                    "content": [
+                        {
+                            'type': 'document',
+                            'title': msg.file_name,
+                            'source': {
+                                'type': 'base64',
+                                'media_type': 'application/pdf',
+                                'data': msg.content.removeprefix(PDF_PREFIX)
                             }
                         }
                     ]

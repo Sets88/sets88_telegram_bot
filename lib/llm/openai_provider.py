@@ -71,6 +71,12 @@ class OpenAIConverter(RequestDataConverter):
                     "content": [{"type": "input_audio", "audio_url": msg.content}]
                 }
 
+            elif msg.content_type == MessageType.DOCUMENT:
+                message = {
+                    "role": msg.role.value,
+                    "content": [{"type": "input_file", "filename": msg.file_name, "file_data": msg.content}]
+                }
+
             elif msg.content_type == MessageType.TOOL_USE and model.tool_calling:
                 message = {
                     "type": "function_call",

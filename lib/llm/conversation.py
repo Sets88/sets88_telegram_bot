@@ -24,10 +24,15 @@ from logger import logger
 
 
 MAX_CACHED_IMAGES = 20
-QUESTION_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.AUDIO)
+MAX_LLM_DOCUMENTS_SIZE = 21 * 1024 * 1024  # Claude accepts requests up to 32 MB, base64 is a third bigger
+QUESTION_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.AUDIO, MessageType.DOCUMENT)
 AUDIO_IS_NOT_HEARD = (
     '[You can not hear the recording sent here. If its content is needed, recognize it by audio_id with a tool '
     'or ask the user, do not guess]'
+)
+DOCUMENT_IS_NOT_READ = (
+    '[The user sent a PDF file "{}", but you can not read it. Say so in your answer and do not guess what is in it, '
+    'the user can choose a model with 📄 in the options]'
 )
 
 
@@ -170,7 +175,9 @@ class ConversationManager:
         tool_call_id: str | None = None,
         tool_name: str | None = None,
         tool_call_params: dict[str, Any] | None = None,
-        image_id: str | None = None
+        image_id: str | None = None,
+        file_name: str | None = None,
+        file_ids: list[str] | None = None
     ) -> UniversalMessage:
         self.last_message_time = time()
 
@@ -188,7 +195,9 @@ class ConversationManager:
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             tool_call_params=tool_call_params,
-            image_id=image_id
+            image_id=image_id,
+            file_name=file_name,
+            file_ids=file_ids or []
         )
 
         self.messages.append(message)
@@ -220,25 +229,49 @@ class ConversationManager:
         results = {x.tool_call_id for x in self.messages if x.content_type == MessageType.TOOL_RESULT}
         paired = calls & results
         return [
-            x for x in self._replace_unheard_audio()
+            x for x in self._replace_unreadable_files()
             if x.content_type not in (MessageType.TOOL_USE, MessageType.TOOL_RESULT) or x.tool_call_id in paired
         ]
 
-    def _replace_unheard_audio(self) -> list[UniversalMessage]:
-        """The model may have been switched to a deaf one, others limit the total duration, so the newest are kept"""
-        available = MAX_LLM_AUDIO_SIZE if self.config.model and self.config.model.audio else 0
+    def _replace_unreadable_files(self) -> list[UniversalMessage]:
+        """The model may have been switched to another one, others limit the total size, so the newest are kept"""
+        model = self.config.model
+        available = {
+            MessageType.AUDIO: MAX_LLM_AUDIO_SIZE if model and model.audio else 0,
+            MessageType.DOCUMENT: MAX_LLM_DOCUMENTS_SIZE if model and model.documents else 0
+        }
         messages: list[UniversalMessage] = []
         for message in reversed(self.messages):
-            if message.content_type == MessageType.AUDIO:
+            kind = message.content_type
+            if kind in available:
                 size = len(message.content) * 3 // 4  # base64
-                # An older recording must not be heard instead of a newer one which doesn't fit
-                if size <= available:
-                    available -= size
+                # An older file must not be seen instead of a newer one which doesn't fit
+                if size <= available[kind]:
+                    available[kind] -= size
                 else:
-                    available = 0
-                    message = replace(message, content=AUDIO_IS_NOT_HEARD, content_type=MessageType.TEXT)
+                    available[kind] = 0
+                    note = AUDIO_IS_NOT_HEARD
+                    if kind == MessageType.DOCUMENT:
+                        note = DOCUMENT_IS_NOT_READ.format(message.file_name)
+                    message = replace(message, content=note, content_type=MessageType.TEXT, file_ids=[])
             messages.append(message)
         return messages[::-1]
+
+    def has_file(self, file_id: str) -> bool:
+        """The current model sees this file and will see it in the next question"""
+        return not self.config.one_off and any(file_id in x.file_ids for x in self.get_valid_messages())
+
+    def remove_document(self, file_id: str) -> None:
+        """Before the same PDF is added again"""
+        self.messages = [
+            x for x in self.messages if x.content_type != MessageType.DOCUMENT or file_id not in x.file_ids
+        ]
+
+    def remove_documents(self) -> bool:
+        """A file refused by the model would break all next answers"""
+        count = len(self.messages)
+        self.messages = [x for x in self.messages if x.content_type != MessageType.DOCUMENT]
+        return len(self.messages) < count
 
     def get_tool(self, tool_name: str) -> AgentTool | None:
         for tool in self.config.tools or []:

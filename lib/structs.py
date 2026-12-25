@@ -31,6 +31,7 @@ class MessageType(Enum):
     TEXT = "text"
     IMAGE = "image"
     AUDIO = "audio"
+    DOCUMENT = "document"
     TOOL_USE = "tool_use"
     TOOL_RESULT = "tool_result"
 
@@ -44,6 +45,7 @@ class LLMModel:
     tool_calling: bool = True
     vision: bool = True
     audio: bool = False  # listens to recordings itself, only OpenAI and OpenRouter providers support it
+    documents: bool = False  # reads PDF itself, Ollama does not support it
 
 
 @dataclass
@@ -65,6 +67,8 @@ class UniversalMessage:
     tool_call_id: str | None = None
     tool_call_params: dict[str, Any] | None = None
     image_id: str | None = None
+    file_name: str | None = None
+    file_ids: list[str] = field(default_factory=list)  # files of Telegram whose content is in the message
 
 
 @dataclass

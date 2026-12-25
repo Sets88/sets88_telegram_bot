@@ -79,8 +79,12 @@ class TeleBotNav:
     def set_default_handler(self, message: Message, func: Callable[..., Coroutine[Any, Any, Any]]) -> None:
         message.state_data['default_handler'] = func
 
-    def set_next_handler(self, message: Message, func: Callable[..., Coroutine[Any, Any, Any]]) -> None:
+    def set_next_handler(
+        self, message: Message, func: Callable[..., Coroutine[Any, Any, Any]], is_secret: bool = False
+    ) -> None:
+        """The text of a secret message is not written to the log"""
         message.state_data['next_handler'] = func
+        message.state_data['is_next_secret'] = is_secret
 
     def clean_next_handler(self, message: Message) -> None:
         if 'next_handler' in message.state_data:
@@ -165,7 +169,6 @@ class TeleBotNav:
         user = self.get_user(message)
         user_id = user.id
         display_name = get_user_display_name(user_id)
-        logger.info(f"{display_name} (ID: {user_id}) sent: {message.text}")
 
         # To make data appear
         await self.bot.set_state(message.from_user.id, '', message.chat.id)
@@ -173,6 +176,8 @@ class TeleBotNav:
         async with self.bot.retrieve_data(message.from_user.id, message.chat.id) as state_data:
             try:
                 message.state_data = state_data
+                is_secret = 'next_handler' in state_data and state_data.get('is_next_secret')
+                logger.info(f"{display_name} (ID: {user_id}) sent: {'(secret)' if is_secret else message.text}")
 
                 if not self.has_access(user_id):
                     if self.global_default_handler:

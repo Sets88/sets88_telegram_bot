@@ -14,6 +14,8 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 - **Voice Processing**: Speech-to-text with Whisper or GPT-4o Transcribe, text-to-speech with MiniMax, Gemini 3.8 and ElevenLabs, the models are chosen in LLM preferences
 - **Greek Learning App**: exercises, cards, quizzes, a dungeon game and conversations by voice with corrections and pronunciation hints
 - **Image Analysis**: Upload and analyze images with AI
+- **Documents**: PDF is read by the model itself (models with 📄), Word, Excel, text files and code are turned into a text for any model
+- **Interests**: an agent which works with your account in the Interests app (games, movies, books, links and notes), every user sets their own API token in the LLM options. Set `INTERESTS_BASE_URL` in `config.json`
 - **Permissions System**: Granular access control per user and feature
 - **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian, and your own ones with a prompt, model and other parameters
 - **Video Downloads**: Support for various video hosting platforms

@@ -68,6 +68,7 @@ ABILITIES = {
     'show_chart': 'show charts',
     'show_widget': 'show interactive widgets',
     'subagent_webapp': 'create and change web apps',
+    'subagent_interests': 'look into and change the Interests app of the user: games, movies, books, links and notes',
     'memory': 'remember facts about the user',
 }
 

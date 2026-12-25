@@ -71,28 +71,36 @@ HELP_CONTENT = """
 **5. Working with images:**
 Send a photo and ask: "What's shown in this picture?"
 
-**6. Image generation:**
+**6. Documents:**
+Send a PDF, Word, Excel or text file with a question, or reply to a file with a question
+PDF is read only by models with 📄
+
+**7. Image generation:**
 "Generate an image: sunset over ocean in impressionist style"
 
-**7. Data analysis:**
+**8. Data analysis:**
 "Analyze this sales data and give recommendations"
 
-**8. Translations:**
+**9. Translations:**
 Use "English Translator" or "Greek" role for quality translations
 
-**9. Learning:**
+**10. Learning:**
 "Explain quantum physics using Schrödinger's cat example"
 
-**10. Voice messages:**
+**11. Voice messages:**
 Send a voice message - bot will recognize speech and respond
 Models with 👂 hear your voice messages and audio files themselves, without recognition
 Press **📞 Live call** in the options to talk to a model like on the phone, if it is allowed to you. During the call you can minimize the page, write and send photos in the chat
 Send an audio file and ask for its text, or ask to read a text aloud
 
-**11. Web app creation:**
+**12. Web app creation:**
 "Create a web app — a calculator with dark theme"
 "Make a todo list app and add sharing"
 Bot will generate a full single-page app and open it right in Telegram
+
+**13. Interests:**
+"What unfinished games do I have?", "Add Dune to the books I will read", "Remind me about the dentist on Friday at 10"
+Set your token in the options → 📚 Interests, if the bot is connected to this app
 
 ---
 
