@@ -742,7 +742,10 @@ async def send_result(botnav: TeleBotNav, user_id: int, output_type: str, item: 
         await botnav.bot.send_message(user_id, f'The result is ready, but it could not be sent. Download it soon: {url}')
 
 
-async def replicate_execute_and_send(botnav: TeleBotNav, user_id: int, model_name: str, input_data: dict[str, Any]) -> Any:
+async def replicate_execute_and_send(
+    botnav: TeleBotNav, user_id: int, model_name: str, input_data: dict[str, Any], send: bool = True
+) -> Any:
+    """Texts are sent anyway"""
     replicate_model = get_model_params(botnav, user_id, model_name)
 
     if not replicate_model:
@@ -773,6 +776,8 @@ async def replicate_execute_and_send(botnav: TeleBotNav, user_id: int, model_nam
             public_files.unpublish(link)
 
     if output_type != 'text':
+        if not send:
+            return result
         if output_type == 'photo' and request_input_data.get('transparent_background'):
             output_type = 'file'  # photos in Telegram have no transparency
         for item in result if isinstance(result, list) else [result]:

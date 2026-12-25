@@ -169,6 +169,30 @@ def test_drawing_model_is_replaced_when_not_allowed(run):
         assert run.calls[-1][0] == replicate_id and len(run.calls[-1][1][field]) == 1
 
 
+def test_drawing_for_the_text_is_not_sent_at_once(run, monkeypatch):
+    conversation, bot, sent, images = ConversationManager(), Bot(), [], {}
+
+    async def send_result(*args):
+        sent.append(args)
+
+    async def cache_files(conversation, result):
+        return [conversation.cache_data(b'jpeg')] if is_downloaded else []
+
+    monkeypatch.setattr('replicate_module.send_result', send_result)
+    monkeypatch.setattr('lib.agents.send_result', send_result)
+    monkeypatch.setattr('lib.agents.cache_files', cache_files)
+    params = {'prompt': 'x', 'botnav': Nav(bot), 'user_id': 1, 'in_text': True}
+    is_downloaded = True
+    result = asyncio.run(ImageGenerationAgentTool().execute(conversation, {**params, 'inline_images': images}))
+    assert not sent and list(images.values()) == [b'jpeg'] and list(images)[0] in result
+    asyncio.run(ImageGenerationAgentTool().execute(conversation, {**params, 'inline_images': None}))
+    assert len(sent) == 1
+    # It is paid for, so it is not lost
+    is_downloaded = False
+    asyncio.run(ImageGenerationAgentTool().execute(conversation, {**params, 'inline_images': images}))
+    assert len(sent) == 2 and len(images) == 1
+
+
 def test_menu_sends_a_number_for_veo(run):
     message = SimpleNamespace(
         chat=SimpleNamespace(id=1), message_id=1, from_user=SimpleNamespace(id=1),

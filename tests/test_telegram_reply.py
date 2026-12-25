@@ -4,18 +4,25 @@ import json
 import random
 import re
 import zlib
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from aiohttp import ClientConnectorError
 from telebot import asyncio_helper
 from telebot.async_telebot import AsyncTeleBot
 
 from lib import telegram_reply, user_settings
 from lib.agents import ShowChartAgentTool, ShowWidgetAgentTool
+from lib.llm import ConversationManager
 from lib.structs import ToolError
-from lib.telegram_format import close_fence, get_open_fence, prepare_rich_markdown, split_text
+from lib.telegram_format import (
+    close_fence, get_open_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message, split_head,
+    split_text
+)
 from lib.telegram_reply import ReplySender, stop_generation
 from lib import widgets
 from lib.widgets import CHART_TYPES, check_widget_html, prepare_chart
@@ -31,8 +38,7 @@ class Telegram:
         data = dict(await request.post()) or dict(request.query)
         if isinstance(data.get('rich_message'), str):
             data['rich_message'] = json.loads(data['rich_message'])
-        if 'photo' in data:
-            data['photo'] = data['photo'].file.read()
+        data = {key: value.file.read() if hasattr(value, 'file') else value for key, value in data.items()}
         self.calls.append((method, data))
         errors = self.errors.get(method)
         if errors:
@@ -126,6 +132,317 @@ def test_features_can_be_disabled(telegram, kwargs, is_private, draft):
         assert not telegram.get('sendRichMessage')
 
 
+def make_picture():
+    file = BytesIO()
+    Image.new('RGB', (10, 10)).save(file, 'PNG')
+    return file.getvalue()
+
+
+def test_pictures_inside_of_the_text(telegram):
+    conversation = ConversationManager()
+    picture = make_picture()
+    old, new, forgotten, audio = (conversation.cache_data(x) for x in (picture, picture, picture, b'ID3 audio'))
+    text = (
+        f'One\n![A "cat"](image:{new})\nTwo\n\n![](image:{old})\n\n![sound](image:{audio})\n![no](image:{"0" * 32})\n'
+        f'inside ![text](image:{old}) ![bad](https://evil/?q=1)\n```\n![code](image:{old})\n```'
+    )
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(), get_image=conversation.get_cached_data) as sender:
+            sender.pending_images.update({new: picture, forgotten: picture})
+            await sender.feed(f'One\n![A "cat"](image:{new[:5]}')
+            await asyncio.sleep(0.1)
+            sender.buffer = ''
+            await sender.feed(text)
+            await asyncio.sleep(0.1)
+            await sender.finish()
+            assert not sender.pending_images
+
+    telegram.run(scenario)
+    drafts = [x['rich_message'].get('markdown', '') for x in telegram.get('sendRichMessageDraft')]
+    assert 'One\n' in drafts and any('🖼 A "cat"' in x for x in drafts) and not any('tg://' in x for x in drafts)
+    message, = telegram.get('sendRichMessage')
+    assert message['rich_message']['markdown'] == (
+        f'One\n\n![](tg://photo?id={new} "A cat")\n\nTwo\n\n\n![](tg://photo?id={old})\n\n\nsound\nno\n'
+        f'inside text [bad](https://evil/?q=1)\n```\n![code](image:{old})\n```'
+    )
+    media = message['rich_message']['media']
+    assert [x['id'] for x in media] == [new, old]
+    for item in media:
+        assert message[item['media']['media'].removeprefix('attach://')] == picture
+    # The model has not used it, but the user gets it anyway
+    assert [x['photo'] for x in telegram.get('sendPhoto')] == [picture]
+
+
+def test_pictures_are_sent_separately_when_not_accepted(telegram):
+    conversation = ConversationManager()
+    image_id = conversation.cache_data(make_picture())
+    telegram.errors = {'sendRichMessage': [TOO_MANY, BAD_REQUEST, None]}
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False), get_image=conversation.get_cached_data) as sender:
+            await sender.feed(f'One\n\n![Cat](image:{image_id})\n\nTwo')
+            await sender.finish()
+
+    telegram.run(scenario)
+    assert [x for x, _ in telegram.calls] == ['sendRichMessage'] * 3 + ['sendPhoto']
+    message = telegram.get('sendRichMessage')[-1]['rich_message']
+    assert message == {'markdown': 'One\n\nCat\n\nTwo'}
+
+
+SERVER_ERROR = {'error_code': 502, 'description': 'Bad Gateway'}
+
+
+def test_illustrated_message_survives_errors_of_telegram(telegram):
+    telegram.errors = {'sendRichMessage': [SERVER_ERROR, None]}
+    picture = make_picture()
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False)) as sender:
+            sender.pending_images['a' * 32] = picture
+            await sender.feed(f'One\n\n![Cat](image:{"a" * 32})')
+            await sender.finish()
+            assert not sender.pending_images
+
+    telegram.run(scenario)
+    assert telegram.get('sendRichMessage')[-1]['rich_message'] == {'markdown': 'One\n\nCat'}
+    assert [x['photo'] for x in telegram.get('sendPhoto')] == [picture]
+
+
+def test_text_is_sent_again_after_an_error(telegram):
+    telegram.errors = {'sendRichMessage': [SERVER_ERROR, SERVER_ERROR, None]}
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False)) as sender:
+            sender.pending_images['a' * 32] = make_picture()
+            await sender.feed('text')
+            with pytest.raises(Exception, match='Bad Gateway'):
+                await sender.flush()
+            # Pictures are sent even if the text is not
+            with pytest.raises(Exception, match='Bad Gateway'):
+                await sender.finish()
+            assert len(telegram.get('sendPhoto')) == 1
+            await sender.finish()
+
+    telegram.run(scenario)
+    assert telegram.get('sendRichMessage')[-1]['rich_message'] == {'markdown': 'text'}
+    assert len(telegram.get('sendPhoto')) == 1
+
+
+@pytest.mark.parametrize('error,documents,notices', [(SERVER_ERROR, 0, 1), (BAD_REQUEST, 2, 0)])
+def test_user_knows_about_lost_pictures(telegram, error, documents, notices):
+    telegram.errors = {'sendPhoto': [error]}
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False)) as sender:
+            sender.pending_images.update({'a' * 32: make_picture(), 'b' * 32: make_picture()})
+            await sender.finish()
+
+    telegram.run(scenario)
+    assert len(telegram.get('sendPhoto')) == 2 and len(telegram.get('sendDocument')) == documents
+    assert len(telegram.get('sendMessage')) == notices
+
+
+@pytest.mark.parametrize('code', [False, True])
+def test_delivered_beginning_is_not_sent_again(telegram, code):
+    # Rich message is refused, the third part of its text fails once
+    telegram.errors = {'sendRichMessage': [BAD_REQUEST], 'sendMessage': [None, None, SERVER_ERROR, None]}
+    conversation = ConversationManager()
+    image_id = conversation.cache_data(make_picture())
+    words = [f'word{x}' for x in range(2000)]
+    # Long lines: the error has to happen in the middle of a part, not at its start
+    text = '\n'.join(' '.join(words[x:x + 10]) for x in range(0, len(words), 10))
+    text = f'```python\n{text}\n```' if code else text
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False), get_image=conversation.get_cached_data) as sender:
+            with pytest.raises(Exception, match='Bad Gateway'):
+                await sender.feed(f'![Cat](image:{image_id})\n\n{text}')
+            await sender.finish()
+
+    telegram.run(scenario)
+    sent = [x['text'] for x in telegram.get('sendMessage')]
+    del sent[2]
+    assert re.findall(r'word\d+', '\n'.join(sent)) == words
+    # The markup is already lost, but not the picture
+    assert len(telegram.get('sendPhoto')) == 1
+
+
+@pytest.mark.parametrize('rich', [True, False])
+@pytest.mark.parametrize('illustrated', [True, False])
+@pytest.mark.parametrize('connected', [True, False])
+def test_message_is_not_repeated_after_a_timeout(telegram, rich, illustrated, connected):
+    async def scenario(bot):
+        name = 'send_rich_message' if rich else 'send_message'
+        send = getattr(bot, name)
+        attempts = []
+
+        async def timeout_once(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                cause = asyncio.TimeoutError() if connected else ClientConnectorError(None, OSError())
+                raise asyncio_helper.RequestTimeout('Request timeout') from cause
+            return await send(*args, **kwargs)
+
+        setattr(bot, name, timeout_once)
+        async with ReplySender(bot, 1, settings(streaming=False, rich_messages=rich)) as sender:
+            if illustrated and rich:
+                sender.pending_images[A] = make_picture()
+            await sender.feed(f'answer\n\n![Cat](image:{A})' if illustrated else 'answer')
+            try:
+                await sender.finish()
+            except asyncio_helper.RequestTimeout:
+                assert not connected
+                await sender.finish()
+            assert not sender.pending_images
+
+    telegram.run(scenario)
+    sent = json.dumps([x['rich_message'] for x in telegram.get('sendRichMessage')]) + str(telegram.get('sendMessage'))
+    assert sent.count('did not confirm') == connected
+    assert ("answer" in sent.replace('this answer', '')) != connected
+
+
+def test_pictures_over_the_limit_are_sent_separately(telegram):
+    conversation = ConversationManager()
+    ids = [conversation.cache_data(make_picture()) for _ in range(12)]
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False), get_image=conversation.get_cached_data) as sender:
+            await sender.feed('\n\n'.join(f'![Photo](image:{x})' for x in ids + ids[-1:]))
+            await sender.finish()
+
+    telegram.run(scenario)
+    message, = telegram.get('sendRichMessage')
+    assert [x['id'] for x in message['rich_message']['media']] == ids[:10]
+    assert [x for x, _ in telegram.calls] == ['sendRichMessage', 'sendPhoto', 'sendPhoto']
+
+
+def test_user_knows_about_pictures_which_left_the_cache(telegram):
+    conversation = ConversationManager()
+    audio = conversation.cache_data(b'ID3 audio')
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False), get_image=conversation.get_cached_data) as sender:
+            await sender.feed(f'![Photo](image:{A})\n![Photo](image:{A})\n![sound](image:{audio})')
+            await sender.finish()
+            await sender.finish()
+
+    telegram.run(scenario)
+    notice, = telegram.get('sendMessage')
+    assert '(1) are not available anymore' in notice['text']
+
+
+def test_ready_part_is_sent_when_time_is_over(telegram):
+    async def scenario(bot):
+        async def answer():
+            async with ReplySender(bot, 1, settings(streaming=False)) as sender:
+                async def generate():
+                    sender.pending_images['a' * 32] = make_picture()
+                    await sender.feed('partial')
+                    await asyncio.sleep(30)
+                await sender.run(generate())
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(answer(), timeout=0.1)
+
+    telegram.run(scenario)
+    assert telegram.get('sendRichMessage')[0]['rich_message']['markdown'] == 'partial'
+    assert len(telegram.get('sendPhoto')) == 1
+
+
+def test_picture_on_its_way_is_not_sent_twice(telegram):
+    async def scenario(bot):
+        send = bot.send_rich_message
+
+        async def slow_send(*args, **kwargs):
+            await asyncio.sleep(0.2)
+            return await send(*args, **kwargs)
+
+        bot.send_rich_message = slow_send
+        async with ReplySender(bot, 1, settings(streaming=False)) as sender:
+            async def generate():
+                sender.pending_images['a' * 32] = make_picture()
+                await sender.feed(f'![Cat](image:{"a" * 32})')
+                await sender.flush()
+
+            async def press():
+                await asyncio.sleep(0.1)
+                sender.stop()
+
+            await asyncio.gather(sender.run(generate()), press())
+            await sender.finish()
+
+    telegram.run(scenario)
+    assert [x for x, _ in telegram.calls] == ['sendRichMessage']
+
+
+A, B = 'a' * 32, 'b' * 32
+
+
+@pytest.mark.parametrize('text,expected', [
+    (f'![A](image:{A}) ![B](image:{B})', '![](A "A")\n\n\n![](B "B")'),
+    (f'- ![A](image:{A}), ![no](image:{"0" * 32})', '![](A "A")\n\nno'),
+    (f'Look: ![A](image:{A}) here\nand there\n\nend', 'Look: A here\nand there\n\n![](A "A")\n\n\nend'),
+    (f'|x|y|\n|-|-|\n|![A](image:{A})|![B](image:{B})|', '|x|y|\n|-|-|\n|A|B|\n\n![](A "A")\n\n\n![](B "B")'),
+    (f'![Chart [2025]](image:{A})', '![](A "Chart [2025]")'),
+    (f'![[1] a] b](image:{A} "title")', '![](A "[1] a] b")'),
+    (f'![x](https://evil/) ![A](image:{A})', '[x](https://evil/) A\n\n![](A "A")'),
+    (f'`![A](image:{A})`', None),
+])
+def test_place_of_pictures(text, expected):
+    markdown, images, _ = prepare_rich_message(text, lambda x: x in (A, B))
+    if expected is None:
+        assert not images
+        return
+    assert markdown.replace(f'tg://photo?id={A}', 'A').replace(f'tg://photo?id={B}', 'B') == expected
+    assert images == [x for x in (A, B) if f'image:{x}' in text]
+
+
+@pytest.mark.parametrize('text,expected', [
+    (f'One\n![Cat](image:{A})\nTwo', ['One\nCat\nTwo']), (f'![](image:{A})', []),
+])
+def test_markup_of_pictures_is_not_spoken(telegram, text, expected):
+    spoken = []
+
+    async def speak(part):
+        spoken.append(part)
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(), speech_callback=speak) as sender:
+            await sender.feed(text)
+            await sender.finish()
+
+    telegram.run(scenario)
+    assert spoken == expected and not telegram.calls
+
+
+def test_unfinished_picture_is_hidden_in_a_draft():
+    text = f'![Chart [2025] x](image:{A})'
+    assert all(prepare_draft_images('a ' + text[:x]) == 'a ' for x in range(2, len(text)))
+    assert prepare_draft_images(text) == '🖼 Chart [2025] x'
+    prepare_draft_images('![' + '[a' * 5000)
+
+
+def test_chart_for_the_text(telegram):
+    conversation, tool = ConversationManager(), ShowChartAgentTool()
+    params = {
+        'chart_type': 'bar', 'title': 'T', 'labels': ['a'], 'series': '{"S": [1]}', 'user_id': 1, 'in_text': True
+    }
+    assert 'in_text' not in tool.for_request(conversation, {'inline_images': None}).schema
+    assert 'in_text' in tool.for_request(conversation, {'inline_images': {}}).schema and 'in_text' not in tool.schema
+
+    async def scenario(bot):
+        images = {}
+        params['botnav'] = SimpleNamespace(bot=bot)
+        result = json.loads(await tool.execute(conversation, {**params, 'inline_images': images}))
+        assert result['image_ids'] == list(images) and not telegram.calls
+        # There is no text which could have it
+        await tool.execute(conversation, {**params, 'inline_images': None})
+        assert telegram.calls
+
+    telegram.run(scenario)
+
+
 def test_fallbacks(telegram):
     telegram.errors = {
         'sendRichMessage': [TOO_MANY, BAD_REQUEST], 'sendMessage': [BAD_REQUEST, None],
@@ -185,6 +502,18 @@ def test_long_text_is_split_without_losses(telegram):
 @pytest.mark.parametrize('text', ['```' + 'a' * 5000, '`' * 5000, 'word ' * 3000, '\n' * 5000, '```x\n' * 2000])
 def test_split_always_finishes(text):
     assert len(split_text(text, 200)) < 400
+
+
+def test_markup_of_a_picture_is_not_split():
+    image = f'![A nice caption here](image:{A})'
+    for size in range(100, 200):
+        for finished in (image, image[:-10]):
+            text = 'word ' * (size // 5) + 'x' * (size % 5) + finished
+            head, tail = split_head(text, 170)
+            assert finished in (head + tail) and (finished in head or finished in tail or not tail)
+    # A code block and a caption which is longer than a message
+    for text in (f'```\n{image * 50}\n```', f'![{"a " * 500}](image:{A})', image * 50):
+        assert len(split_text(text, 60)) < 200
 
 
 def test_format_helpers():

@@ -1,5 +1,6 @@
 """Preparing markdown written by LLM for Telegram"""
 import re
+from typing import Callable
 
 
 FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
@@ -7,13 +8,24 @@ INLINE_CODE_RE = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)')
 TAG_RE = re.compile(r'<(?=[a-zA-Z/!?])(?!(?:https?|mailto|tel):)')
 ALLOWED_TAG_RE = re.compile(r'</?(?:u|sub|sup|details|summary)>|<details open>')
 MAX_FENCE_LENGTH = 40
+# Pictures of the bot itself. Ids are made by ConversationManager.cache_data, so it can't be an address
+# The caption may have brackets, a title after the address is ignored
+IMAGE_RE = re.compile(
+    r'!\[((?:(?!\]\(|!\[)[^\n])*)\]\((?:image:|tg://photo\?id=)([0-9a-f]{32})(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'))?[ \t]*\)'
+)
+UNFINISHED_IMAGE_RE = re.compile(
+    r'!\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*(?:\[[^\[\]\n]*)?(?:\](?:\([^)\n]*)?)?$'
+)
+MAX_INLINE_IMAGES = 10  # in one message, Telegram allows 50
 
 RICH_OUTPUT_HINT = (
     'Your answer is shown in Telegram, which supports GitHub Flavored Markdown: headings, tables (up to 20 columns), '
     'task lists, code blocks with a language, quotes, footnotes, ==marked text==, formulas as $x^2$ or $$x^2$$ '
     '(not \\( \\) or \\[ \\]), and collapsible blocks: <details><summary>Title</summary>text</details>. '
     'Use this formatting only where it makes the answer clearer, short answers should stay plain. '
-    'Images and other HTML tags are not supported.'
+    'You can put a picture between paragraphs: write ![caption](image:IMAGE_ID) on a separate line, not inside of a '
+    'sentence, a list or a table. Only an image_id from this conversation works, pictures from the internet are not shown. '
+    'Do not repeat pictures which are already sent to the user. Other HTML tags are not supported.'
 )
 
 
@@ -40,6 +52,18 @@ def close_fence(text: str) -> str:
     return f'{text.rstrip()}\n{marker}'
 
 
+def _get_cut_before_image(text: str, cut: int) -> int:
+    """Markup of a picture, even if it is not finished yet, has to stay in one message"""
+    start = text.rfind('![', 0, cut + 1)
+    if start <= 0:
+        return cut
+    match = IMAGE_RE.match(text, start) or UNFINISHED_IMAGE_RE.match(text, start)
+    # Code has no pictures, and a cut right after the opening line of a code block would make no progress
+    if not match or match.end() <= cut or get_open_fence(text[:start]) is not None:
+        return cut
+    return start
+
+
 def split_head(text: str, limit: int, max_lines: int | None = None) -> tuple[str, str]:
     """Cut the beginning which fits into one message, a code block is continued in the next one"""
     end = limit
@@ -61,6 +85,7 @@ def split_head(text: str, limit: int, max_lines: int | None = None) -> tuple[str
         if position > minimum:
             cut = position
             break
+    cut = _get_cut_before_image(text, cut)
 
     head, tail = text[:cut], text[cut:]
     opened = get_open_fence(head)
@@ -77,6 +102,16 @@ def split_text(text: str, limit: int) -> list[str]:
     return parts
 
 
+def strip_images(text: str) -> str:
+    """For messages which can't have pictures inside"""
+    return IMAGE_RE.sub(lambda x: x.group(1), text)
+
+
+def prepare_draft_images(text: str) -> str:
+    """Files can't be uploaded to a draft"""
+    return IMAGE_RE.sub(lambda x: f'🖼 {x.group(1)}'.strip(), UNFINISHED_IMAGE_RE.sub('', text))
+
+
 def _sanitize_inline(text: str) -> str:
     # Telegram downloads images by itself, so an address made up by a deceived model could leak the conversation
     text = text.replace('![', '[')
@@ -91,8 +126,30 @@ def _sanitize_inline(text: str) -> str:
 
 def prepare_rich_markdown(text: str) -> str:
     """Leave only markup which is safe and supported in rich messages, code is not changed"""
+    return prepare_rich_message(text, lambda image_id: False)[0]
+
+
+def prepare_rich_message(text: str, has_image: Callable[[str], bool]) -> tuple[str, list[str], list[str]]:
+    """Also returns ids of the pictures to attach to the message, and of those which did not fit into it"""
     result: list[str] = []
+    images: list[str] = []
+    extra: list[str] = []
+    delayed: list[str] = []  # pictures from the middle of a paragraph or a table, they are shown right after it
     fence: str | None = None
+
+    def take_image(match: re.Match) -> list[str]:
+        """Telegram accepts pictures only as separate blocks"""
+        image_id = match.group(2)
+        if image_id in images or image_id in extra or not has_image(image_id):
+            return []
+        if len(images) >= MAX_INLINE_IMAGES:
+            extra.append(image_id)
+            return []
+        images.append(image_id)
+        caption = ' '.join(re.sub(r'["\\<>]', ' ', match.group(1)).split())
+        title = f' "{caption}"' if caption else ''
+        return ['', f'![](tg://photo?id={image_id}{title})', '']
+
     for line in text.split('\n'):
         match = FENCE_RE.match(line)
         if fence is not None:
@@ -100,15 +157,32 @@ def prepare_rich_markdown(text: str) -> str:
                 fence = None
             result.append(line)
             continue
+        if match or not line.strip():
+            result.extend(delayed)
+            delayed.clear()
         if match:
             fence = match.group(1)
             result.append(line)
             continue
 
+        source = INLINE_CODE_RE.sub('`', line)
+        found = [(x, take_image(x)) for x in IMAGE_RE.finditer(source)]
+        if any(block for _, block in found):
+            if not re.search(r'[\w|`]', IMAGE_RE.sub('', source)):
+                # Nothing but pictures
+                for image, block in found:
+                    result.extend(block or [_sanitize_inline(image.group(1))])
+                continue
+            for _, block in found:
+                delayed.extend(block)
+
+        line = strip_images(line)
         prepared = ''
         position = 0
         for code in INLINE_CODE_RE.finditer(line):
             prepared += _sanitize_inline(line[position:code.start()]) + code.group(0)
             position = code.end()
         result.append(prepared + _sanitize_inline(line[position:]))
-    return '\n'.join(result)
+    result.extend(delayed)
+    markdown = '\n'.join(result)
+    return markdown.strip('\n') if images else markdown, images, extra

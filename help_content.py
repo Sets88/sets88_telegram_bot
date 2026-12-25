@@ -77,6 +77,7 @@ PDF is read only by models with 📄
 
 **7. Image generation:**
 "Generate an image: sunset over ocean in impressionist style"
+"Write a short article about Cyprus with two illustrations" — pictures are placed inside the text
 
 **8. Data analysis:**
 "Analyze this sales data and give recommendations"

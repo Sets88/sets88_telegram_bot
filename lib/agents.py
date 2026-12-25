@@ -20,7 +20,8 @@ from mcp.client.sse import sse_client
 import config
 from replicate_module import (
     REPLICATE_MODELS, InputError, choose_model, describe_model, get_drawing_models, get_images_field, get_input_field,
-    get_music_models, get_speech_models, get_transcription_models, get_video_models, replicate_execute_and_send
+    get_music_models, get_speech_models, get_transcription_models, get_video_models, replicate_execute_and_send,
+    send_result
 )
 from lib.audio import get_audio_format, is_audio_url, make_audio_file
 from lib.permissions import get_allowed_replicate_models
@@ -173,6 +174,30 @@ async def cache_files(conversation: 'ConversationManager', result: Any) -> list[
     return file_ids
 
 
+IN_TEXT_PARAM = ToolParameter(
+    name='in_text', description='true only if it illustrates a text you are going to write: an article, a story, a guide. '
+        'Then it is not sent right away, you put it between the paragraphs of your answer yourself. '
+        'Make all the pictures first and then write the whole text. Omit it for ordinary requests',
+    ptype=bool, required=False
+)
+
+
+def is_for_text(params: dict[str, Any]) -> bool:
+    """Not every answer can have pictures inside"""
+    return params.get('in_text') is True and params.get('inline_images') is not None
+
+
+def keep_for_text(conversation: 'ConversationManager', params: dict[str, Any], image_ids: list[str]) -> str:
+    for image_id in image_ids:
+        params['inline_images'][image_id] = conversation.get_cached_data(image_id)
+    return json.dumps({
+        'status': 'ready for the answer you are writing now: put it there on a separate line. If you do not, it is sent '
+            'to the user right after this answer. In both cases the user gets it now, so do not put it into later answers '
+            'unless the user asks to show it again',
+        'markdown': [f'![caption](image:{x})' for x in image_ids], 'image_ids': image_ids
+    })
+
+
 class ImageGenerationAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
@@ -212,6 +237,9 @@ class ImageGenerationAgentTool(AgentTool):
                 ptype=Literal[tuple(names)], required=False
             )
         }
+        if params.get('inline_images') is not None:
+            tool.schema['in_text'] = IN_TEXT_PARAM
+            tool.description += ' The exception is in_text=true: use it for illustrations of your text.'
         return tool
 
     async def execute(
@@ -236,13 +264,14 @@ class ImageGenerationAgentTool(AgentTool):
                 )
             model = choose_model(model, available)
         images = get_images_list(conversation, params.get('images'))
+        for_text = is_for_text(params)
 
         try:
             if model in OPENAI_IMAGE_MODELS:
                 result = await conversation.openai_instance.image_generate(
                     image_model=model, prompt=prompt, images=images
                 )
-                for image in result:
+                for image in [] if for_text else result:
                     await botnav.await_coro_sending_action(
                         user_id, botnav.bot.send_photo(user_id, image), 'upload_photo'
                     )
@@ -253,7 +282,7 @@ class ImageGenerationAgentTool(AgentTool):
                     if not image_field:
                         raise ToolError(f'model {model} can not edit images')
                     input_data[image_field] = images
-                result = await replicate_execute_and_send(botnav, user_id, model, input_data)
+                result = await replicate_execute_and_send(botnav, user_id, model, input_data, send=not for_text)
         except ToolError:
             raise
         except Exception as exc:
@@ -262,6 +291,12 @@ class ImageGenerationAgentTool(AgentTool):
             raise ToolError(f'image generation failed: {str(exc)[:500]}')
 
         image_ids = await cache_files(conversation, result)
+        if for_text and image_ids:
+            return keep_for_text(conversation, params, image_ids)
+        if for_text:
+            # It could not be downloaded, but Telegram may get it by the link
+            for item in result if isinstance(result, list) else [result]:
+                await send_result(botnav, user_id, 'photo', item)
         return json.dumps({'status': 'the image is already sent to the user', 'image_ids': image_ids})
 
 
@@ -527,6 +562,13 @@ class ShowChartAgentTool(AgentTool):
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
         return 'charts' in params.get('features', ())
 
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        if params.get('inline_images') is None:
+            return self
+        tool = copy.copy(self)
+        tool.schema = {**self.schema, 'in_text': IN_TEXT_PARAM}
+        return tool
+
     async def execute(
         self,
         conversation: 'ConversationManager',
@@ -537,6 +579,10 @@ class ShowChartAgentTool(AgentTool):
         chart = prepare_chart(
             params.get('chart_type', ''), params.get('labels'), params.get('series'), params.get('title'), params.get('unit')
         )
+
+        if is_for_text(params):
+            image = await asyncio.to_thread(render_chart, chart)
+            return keep_for_text(conversation, params, [conversation.cache_data(image)])
 
         if supports_widgets(botnav):
             try:

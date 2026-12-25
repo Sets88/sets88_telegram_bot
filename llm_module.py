@@ -1179,7 +1179,8 @@ class LLMRouter:
                     'user_id': user.id,
                     'features': get_enabled_features(user.id, is_private),
                     'processing_callback': show_typing,
-                    'status_callback': sender.set_status
+                    'status_callback': sender.set_status,
+                    'inline_images': sender.pending_images if sender.rich else None
                 }
             )
             async with aclosing(answer):
@@ -1195,7 +1196,8 @@ class LLMRouter:
             get_settings(user.id),
             is_private=is_private,
             prettify=message.state_data.get('prettify_answers', True),
-            speech_callback=send_speech if speech_model != 'Off' else None
+            speech_callback=send_speech if speech_model != 'Off' else None,
+            get_image=conversation.get_cached_data
         ) as sender:
             conversation.set_config_param('output_hint', RICH_OUTPUT_HINT if sender.rich else None)
             try:
@@ -1208,7 +1210,11 @@ class LLMRouter:
                 logger.exception(exc)
                 error = exc
             # What is already generated is useful even if the rest has failed
-            await sender.finish()
+            try:
+                await sender.finish()
+            except Exception as exc:
+                logger.exception(exc)
+                error = error or exc
 
         if sender.stopped and conversation.has_unanswered_question():
             # Otherwise the stopped question would be answered together with the next one

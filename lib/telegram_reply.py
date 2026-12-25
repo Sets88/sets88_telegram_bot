@@ -8,13 +8,18 @@ rich message -> MarkdownV2 -> plain text, and problems with drafts never affect 
 import asyncio
 import random
 import time
+from io import BytesIO
 from typing import Any, Awaitable, Callable
 
 import telegramify_markdown
-from telebot.asyncio_helper import ApiTelegramException
-from telebot.types import InputRichMessage
+from aiohttp import ClientConnectorError
+from PIL import Image
+from telebot.asyncio_helper import ApiTelegramException, RequestTimeout
+from telebot.types import InputFile, InputMediaPhoto, InputRichMessage, InputRichMessageMedia
 
-from lib.telegram_format import close_fence, prepare_rich_markdown, split_head, split_text
+from lib.telegram_format import (
+    close_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message, split_head, strip_images
+)
 from logger import logger
 
 
@@ -56,6 +61,33 @@ async def _call_with_retry(func: Callable[..., Awaitable[Any]], *args, **kwargs)
     return await func(*args, **kwargs)
 
 
+def _may_be_delivered(exc: Exception) -> bool:
+    """There was no answer from Telegram, but it could have got the message"""
+    return isinstance(exc, RequestTimeout) and not isinstance(exc.__cause__, ClientConnectorError)
+
+
+class PartlySentError(Exception):
+    """The beginning of the text is already delivered, the reason is in __cause__"""
+    def __init__(self, unsent: str) -> None:
+        super().__init__('Only a part of the text was sent')
+        self.unsent = unsent
+
+
+def _join_unsent(source: str, text: str, rest: str, unsent: str) -> str:
+    """Put the end of the text back before the rest of the source it was cut from"""
+    gap = '\n'  # the cut was inside of a code block
+    if source.startswith(text) and source.endswith(rest):
+        gap = source[len(text):len(source) - len(rest)]
+    return unsent + gap + rest
+
+
+def _is_picture(data: Any) -> bool:
+    try:
+        return isinstance(data, bytes) and Image.open(BytesIO(data)).format in ('JPEG', 'PNG', 'WEBP')
+    except Exception:
+        return False
+
+
 class ReplySender:
     def __init__(
         self,
@@ -64,16 +96,25 @@ class ReplySender:
         settings: dict[str, Any],
         is_private: bool = True,
         prettify: bool = True,
-        speech_callback: Callable[[str], Awaitable[None]] | None = None
+        speech_callback: Callable[[str], Awaitable[None]] | None = None,
+        get_image: Callable[[str], Any] | None = None
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.settings = settings
         self.prettify = prettify
         self.speech_callback = speech_callback
+        self.get_image = get_image
         self.rich = prettify and settings['rich_messages'] and not speech_callback
         # Drafts exist only in private chats
         self.streaming = settings['streaming'] and is_private and not speech_callback
+
+        # Made for the text of the answer and not shown yet, the user must get them even if the model forgets about them
+        self.pending_images: dict[str, bytes] = {}
+
+        # What the user has to be told about at the end of the answer
+        self._missing_images: set[str] = set()
+        self._unconfirmed = 0
 
         self.buffer = ''
         self.status = ''
@@ -116,6 +157,12 @@ class ReplySender:
         except asyncio.CancelledError:
             if not self.stopped:
                 self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+                # Time is over, but what is already made has to reach the user
+                try:
+                    await asyncio.shield(self.finish())
+                except Exception as exc:
+                    logger.warning(f'Failed to send the rest of the answer: {type(exc).__name__}')
                 raise
 
     def stop(self) -> None:
@@ -140,8 +187,14 @@ class ReplySender:
 
     async def finish(self) -> None:
         self._closed = True
-        while self.buffer:
+        try:
+            # At least once: a message which is still on its way may have the pending pictures or return its text
             await self.flush()
+            while self.buffer:
+                await self.flush()
+        finally:
+            await self._send_photos(dict(self.pending_images))
+            await self._send_notices()
 
     @property
     def shows_progress(self) -> bool:
@@ -160,21 +213,131 @@ class ReplySender:
 
     async def _send_part(self, everything: bool = False) -> None:
         async with self._lock:
+            source = self.buffer
             text, rest = self._split()
             if not rest and not everything:
                 return
             self.buffer = rest
             if not text.strip():
                 return
-            await self._send_message(text)
+            try:
+                await self._send_message(text)
+            except PartlySentError as exc:
+                self.buffer = _join_unsent(source, text, rest, exc.unsent)
+                self.sent_anything = True
+                self._new_draft()
+                raise exc.__cause__
+            except Exception:
+                if not self.speech_callback:
+                    self.buffer = source  # finish() will try again
+                raise
             self.sent_anything = True
             self._new_draft()
 
     async def _send_message(self, text: str) -> None:
         if self.speech_callback:
-            await self.speech_callback(text)
+            # The model may repeat the markup of pictures from the history
+            text = strip_images(text)
+            if text.strip():
+                await self.speech_callback(text)
             return
 
+        images: dict[str, bytes] = {}
+        if self.rich:
+            markdown, image_ids, extra_ids = prepare_rich_message(text, self._has_image)
+            images = {x: self._find_image(x) for x in image_ids}
+            extra = {x: self._find_image(x) for x in extra_ids}
+            if images and await self._send_illustrated(markdown, images):
+                for image_id in images:
+                    self.pending_images.pop(image_id, None)
+                await self._send_photos(extra)
+                return
+            images.update(extra)
+
+        text = strip_images(text)
+        if text.strip():
+            try:
+                await self._send_text(text)
+            except PartlySentError:
+                # The rest of the text has no markup of pictures anymore, finish() will send them
+                self.pending_images.update(images)
+                raise
+        await self._send_photos(images)
+
+    def _has_image(self, image_id: str) -> bool:
+        if self._find_image(image_id) is not None:
+            return True
+        if self.get_image and self.get_image(image_id) is None:
+            self._missing_images.add(image_id)
+        return False
+
+    def _find_image(self, image_id: str) -> bytes | None:
+        data = self.pending_images.get(image_id) or (self.get_image(image_id) if self.get_image else None)
+        return data if _is_picture(data) else None
+
+    async def _send_illustrated(self, markdown: str, images: dict[str, bytes]) -> bool:
+        def send() -> Awaitable[Any]:
+            # Files are read during the request, a retry needs new ones
+            media = [
+                InputRichMessageMedia(key, InputMediaPhoto(InputFile(BytesIO(data), file_name='image.jpg')))
+                for key, data in images.items()
+            ]
+            return self.bot.send_rich_message(self.chat_id, InputRichMessage(markdown=markdown, media=media))
+        try:
+            await _call_with_retry(send)
+            return True
+        except Exception as exc:
+            logger.warning(f'Rich message with pictures was not sent: {getattr(exc, "description", type(exc).__name__)}')
+            if _may_be_delivered(exc):
+                self._unconfirmed += 1
+                return True
+            return False
+
+    async def _send_photos(self, images: dict[str, bytes]) -> None:
+        failed = 0
+        for image_id, image in images.items():
+            failed += not await self._send_photo(image)
+            self.pending_images.pop(image_id, None)
+        if failed:
+            await self._send_notice(
+                f'⚠️ Telegram had a problem with pictures of this answer ({failed}), they may be missing. '
+                'If you do not see them, ask me to show them again'
+            )
+
+    async def _send_notices(self) -> None:
+        missing, self._missing_images = len(self._missing_images), set()
+        unconfirmed, self._unconfirmed = self._unconfirmed, 0
+        if missing:
+            await self._send_notice(
+                f'⚠️ Some pictures of this answer ({missing}) are not available anymore. '
+                'Send them again if you need them'
+            )
+        if unconfirmed:
+            await self._send_notice(
+                f'⚠️ Telegram did not confirm the delivery of some messages of this answer ({unconfirmed}). '
+                'If a part of it is missing, ask me to repeat it'
+            )
+
+    async def _send_notice(self, text: str) -> None:
+        try:
+            await _call_with_retry(self.bot.send_message, self.chat_id, text)
+        except Exception as exc:
+            logger.warning(f'Failed to tell about a problem with the answer: {type(exc).__name__}')
+
+    async def _send_photo(self, image: bytes) -> bool:
+        for method in (self.bot.send_photo, self.bot.send_document):
+            try:
+                await _call_with_retry(lambda: method(self.chat_id, InputFile(BytesIO(image), file_name='image.jpg')))
+                return True
+            except Exception as exc:
+                logger.warning(f'Failed to send a picture: {getattr(exc, "description", type(exc).__name__)}')
+                # Too big pictures are accepted only as documents. With other errors, like a timeout, the picture
+                # may be already delivered
+                if getattr(exc, 'error_code', None) not in (400, 413):
+                    break
+        return False
+
+    async def _send_text(self, text: str) -> None:
         if self.rich:
             try:
                 await _call_with_retry(
@@ -185,13 +348,28 @@ class ReplySender:
                 if exc.error_code != 400:
                     raise
                 logger.warning(f'Rich message was not accepted: {exc.description}')
+            except RequestTimeout as exc:
+                if not _may_be_delivered(exc):
+                    raise
+                self._unconfirmed += 1
+                return
 
-        for part in split_text(text, MARKDOWN_LIMIT if self.prettify else PLAIN_LIMIT):
-            if not part.strip():
-                continue
-            if self.prettify and await self._send_markdown(part):
-                continue
-            await _call_with_retry(self.bot.send_message, self.chat_id, part)
+        sent = False
+        while text:
+            part, rest = split_head(text, MARKDOWN_LIMIT if self.prettify else PLAIN_LIMIT)
+            if part.strip():
+                try:
+                    if not self.prettify or not await self._send_markdown(part):
+                        await _call_with_retry(self.bot.send_message, self.chat_id, part)
+                except Exception as exc:
+                    if _may_be_delivered(exc):
+                        self._unconfirmed += 1
+                    elif sent:
+                        raise PartlySentError(text) from exc
+                    else:
+                        raise
+                sent = True
+            text = rest
 
     async def _send_markdown(self, text: str) -> bool:
         try:
@@ -244,7 +422,8 @@ class ReplySender:
                 return
 
             options = {'can_stop': True, 'keep_on_stop': True} if self.settings['stop_button'] else {}
-            text = close_fence(self.buffer) if self.buffer.strip() else ''
+            text = prepare_draft_images(self.buffer)
+            text = close_fence(text) if text.strip() else ''
             status = f'🔧 {self.status}…' if self.status else ''
 
             if self.rich and not self._draft_plain:
