@@ -343,6 +343,8 @@ class GeminiCall(LiveCall):
             await self._on_transcript('assistant', event['delta'])
         elif event_type == 'conversation.item.input_audio_transcription.completed':
             await self._on_transcript('user', event.get('transcript') or '')
+        elif event_type == 'response.created':
+            await self._notify('answer')
         elif event_type == 'input_audio_buffer.speech_started':
             # The rest of the answer is already on the page
             await self._notify('interrupted')

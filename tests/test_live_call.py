@@ -120,6 +120,8 @@ def test_gemini(monkeypatch):
         await provider.send('error', error={'code': 'session_option_ignored'})  # not fatal
         await provider.send('response.output_audio.delta', delta=base64.b64encode(AUDIO).decode())
         assert await page.receive_bytes() == AUDIO
+        await provider.send('response.created')
+        assert (await page.receive_json())['type'] == 'answer'
         await provider.send('input_audio_buffer.speech_started')
         assert (await page.receive_json())['type'] == 'interrupted'
         await provider.send('conversation.item.input_audio_transcription.completed', transcript='Weather?')

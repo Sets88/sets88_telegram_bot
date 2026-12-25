@@ -45,6 +45,7 @@ function showVoices() {
 
 async function loadModels() {
     try { choice = JSON.parse(localStorage.getItem(CHOICE_KEY)) || {}; } catch { /* the defaults are used */ }
+    el('noisy').checked = Boolean(choice.noisy);
     try {
         models = await (await fetch('api/models')).json();
         el('model').replaceChildren(...models.map(x => new Option(x.title + (x.photos ? ' · sees photos' : ''), x.id)));
@@ -79,14 +80,15 @@ async function startCall() {
         const context = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
         current.context = context;
         context.resume();
+        // Gain control makes the noise as loud as the voice in pauses
         const microphone = navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 }
         });
         microphone.then(stream => {
             current.stream = stream;
             if (call !== current) stream.getTracks().forEach(x => x.stop());
         }, () => {});
-        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=1')]);
+        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=2')]);
         if (call !== current) return;
 
         const node = new AudioWorkletNode(context, 'call', { outputChannelCount: [1] });
@@ -98,6 +100,8 @@ async function startCall() {
                 if (current.authorized) current.socket.send(data.audio);
             }
         };
+        current.node = node;
+        applyNoisy();
         connect(current, node);
         keepScreenOn(current);
     } catch (error) {
@@ -121,12 +125,13 @@ function connect(current, node) {
     socket.onmessage = ({ data }) => {
         if (call !== current) return;
         if (data instanceof ArrayBuffer) {
-            node.port.postMessage(data, [data]);
+            if (!current.skipping) node.port.postMessage(data, [data]);
             return;
         }
         const event = JSON.parse(data);
         if (event.type === 'started') onStarted(current, event);
         else if (event.type === 'interrupted') node.port.postMessage('clear');
+        else if (event.type === 'answer') current.skipping = false;
         else if (event.type === 'transcript') addCaption(event.speaker, event.text);
         else if (event.type === 'working') {
             current.working = event.active;
@@ -154,13 +159,30 @@ function onStarted(current, { limit, photos }) {
 
 function showState(current) {
     if (!current.started) return;
-    setStatus(current.working ? 'Looking it up…' : current.muted ? 'The microphone is off' : 'Speak, you can interrupt');
+    setStatus(current.working ? 'Looking it up…' : current.muted ? 'The microphone is off'
+        : el('noisy').checked ? 'Speak, tap the circle to interrupt' : 'Speak, you can interrupt');
 }
 
 function showLevel(current, { input, output }) {
     if (call !== current) return;
     const level = Math.min(1, Math.max(output, current.muted ? 0 : input * .6) * 1.6);
     el('orb').style.setProperty('--level', (1 + level * .45).toFixed(3));
+}
+
+// The voice of other people can't be told from the voice of the user, so listening is off while the model speaks
+function applyNoisy() {
+    call?.node?.port.postMessage({ blocked: el('noisy').checked });
+}
+
+function interrupt() {
+    if (!call?.started) return;
+    const current = call;
+    current.node.port.postMessage('clear');
+    // The rest of the answer is still coming, the model stops when it hears the user
+    current.skipping = true;
+    clearTimeout(current.skipTimer);
+    current.skipTimer = setTimeout(() => { current.skipping = false; }, 8000);
+    setStatus('Go ahead');
 }
 
 function toggleMute() {
@@ -234,6 +256,13 @@ el('photo').querySelector('input').addEventListener('change', event => {
     sendPhoto(event.target.files[0]);
     event.target.value = ''; // the same photo may be sent again
     call?.context?.resume();
+});
+el('orb').addEventListener('click', interrupt);
+el('noisy').addEventListener('change', () => {
+    choice.noisy = el('noisy').checked;
+    saveChoice();
+    applyNoisy();
+    if (call) showState(call);
 });
 el('model').addEventListener('change', () => { showVoices(); saveChoice(); });
 el('voice').addEventListener('change', saveChoice);
