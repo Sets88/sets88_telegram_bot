@@ -104,6 +104,8 @@ Bot will generate a full single-page app and open it right in Telegram
 "What unfinished games do I have?", "Add Dune to the books I will read", "Remind me about the dentist on Friday at 10"
 Set your token in the options → 📚 Interests, if the bot is connected to this app
 
+What the model can do is switched on and off in the options → 🛠 Capabilities
+
 ---
 
 🌐 **Web Apps**

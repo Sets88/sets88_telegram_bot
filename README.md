@@ -9,6 +9,7 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 ## 🛠️ Advanced Features
 - **Function Calling & Tools**: LLM models can call functions, generate images, search web
 - **Telegram Features**: Streaming answers with a stop button, rich messages, interactive charts and HTML widgets, questions about a replied message, quote or photo, each can be turned off per user
+- **Capabilities**: every user can switch off Interests, reading of web pages, the app creator, images, video, music and memory for the model
 - **Memory System**: AI remembers user preferences and information across conversations
 - **Video and Music Generation**: Google Veo 3.1, Seedance 2.6, Gemini Omni, Lyria 4, ElevenLabs Music and MiniMax songs, covers of your own audio
 - **Voice Processing**: Speech-to-text with Whisper or GPT-4o Transcribe, text-to-speech with MiniMax, Gemini 3.8 and ElevenLabs, the models are chosen in LLM preferences

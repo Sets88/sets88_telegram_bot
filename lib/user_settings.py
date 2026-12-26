@@ -19,6 +19,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'charts': True,
     'widgets': True,
     'reply_context': True,  # the model sees the message the user replies to
+    # What the model can do, see Capabilities in the options. Interests has its own switch below
+    'web_pages': True,
+    'web_apps': True,
+    'images': True,
+    'video': True,
+    'music': True,
+    'memory': True,
     # Media models used by LLM when the user has not named another one
     'drawing_model': 'flux-3.1-image',
     'video_model': 'gemini-omni-1.2-flash',
@@ -26,6 +33,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'tts_model': 'speech-2.8-turbo',  # also reads aloud in the Greek app
     'stt_model': 'whisper-1',  # recognizes voice messages
     'interests_token': '',  # gives access to the account of the user in Interests
+    'interests_enabled': True,  # can be switched off without removing the token
     'greek_level': 'A2',
     'greek_language': 'ru',  # Greek words are translated into it
 }
@@ -65,6 +73,10 @@ def get_settings(user_id: int) -> dict[str, Any]:
             settings['greek_language'] = DEFAULT_SETTINGS['greek_language']
         _cache[user_id] = settings
     return _cache[user_id]
+
+
+def is_capability_on(user_id: int | None, name: str) -> bool:
+    return not user_id or get_settings(user_id)[name]
 
 
 def set_setting(user_id: int, key: str, value: Any) -> None:

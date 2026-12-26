@@ -42,7 +42,7 @@ from replicate_module import (
     get_video_models
 )
 from interests_module import show_interests
-from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, get_token as get_interests_token
+from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, get_token as get_interests_token, is_connected as is_interests_connected
 from live_call_module import start_call
 from telebot_nav import TeleBotNav
 from logger import logger
@@ -68,8 +68,8 @@ AVAILABLE_LLM_MODELS = {
     '~openai/gpt-astra-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-astra-latest', 'or/gpt-astra', audio=True, documents=True),
     '~openai/gpt-sol-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-sol-latest', 'or/gpt-sol', documents=True),
     '~openai/gpt-luna-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-luna-latest', 'or/gpt-luna', documents=True),
-    'google/gemini-3.1-pro-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3.1-pro-preview', 'or/gemini-3.1-pro-preview', audio=True, documents=True),
-    'google/gemini-3-flash-preview': LLMModel(AIProvider.OPENROUTER, 'google/gemini-3-flash-preview', 'or/gemini-3-flash-preview', audio=True, documents=True),
+    '~google/gemini-pro-latest': LLMModel(AIProvider.OPENROUTER, '~google/gemini-pro-latest', 'or/gemini-pro', audio=True, documents=True),
+    '~google/gemini-flash-latest': LLMModel(AIProvider.OPENROUTER, '~google/gemini-flash-latest', 'or/gemini-flash', audio=True, documents=True),
     '~x-ai/grok-latest': LLMModel(AIProvider.OPENROUTER, '~x-ai/grok-latest', 'or/grok', documents=True),
     '~deepseek/deepseek-pro-latest': LLMModel(AIProvider.OPENROUTER, '~deepseek/deepseek-pro-latest', 'or/deepseek-pro'),
     'particle-ai/particle-1:free': LLMModel(AIProvider.OPENROUTER, 'particle-ai/particle-1:free', 'or/particle-1-free')
@@ -149,6 +149,11 @@ def get_enabled_features(user_id: int, is_private: bool) -> set[str]:
     """Tools which show something in the chat, Telegram allows widgets only in private chats"""
     settings = get_settings(user_id)
     return {name for name in ('charts', 'widgets') if settings[name] and is_private}
+
+
+def can_connect_interests(message: Message, user_id: int) -> bool:
+    # The token must not be sent to a group
+    return bool(message.chat.type == 'private' and get_interests_url() and is_permitted(user_id, 'can_use_tools'))
 
 
 def describe_error(exc: Exception) -> str:
@@ -243,7 +248,7 @@ def get_new_conversation_manager(botnav: TeleBotNav, message: Message) -> Conver
         tools = [x() for x in DEFAULT_TOOLS]
         manager.set_config_param('tools', tools)
 
-    if is_permitted(user_id, 'can_use_memory_tool'):
+    if is_permitted(user_id, 'can_use_memory_tool') and get_settings(user_id)['memory']:
         manager.set_config_param('memory', True)
 
     manager.set_user_id(user_id)
@@ -696,10 +701,72 @@ class LLMRouter:
         if not is_permitted(user_id, 'can_use_memory_tool'):
             return
 
+        cls._switch_memory(botnav, message)
+        await cls.show_memory_list(botnav, message)
+
+    @classmethod
+    def _switch_memory(cls, botnav: TeleBotNav, message: Message) -> None:
         conversation = get_or_create_conversation(botnav, message)
         conversation.config.memory = not conversation.config.memory
+        set_setting(botnav.get_user(message).id, 'memory', conversation.config.memory)
 
-        await cls.show_memory_list(botnav, message)
+    @classmethod
+    def _get_capabilities(cls, botnav: TeleBotNav, message: Message) -> dict[str, tuple[str, bool]]:
+        """Setting -> title and state, only what is allowed to the user"""
+        user_id = botnav.get_user(message).id
+        settings = get_settings(user_id)
+        can_use_tools = is_permitted(user_id, 'can_use_tools')
+        available = {
+            'interests_enabled': ('📚 Interests', can_use_tools and can_connect_interests(message, user_id)),
+            'web_pages': ('🌐 Web pages', can_use_tools),
+            'web_apps': ('📱 App creator', can_use_tools),
+            'images': ('🎨 Images', can_use_tools and get_drawing_models(user_id)),
+            'video': ('🎬 Video', can_use_tools and get_video_models(user_id)),
+            'music': ('🎵 Music', can_use_tools and get_music_models(user_id)),
+            'memory': ('💾 Memory', is_permitted(user_id, 'can_use_memory_tool')),
+        }
+        states = settings | {
+            'interests_enabled': is_interests_connected(user_id),
+            'memory': get_or_create_conversation(botnav, message).config.memory
+        }
+        return {key: (title, states[key]) for key, (title, is_available) in available.items() if is_available}
+
+    @classmethod
+    async def show_capabilities(cls, botnav: TeleBotNav, message: Message) -> None:
+        botnav.clean_next_handler(message)
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
+            f'{title} {"✅" if is_on else "❌"}': functools.partial(cls.toggle_capability, key)
+            for key, (title, is_on) in cls._get_capabilities(botnav, message).items()
+        }
+        buttons['⬅️ Back'] = cls.show_chat_options
+        await botnav.print_buttons(
+            message.chat.id,
+            buttons,
+            message_to_rewrite=message if message.from_user.is_bot else None,
+            text=(
+                'What the model can do. Switch off what you do not need, nothing is deleted: '
+                'the token of Interests, your apps and memory are kept.\n\n'
+                '🌐 Web pages - reading a page by its address. Web search is not affected, GPT reads pages with it\n'
+                '🎨 Images - drawing, editing and upscaling. Pictures found on the internet are still shown'
+            ),
+            row_width=1,
+        )
+
+    @classmethod
+    async def toggle_capability(cls, key: str, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        if key not in cls._get_capabilities(botnav, message):
+            # A button of an old message
+            await cls.show_capabilities(botnav, message)
+            return
+        if key == 'interests_enabled' and not get_interests_token(user_id):
+            await show_interests(cls.show_capabilities, botnav, message)
+            return
+        if key == 'memory':
+            cls._switch_memory(botnav, message)
+        else:
+            set_setting(user_id, key, not get_settings(user_id)[key])
+        await cls.show_capabilities(botnav, message)
 
     @classmethod
     async def toggle_prettyfy_answers(cls, botnav: TeleBotNav, message: Message) -> None:
@@ -881,9 +948,9 @@ class LLMRouter:
         prettyfy_answers = "✅" if message.state_data.get('prettify_answers', True) else "❌"
         speech_model = message.state_data.get('speech_model', 'Off')
         model_title = get_model_title(model)
+        can_connect = can_connect_interests(message, user_id)
+        interests_status = "✅" if is_interests_connected(user_id) else "⏸" if get_interests_token(user_id) else "❌"
         # Telegram opens Mini Apps only from private chats
-        can_connect = message.chat.type == 'private' and get_interests_url() and is_permitted(user_id, 'can_use_tools')
-        interests_status = "✅" if get_interests_token(user_id) else "❌"
         can_call = message.chat.type == 'private' and is_call_available(user_id)
 
         try:
@@ -899,6 +966,7 @@ class LLMRouter:
                     '🏁 Set system prompt': cls.request_set_system_prompt,
                     f'🤖 Model({model_title})': cls.show_models_list,
                     f'👥 Role({role})': cls.show_roles_list,
+                    '🛠 Capabilities': cls.show_capabilities if cls._get_capabilities(botnav, message) else None,
                     f'💾 Memory {memory_enabled}': cls.show_memory_list if memory_permited else None,
                     f'🗣️ Speech Model({speech_model})': cls.show_speech_models_list,
                     '🎛 LLM preferences': cls.show_llm_preferences if is_replicate_available(user_id) else None,

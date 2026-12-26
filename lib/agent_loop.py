@@ -134,6 +134,9 @@ class ToolGuard:
             return ToolResult(f'Unknown tool {call.name}. Available tools: {names}', True)
         if call.error:
             return ToolResult(call.error, True)
+        if not tool.is_enabled(conversation, extra_params):
+            # The model has seen it in the previous messages
+            return ToolResult(f'{call.name} is switched off by the user or not available, do not call it again', True)
 
         logger.info(f'Executing tool {call.name} with arguments {str(call.arguments)[:500]}')
         try:

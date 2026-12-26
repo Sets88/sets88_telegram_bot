@@ -93,6 +93,11 @@ def get_token(user_id: int | None) -> str:
     return get_settings(user_id)['interests_token'] if user_id else ''
 
 
+def is_connected(user_id: int | None) -> bool:
+    """There is a token and the user has not switched it off"""
+    return bool(get_token(user_id)) and get_settings(user_id)['interests_enabled']
+
+
 def _describe_error(status: int, text: str) -> str:
     try:
         detail = json.loads(text)['detail']
@@ -277,7 +282,7 @@ class SubAgentInterestsTool(SubAgentTool):
     agent_tools_classes = [InterestsReadTool, InterestsWriteTool, GetCurrentTimeAgentTool]
 
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return bool(get_base_url() and get_token(params.get('user_id')))
+        return bool(get_base_url() and is_connected(params.get('user_id')))
 
     async def get_system_prompt(self, params: dict[str, Any]) -> str:
         try:

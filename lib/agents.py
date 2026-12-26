@@ -26,6 +26,7 @@ from lib.permissions import get_allowed_replicate_models
 from logger import logger
 from lib.storage import write_text
 from lib.structs import AIProvider, ToolError, ToolParameter, ToolTargetError, MessageRole, MessageType
+from lib.user_settings import is_capability_on
 from lib.webapp_auth import is_valid_app_id
 from lib.chart_image import render_chart
 from lib.web_images import load_image
@@ -222,7 +223,7 @@ class ImageGenerationAgentTool(AgentTool):
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
         user_id: int = params.get('user_id')
 
-        if not user_id:
+        if not user_id or not is_capability_on(user_id, 'images'):
             return False
 
         return bool(get_drawing_models(user_id))
@@ -301,6 +302,24 @@ class ImageGenerationAgentTool(AgentTool):
         return json.dumps({'status': 'the image is already sent to the user', 'image_ids': image_ids})
 
 
+def get_media_capability(model_name: str) -> str | None:
+    """The switch of the user which this model depends on, speech and transcription have none"""
+    model = REPLICATE_MODELS[model_name]
+    if model['output_type'] == 'video':
+        return 'video'
+    if model['output_type'] in ('photo', 'file'):
+        return 'images'
+    if model['output_type'] == 'audio' and not model.get('is_speech'):
+        return 'music'
+    return None
+
+
+def get_media_models(user_id: int) -> list[str]:
+    """Models which are allowed to the user and not switched off by them"""
+    names = {x: get_media_capability(x) for x in get_allowed_replicate_models(user_id)}
+    return [name for name, capability in names.items() if not capability or is_capability_on(user_id, capability)]
+
+
 class ReplicateAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
@@ -319,19 +338,25 @@ class ReplicateAgentTool(AgentTool):
     )
 
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return bool(params.get('user_id') and get_allowed_replicate_models(params['user_id']))
+        return bool(params.get('user_id') and get_media_models(params['user_id']))
 
     def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
-        names = get_allowed_replicate_models(params['user_id'])
+        names = get_media_models(params['user_id'])
         tool = copy.copy(self)
         lines = [self.description]
+        switched_off = [x for x in ('images', 'video', 'music') if not is_capability_on(params['user_id'], x)]
+        if switched_off:
+            lines.append(
+                f'The user has switched off: {", ".join(switched_off)}. If they ask for it, say that it can be switched on '
+                'in the options, Capabilities.'
+            )
         for purpose, preferred, available in (
             ('video', manager.config.video_model, get_video_models(params['user_id'])),
             ('music', manager.config.music_model, get_music_models(params['user_id'])),
             ('speech', manager.config.tts_model, get_speech_models(params['user_id'])),
             ('transcription', manager.config.stt_model, get_transcription_models(params['user_id'])),
         ):
-            model = choose_model(preferred, available)
+            model = choose_model(preferred, [x for x in available if x in names])
             if model:
                 lines.append(
                     f'For {purpose} use {model}, it is chosen in the settings. Take another {purpose} model only if the '
@@ -419,7 +444,7 @@ class ReplicateAgentTool(AgentTool):
     ) -> str:
         user_id: int = params['user_id']
         model_name = params.get('model')
-        allowed = get_allowed_replicate_models(user_id)
+        allowed = get_media_models(user_id)
         if model_name not in allowed:
             raise ToolError(f'model {model_name} is not available, choose one of: {", ".join(allowed)}')
 
@@ -506,6 +531,9 @@ class FetchUrlAgentTool(AgentTool):
             ptype=str, required=True
         )
     }
+
+    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+        return is_capability_on(params.get('user_id'), 'web_pages')
 
     async def execute(
         self,
@@ -1111,4 +1139,4 @@ class SubAgentWebAppTool(SubAgentTool):
     agent_tools_classes = [CreateWebAppAgentTool, GetWebAppSourceTool, EditWebAppAgentTool]
 
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return bool(self.get_active_tools(manager, params))
+        return is_capability_on(params.get('user_id'), 'web_apps') and bool(self.get_active_tools(manager, params))

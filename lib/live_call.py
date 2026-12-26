@@ -16,7 +16,7 @@ import aiohttp
 from aiohttp import web
 
 import config
-from lib.agents import AgentTool, MemoryAgentTool
+from lib.agents import AgentTool, MemoryAgentTool, get_media_capability, get_media_models
 from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType
 from lib.live_call_chat import CallChat
 from lib.permissions import is_permitted
@@ -64,7 +64,7 @@ ABILITIES = {
     'web_search': 'search the web',
     'fetch_http_content': 'read web pages',
     'image_generation': 'draw and edit pictures',
-    'run_media_model': 'make videos, music and speech',
+    'run_media_model': 'work with media: {}',
     'show_chart': 'show charts',
     'show_widget': 'show interactive widgets',
     'subagent_webapp': 'create and change web apps',
@@ -261,7 +261,11 @@ class LiveCall:
     def _get_instructions(self) -> str:
         # Role or system prompt chosen in the options, and memory
         prompt = self.conversation.get_system_prompt()
-        names = [ABILITIES[x.name or x.type] for x in self._get_tools() if (x.name or x.type) in ABILITIES]
+        media = {get_media_capability(x) or 'speech' for x in get_media_models(self.user_id)}
+        names = [
+            ABILITIES[x.name or x.type].format(', '.join(sorted(media)))
+            for x in self._get_tools() if (x.name or x.type) in ABILITIES
+        ]
         abilities = ABILITIES_PROMPT.format(', '.join(names)) if names else ''
         prompt += f'\n\n{CALL_PROMPT.format(abilities=abilities)}\nToday is {datetime.now():%A, %d %B %Y}.'
         history = self._get_history()
