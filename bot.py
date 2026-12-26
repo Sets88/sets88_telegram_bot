@@ -81,12 +81,13 @@ async def start(botnav: TeleBotNav, message: Message) -> None:
 
     user_id = botnav.get_user(message).id
 
+    # Telegram opens Mini Apps only from private chats
     await botnav.print_buttons(
         message.chat.id,
         {
             '🧠 OpenAI': openai_module.start_openai if config.OPENAI_API_KEY else None,
             '🧠 LLM': llm_module.LLMRouter.run if config.OPENAI_API_KEY or config.ANTHROPIC_API_KEY else None,
-            '🇬🇷 Greek Learning': greek_learning_module.start_greek if config.GREEK_LEARNING_WEBAPP_URL else None,
+            '🇬🇷 Greek Learning': greek_learning_module.get_greek_page() if message.chat.type == 'private' else None,
             '💻 Replicate': replicate_module.start_replicate if is_replicate_available(user_id) else None,
             '📱 My Web Apps': webapp_apps_module.start_my_apps if config.WEBAPP_BASE_URL else None,
             '📼 Youtube-DL': youtube_dl_module.start_youtube_dl,

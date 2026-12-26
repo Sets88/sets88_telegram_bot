@@ -93,7 +93,7 @@ Use "English Translator" or "Greek" role for quality translations
 **11. Voice messages:**
 Send a voice message - bot will recognize speech and respond
 Models with 👂 hear your voice messages and audio files themselves, without recognition
-Press **📞 Live call** in the options to talk to a model like on the phone, if it is allowed to you. During the call you can minimize the page, write and send photos in the chat
+Press **📞 Live call** in the options to talk to a model like on the phone, if it is allowed to you. During the call you can minimize the page, write and send photos in the chat. The length of a call is limited
 Send an audio file and ask for its text, or ask to read a text aloud
 
 **12. Web app creation:**

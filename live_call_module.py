@@ -5,7 +5,6 @@ import os
 
 import aiohttp
 from aiohttp import web
-from telebot import types
 from telebot.types import Message, ReactionTypeEmoji, WebAppInfo
 
 import config
@@ -13,7 +12,7 @@ from lib.live_call import CALL_TYPES, MAX_PAGE_MESSAGE, PHOTO_PREFIX, active_cal
 from lib.reply_context import get_reply_context
 from lib.webapp_auth import is_user_allowed, validate_init_data
 from logger import logger
-from telebot_nav import TeleBotNav
+from telebot_nav import TeleBotNav, get_app_page
 
 
 PAGE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), 'webapp', 'call'))
@@ -28,17 +27,8 @@ PAGE_CSP = (
 )
 
 
-async def start_call(botnav: TeleBotNav, message: Message) -> None:
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton(
-        text='📞 Call', web_app=WebAppInfo(url=f"{config.WEBAPP_BASE_URL.rstrip('/')}/call/index.html")
-    ))
-    await botnav.bot.send_message(
-        message.chat.id,
-        f'Talk to the model by voice, up to {config.LIVE_CALL_MAX_MINUTES} minutes per call. '
-        'You can minimize the page during the call, write and send photos here:',
-        reply_markup=markup
-    )
+def get_call_page() -> WebAppInfo | None:
+    return get_app_page(f"{config.WEBAPP_BASE_URL.rstrip('/')}/call/index.html")
 
 
 async def handle_chat_message(botnav: TeleBotNav, message: Message) -> bool:
@@ -85,9 +75,12 @@ class LiveCallWebApp:
         )
 
     async def get_models(self, request: web.Request) -> web.Response:
-        return web.json_response([
-            {'id': x.model, 'title': x.title, 'photos': x.accepts_photos, 'voices': x.voices} for x in CALL_TYPES.values()
-        ])
+        return web.json_response({
+            'max_minutes': config.LIVE_CALL_MAX_MINUTES,
+            'models': [
+                {'id': x.model, 'title': x.title, 'photos': x.accepts_photos, 'voices': x.voices} for x in CALL_TYPES.values()
+            ]
+        })
 
     async def handle_call(self, request: web.Request) -> web.WebSocketResponse:
         page = web.WebSocketResponse(heartbeat=20, max_msg_size=MAX_PAGE_MESSAGE)

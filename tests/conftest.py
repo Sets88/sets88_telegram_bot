@@ -17,7 +17,7 @@ sys.modules.setdefault('config', SimpleNamespace(
     DEFAULT_LLM_MODEL='claude-haiku-5-5',
     INTERESTS_BASE_URL='https://interests.test',
     LIVE_CALL_MAX_MINUTES=15,
-    WEBAPP_BASE_URL='http://localhost:8180',
+    WEBAPP_BASE_URL='https://bot.test',
 ))
 
 from logger import logger  # noqa: E402

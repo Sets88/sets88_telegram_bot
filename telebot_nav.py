@@ -18,8 +18,14 @@ from telebot.types import InlineKeyboardMarkup
 from telebot.types import InlineKeyboardButton
 from telebot.types import Message
 from telebot.types import User
+from telebot.types import WebAppInfo
 
 from logger import logger
+
+
+def get_app_page(url: str) -> WebAppInfo | None:
+    """Value of a button which opens a Mini App. Telegram refuses the whole menu if the address is not https"""
+    return WebAppInfo(url=url) if url.startswith('https://') else None
 
 
 def throttle(delay: int):
@@ -203,7 +209,7 @@ class TeleBotNav:
     async def print_buttons(
         self,
         chat_id: int,
-        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]],
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]] | WebAppInfo | None],
         text: str = " ",
         message_to_rewrite: Message | None = None,
         row_width: int = 1,
@@ -212,10 +218,16 @@ class TeleBotNav:
         markup = InlineKeyboardMarkup()
         markup.row_width = row_width
 
+        items: list[InlineKeyboardButton] = []
         for x, y in buttons.items():
-            self.buttons[str(y.__hash__())] = y
+            if isinstance(y, WebAppInfo):
+                # Telegram opens the app itself, only in private chats
+                items.append(InlineKeyboardButton(x, web_app=y))
+            elif y:
+                self.buttons[str(y.__hash__())] = y
+                items.append(InlineKeyboardButton(x, callback_data=f'{y.__hash__()}'))
 
-        markup.add(*[InlineKeyboardButton(x, callback_data=f'{y.__hash__()}') for x, y in buttons.items() if y])
+        markup.add(*items)
         if message_to_rewrite:
             await self.bot.edit_message_text(
                 chat_id=chat_id,

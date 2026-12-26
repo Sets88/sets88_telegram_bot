@@ -5,8 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
+import config
 import llm_module
 from lib import user_roles, user_settings
+from greek_learning_module import get_greek_page
+from live_call_module import get_call_page
 from llm_module import DEFAULT_ROLE, LLMRouter
 from telebot_nav import TeleBotNav
 
@@ -209,6 +212,33 @@ def test_call_button(chat, monkeypatch, chat_type, is_allowed, expected):
     message = chat.make_message(True, chat=SimpleNamespace(id=1, type=chat_type))
     asyncio.run(LLMRouter.show_chat_options(chat, message))
     assert ('📞 Live call' in chat.buttons) is expected
+
+
+def test_apps_open_at_once(monkeypatch):
+    """The button is an app for Telegram, and there is none without https"""
+    monkeypatch.setattr(config, 'WEBAPP_BASE_URL', 'https://bot.test/')
+    nav = TeleBotNav('1:dummy')
+    sent = []
+
+    async def send_message(chat_id, text, reply_markup=None, **kwargs):
+        sent.extend(x for row in reply_markup.keyboard for x in row)
+    monkeypatch.setattr(nav.bot, 'send_message', send_message)
+
+    async def handler(botnav, message):
+        pass
+    asyncio.run(nav.print_buttons(1, {'Call': get_call_page(), 'Usual': handler, 'Hidden': None}))
+    call, usual = sent
+    assert call.web_app.url == 'https://bot.test/call/index.html' and call.callback_data is None
+    assert usual.web_app is None and nav.buttons[usual.callback_data] is handler
+
+    monkeypatch.setattr(config, 'WEBAPP_BASE_URL', 'http://localhost:8180')
+    assert get_call_page() is None
+
+    monkeypatch.setattr(config, 'GREEK_LEARNING_WEBAPP_URL', 'https://bot.test/greek/', raising=False)
+    assert get_greek_page().url == 'https://bot.test/greek/index.html'
+    for address in ('http://localhost:8180/greek/', '', None):
+        monkeypatch.setattr(config, 'GREEK_LEARNING_WEBAPP_URL', address)
+        assert get_greek_page() is None
 
 
 def test_builtin_role_turns_thinking_off(chat):

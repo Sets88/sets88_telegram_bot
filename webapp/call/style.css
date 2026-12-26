@@ -29,7 +29,7 @@ body.muted #orb { opacity: .5; }
 #status { font-weight: 600; text-align: center; }
 #timer { min-height: 1.45em; color: var(--muted); font-variant-numeric: tabular-nums; }
 
-#hint { max-width: 320px; margin-top: 12px; text-align: center; color: var(--muted); }
+#hint { max-width: 320px; margin-top: 12px; font-size: 14px; text-align: center; color: var(--muted); }
 
 footer {
     display: flex;
@@ -81,5 +81,10 @@ button:disabled { opacity: .5; }
 #mute { color: var(--text); background: var(--fill); }
 #mute[aria-pressed="true"] { color: var(--page); background: var(--text); }
 body.active #call { color: #fff; background: var(--bad); }
+
+@media (max-height: 600px) {
+    main { padding-top: 12px; }
+    #orb { width: 88px; height: 88px; margin: 12px 0 20px; }
+}
 
 @media (prefers-reduced-motion: reduce) { #orb { transform: none; } }

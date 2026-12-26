@@ -33,7 +33,9 @@ async function loadModels() {
     try { choice = JSON.parse(localStorage.getItem(CHOICE_KEY)) || {}; } catch { /* the defaults are used */ }
     el('noisy').checked = Boolean(choice.noisy);
     try {
-        models = await (await fetch('api/models')).json();
+        const options = await (await fetch('api/models')).json();
+        models = options.models;
+        el('limit').textContent = `Up to ${options.max_minutes} min per call. `;
         el('model').replaceChildren(...models.map(x => new Option(x.title + (x.photos ? ' · sees photos' : ''), x.id)));
         if (models.some(x => x.id === choice.model)) el('model').value = choice.model;
         showVoices();
@@ -141,7 +143,6 @@ function onStarted(current, { limit, ahead }) {
     tick();
     current.timer = setInterval(tick, 1000);
     el('mute').hidden = false;
-    el('hint').hidden = false;
     showState(current);
     tg?.HapticFeedback?.notificationOccurred?.('success');
 }
@@ -198,7 +199,6 @@ function endCall(reason) {
     document.body.classList.remove('active', 'muted');
     el('orb').style.removeProperty('--level');
     el('mute').hidden = true;
-    el('hint').hidden = true;
     el('mute').textContent = 'Mute';
     el('mute').setAttribute('aria-pressed', false);
     el('call').textContent = 'Call again';

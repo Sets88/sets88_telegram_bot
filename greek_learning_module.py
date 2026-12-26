@@ -3,48 +3,19 @@ Greek Learning Module - Telegram Bot Interface
 Provides bot commands and navigation for Greek word learning
 """
 
-from telebot.types import Message, WebAppInfo
-from telebot import types
+from telebot.types import WebAppInfo
 import os
 
 import config
 from typing import Any
-from telebot_nav import TeleBotNav
+from telebot_nav import TeleBotNav, get_app_page
 from logger import logger
 from lib.greek_learning import GreekLearningManager, ExerciseDirection
 from lib.user_helpers import get_user_display_name
 
 
-async def start_greek(botnav: TeleBotNav, message: Message) -> None:
-
-    try:
-        # Web App URL (will be configured in Phase 4)
-        web_app_url = getattr(config, 'GREEK_LEARNING_WEBAPP_URL', 'http://localhost:8080/greek/') + 'index.html'
-
-        # Create inline keyboard with Web App button
-        markup = types.InlineKeyboardMarkup()
-        web_app_button = types.InlineKeyboardButton(
-            text="🇬🇷 Open Greek Learning App",
-            web_app=WebAppInfo(url=web_app_url)
-        )
-        markup.add(web_app_button)
-
-        await botnav.bot.send_message(
-            message.chat.id,
-            "Click the button below to open the Greek Learning Web App! 🎓",
-            reply_markup=markup
-        )
-
-    except Exception as exc:
-        logger.exception(f"Error opening Web App: {exc}")
-        await botnav.bot.send_message(
-            message.chat.id,
-            "Web App is not available yet. Please try again later."
-        )
-
-    botnav.wipe_commands(message, preserve=['start'])
-    botnav.add_command(message, 'greek', '🇬🇷 Greek Learning', start_greek)
-    await botnav.send_commands(message)
+def get_greek_page() -> WebAppInfo | None:
+    return get_app_page((config.GREEK_LEARNING_WEBAPP_URL or '') + 'index.html')
 
 
 # ========== Web App Server & API ==========

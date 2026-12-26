@@ -332,7 +332,9 @@ def test_page(monkeypatch):
         html = await response.text()
         assert 'wss:' in response.headers['Content-Security-Policy']
         assert 'call.js' in html
-        models = await (await client.get('/call/api/models')).json()
+        options = await (await client.get('/call/api/models')).json()
+        models = options['models']
+        assert options['max_minutes'] == 15
         assert [x['id'] for x in models] == [GEMINI, GROK, GPT] and all(x['voices'] for x in models)
         assert (await client.get('/call/worklet.js')).status == 200
     run(monkeypatch, scenario)

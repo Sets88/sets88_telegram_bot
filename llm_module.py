@@ -43,7 +43,7 @@ from replicate_module import (
 )
 from interests_module import show_interests
 from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, is_connected as is_interests_connected
-from live_call_module import start_call
+from live_call_module import get_call_page
 from telebot_nav import TeleBotNav
 from logger import logger
 from help_content import HELP_CONTENT
@@ -967,7 +967,7 @@ class LLMRouter:
             await botnav.print_buttons(
                 message.chat.id,
                 {
-                    '📞 Live call': start_call if can_call else None,
+                    '📞 Live call': get_call_page() if can_call else None,
                     f'🎨 Prettify answers {prettyfy_answers}': cls.toggle_prettyfy_answers,
                     '✨ Telegram features': cls.show_telegram_features,
                     f'🎯 One Off {one_off_status}': cls.set_one_off,
