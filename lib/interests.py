@@ -52,6 +52,10 @@ movies (TV shows too) or books.
 Priority is from 0 (none) to 4 (critical), repeat is none, daily, weekly or monthly. Reminders are minutes before the deadline.
 - A deadline needs an offset and timezone (IANA name) of the user. If you don't know the time zone, use UTC and say it \
 in the report.
+- Texts of notes are markdown. Besides http(s) links may open apps: [Call Anna](tel:+35799123456), and also sms:, \
+mailto:, facetime:, geo:, maps:, tg:, whatsapp:, viber:, skype:, signal:, sip:, xmpp:, webcal:, magnet:, spotify:, steam:, \
+obsidian:, shortcuts:. Others are not shown as links. An address has no spaces (%20 instead), a phone number is only + and \
+digits. Write phone numbers and emails in notes as such links, but do not change the ones already there without being asked.
 - Secret notes are not available.
 
 Rules:
@@ -266,6 +270,7 @@ class SubAgentInterestsTool(SubAgentTool):
         'It is not needed for general questions which do not depend on what the user has, like the plot of a movie. '
         'The agent does not see this conversation, so the prompt must contain everything it needs: titles, years, statuses, '
         'full texts of notes, dates and the time zone if they are known, and the language of the user. '
+        'Notes are markdown and may have links which open apps, like [Call Anna](tel:+35799123456), sms:, mailto:, tg: or geo:. '
         'If the user wants to see posters or covers, ask it for their addresses and load them with load_images. '
         'Before deleting something the user has not clearly asked to delete, ask the user.'
     )
