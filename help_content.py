@@ -6,10 +6,11 @@ HELP_CONTENT = """
 • Reply to a message, its quoted part or a photo to ask about it
 • Send an audio file or reply to it to make a cover or a song from it
 
-**🎛 LLM preferences** - Models for media
+**🛠 Capabilities** - What the model can do and its settings
+• Interests, web pages, app creator, images, video, music and memory, each can be switched off, nothing is deleted
 • Which models draw, make videos and music, speak and recognize speech by default
 • The speech model also reads aloud in the Greek app, the recognition model also reads your voice messages
-• To use another one once, name it in your message
+• To use another model once, name it in your message
 
 **🎯 One Off** - One-time message mode
 • ✅ Enabled: Each message is processed independently without previous context
@@ -33,7 +34,7 @@ HELP_CONTENT = """
 
 **💾 Memory** - AI memory management
 • AI remembers your preferences, settings, and personal information
-• Access via Options → Memory to view or delete stored information
+• Access via Options → Capabilities → Memory to view or delete stored information
 • AI automatically saves relevant details during conversations
 
 **🤖 Model** - AI model selection
@@ -102,9 +103,7 @@ Bot will generate a full single-page app and open it right in Telegram
 
 **13. Interests:**
 "What unfinished games do I have?", "Add Dune to the books I will read", "Remind me about the dentist on Friday at 10"
-Set your token in the options → 📚 Interests, if the bot is connected to this app
-
-What the model can do is switched on and off in the options → 🛠 Capabilities
+Set your token in the options → 🛠 Capabilities → 📚 Interests, if the bot is connected to this app
 
 ---
 

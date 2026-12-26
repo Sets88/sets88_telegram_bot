@@ -132,10 +132,12 @@ def test_connecting(app):
 
     async def scenario():
         await LLMRouter.show_chat_options(chat, message)
+        await press('Capabilities')
         await press('Interests ❌')
         await press('token')
         await LLMRouter.show_chat_options(chat, message)  # the user has changed their mind
         assert 'next_handler' not in chat.state
+        await press('Capabilities')
         await press('Interests ❌')
         await press('token')
         # After a mistake the next message is still a secret
@@ -155,7 +157,7 @@ def test_connecting(app):
         assert 'switched off' in chat.text and get_token(1) == TOKEN
         assert not tool.is_enabled(manager, {'user_id': 1})
         await press('Back')
-        assert any('Interests ⏸' in x for x in chat.buttons)
+        assert any('Interests ❌' in x for x in chat.buttons)
         user_settings._cache.clear()
         await press('Interests')
         await press('Switch on')

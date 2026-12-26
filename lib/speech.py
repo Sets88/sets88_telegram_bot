@@ -1,4 +1,4 @@
-"""Speech recognition with the model chosen in "LLM preferences" """
+"""Speech recognition with the model chosen in "Capabilities" """
 from io import BytesIO
 
 from lib.llm import openai_instance

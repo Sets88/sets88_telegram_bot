@@ -354,22 +354,24 @@ def test_preferences_survive_a_new_conversation(run, router):  # noqa: F811
     conversation, _ = router.prepare([['ok']])
     assert conversation.config.music_model == 'lyria-4'
     chosen = {
-        '🎨 Drawing': 'gpt-image-1.5', '🎬 Video': 'veo-3.1', '🎵 Music': 'music-2.6',
+        '🎨 Images': 'gpt-image-1.5', '🎬 Video': 'veo-3.1', '🎵 Music': 'music-2.6',
         '🔊 Text to speech': 'gemini-3.8-flash-tts', '🎙 Speech to text': 'gpt-4o-transcribe'
     }
 
     async def scenario():
         await LLMRouter.show_chat_options(router.nav, make())
-        await router.nav.buttons[-1][1]['🎛 LLM preferences'](router.nav, make())
+        await router.nav.buttons[-1][1]['🛠 Capabilities'](router.nav, make())
         for title, name in chosen.items():
             menu = router.nav.buttons[-1][1]
             await next(y for x, y in menu.items() if x.startswith(title))(router.nav, make())
             models = router.nav.buttons[-1][1]
-            assert ('speech-2.8-turbo' in models) == (title == '🔊 Text to speech') and 'music-cover' not in models
+            assert any('speech-2.8-turbo' in x for x in models) == (title == '🔊 Text to speech') and 'music-cover' not in models
             await models[name](router.nav, make())
+            assert f'☑️ {name}' in router.nav.buttons[-1][1]
+            await router.nav.buttons[-1][1]['⬅️ Back'](router.nav, make())
 
     asyncio.run(scenario())
-    assert set(router.nav.buttons[-1][1]) == {*(f'{x}({y})' for x, y in chosen.items()), '⬅️ Back'}
+    assert all(any(b.startswith(f'{x}({y})') for b in router.nav.buttons[-1][1]) for x, y in chosen.items())
 
     llm_module.conversations.clear()
     user_settings._cache.clear()  # restart

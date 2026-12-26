@@ -42,7 +42,7 @@ from replicate_module import (
     get_video_models
 )
 from interests_module import show_interests
-from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, get_token as get_interests_token, is_connected as is_interests_connected
+from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, is_connected as is_interests_connected
 from live_call_module import start_call
 from telebot_nav import TeleBotNav
 from logger import logger
@@ -114,6 +114,9 @@ SPLIT_MESSAGE = 3900  # a longer message may be a part of a text split by Telegr
 PROMPT_PREVIEW = 1000
 
 OLD_CONVERSATION_TIMEOUT = 3600 # 1 hour
+
+# Switch of a capability -> the setting with its model
+CAPABILITY_MODELS = {'images': 'drawing_model', 'video': 'video_model', 'music': 'music_model'}
 
 CONV_PATH = os.path.join(os.path.dirname(__file__), "conv")
 
@@ -642,21 +645,23 @@ class LLMRouter:
         if not conversation.memory:
             conversation.load_memory()
 
-        memory_status = "✅" if conversation.config.memory else "❌"
         is_empty = not conversation.memory
 
         buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
             x: functools.partial(cls.show_memory, x) for x in conversation.memory.keys()
         }
-        buttons[f'🧠 Toggle Memory {memory_status}'] = cls.toggle_memory
-        buttons['⬅️ Back'] = cls.show_chat_options
+        buttons['⏸ Switch off' if conversation.config.memory else '▶️ Switch on'] = cls.toggle_memory
+        buttons['⬅️ Back'] = cls.show_capabilities
 
         await botnav.print_buttons(
             message.chat.id,
             buttons,
             row_width=1,
             message_to_rewrite=message,
-            text='User memory:' if not is_empty else 'User memory is empty.'
+            text=(
+                f'💾 Memory is {"on" if conversation.config.memory else "off, nothing is deleted"}. '
+                + ('It is empty.' if is_empty else 'What the model remembers about you, press to see or delete:')
+            )
         )
 
     @classmethod
@@ -734,20 +739,36 @@ class LLMRouter:
     @classmethod
     async def show_capabilities(cls, botnav: TeleBotNav, message: Message) -> None:
         botnav.clean_next_handler(message)
-        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
-            f'{title} {"✅" if is_on else "❌"}': functools.partial(cls.toggle_capability, key)
-            for key, (title, is_on) in cls._get_capabilities(botnav, message).items()
-        }
+        user_id = botnav.get_user(message).id
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {}
+        for key, (title, is_on) in cls._get_capabilities(botnav, message).items():
+            details = ''
+            if key in CAPABILITY_MODELS:
+                handler = functools.partial(cls.show_media_models, CAPABILITY_MODELS[key])
+                details = f'({cls._get_media_model(CAPABILITY_MODELS[key], botnav, message)})'
+            elif key == 'interests_enabled':
+                handler = functools.partial(show_interests, cls.show_capabilities)
+            elif key == 'memory':
+                handler = cls.show_memory_list
+            else:
+                handler = functools.partial(cls.toggle_capability, key)
+            buttons[f'{title}{details} {"✅" if is_on else "❌"}'] = handler
+        if is_replicate_available(user_id):
+            for key in ('tts_model', 'stt_model'):
+                title, get_models = MEDIA_PREFERENCES[key]
+                if get_models(user_id):
+                    current = cls._get_media_model(key, botnav, message)
+                    buttons[f'{title}({current})'] = functools.partial(cls.show_media_models, key)
         buttons['⬅️ Back'] = cls.show_chat_options
+
         await botnav.print_buttons(
             message.chat.id,
             buttons,
             message_to_rewrite=message if message.from_user.is_bot else None,
             text=(
-                'What the model can do. Switch off what you do not need, nothing is deleted: '
-                'the token of Interests, your apps and memory are kept.\n\n'
-                '🌐 Web pages - reading a page by its address. Web search is not affected, GPT reads pages with it\n'
-                '🎨 Images - drawing, editing and upscaling. Pictures found on the internet are still shown'
+                'What the model can do and its settings. Web pages and App creator are switched right here, '
+                'the others have their own menu.\n\n'
+                '🌐 Web pages - reading a page by its address. Web search is not affected, GPT reads pages with it'
             ),
             row_width=1,
         )
@@ -755,18 +776,13 @@ class LLMRouter:
     @classmethod
     async def toggle_capability(cls, key: str, botnav: TeleBotNav, message: Message) -> None:
         user_id = botnav.get_user(message).id
-        if key not in cls._get_capabilities(botnav, message):
-            # A button of an old message
-            await cls.show_capabilities(botnav, message)
-            return
-        if key == 'interests_enabled' and not get_interests_token(user_id):
-            await show_interests(cls.show_capabilities, botnav, message)
-            return
-        if key == 'memory':
-            cls._switch_memory(botnav, message)
-        else:
+        # Otherwise it is a button of an old message
+        if key in cls._get_capabilities(botnav, message):
             set_setting(user_id, key, not get_settings(user_id)[key])
-        await cls.show_capabilities(botnav, message)
+        if key in CAPABILITY_MODELS:
+            await cls.show_media_models(CAPABILITY_MODELS[key], botnav, message)
+        else:
+            await cls.show_capabilities(botnav, message)
 
     @classmethod
     async def toggle_prettyfy_answers(cls, botnav: TeleBotNav, message: Message) -> None:
@@ -858,45 +874,43 @@ class LLMRouter:
         )
 
     @classmethod
-    async def show_llm_preferences(cls, botnav: TeleBotNav, message: Message) -> None:
-        user_id = botnav.get_user(message).id
-        config_values = get_or_create_conversation(botnav, message).config
-        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {}
-
-        for key, (title, get_models) in MEDIA_PREFERENCES.items():
-            models = get_models(user_id)
-            if models:
-                preferred = getattr(config_values, key)
-                # Models of OpenAI are not in the list of Replicate
-                current = preferred if preferred in models else choose_model(preferred, models)
-                buttons[f'{title}({current})'] = functools.partial(cls.show_media_models, key)
-        buttons['⬅️ Back'] = cls.show_chat_options
-
-        await botnav.print_buttons(
-            message.chat.id,
-            buttons,
-            message_to_rewrite=message,
-            text=(
-                'Models which LLM uses by default. To use another one once, just name it in your message.\n\n'
-                '🔊 Text to speech also reads aloud in the Greek app, 🎙 speech to text also recognizes your voice messages:'
-            ),
-            row_width=1,
-        )
+    def _get_media_model(cls, key: str, botnav: TeleBotNav, message: Message) -> str:
+        models = MEDIA_PREFERENCES[key][1](botnav.get_user(message).id)
+        preferred = getattr(get_or_create_conversation(botnav, message).config, key)
+        # Models of OpenAI are not in the list of Replicate
+        return preferred if preferred in models else choose_model(preferred, models)
 
     @classmethod
     async def show_media_models(cls, key: str, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
         title, get_models = MEDIA_PREFERENCES[key]
-        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {
-            name: functools.partial(cls.switch_media_model, key, name)
-            for name in get_models(botnav.get_user(message).id)
+        current = cls._get_media_model(key, botnav, message)
+        buttons: dict[str, Callable[..., Coroutine[Any, Any, Any]]] = {}
+        text = title
+        for capability, model_key in CAPABILITY_MODELS.items():
+            if model_key == key:
+                is_on = get_settings(user_id)[capability]
+                buttons['⏸ Switch off' if is_on else '▶️ Switch on'] = functools.partial(cls.toggle_capability, capability)
+                text += f' is {"on" if is_on else "off"}'
+        buttons |= {
+            f'{"☑️ " if name == current else ""}{name}': functools.partial(cls.switch_media_model, key, name)
+            for name in get_models(user_id)
         }
-        buttons['⬅️ Back'] = cls.show_llm_preferences
+        buttons['⬅️ Back'] = cls.show_capabilities
 
+        notes = {
+            'drawing_model': 'It also edits and upscales pictures. Pictures found on the internet are shown even when it is off.',
+            'tts_model': 'It also reads aloud in the Greek app.',
+            'stt_model': 'It also recognizes your voice messages.',
+        }
         await botnav.print_buttons(
             message.chat.id,
             buttons,
             message_to_rewrite=message,
-            text=f'{title}, available models:',
+            text='\n\n'.join(x for x in (
+                text, notes.get(key),
+                'The model used by default. To use another one once, just name it in your message:'
+            ) if x),
             row_width=2,
         )
 
@@ -904,7 +918,7 @@ class LLMRouter:
     async def switch_media_model(cls, key: str, model_name: str, botnav: TeleBotNav, message: Message) -> None:
         set_setting(botnav.get_user(message).id, key, model_name)
         get_or_create_conversation(botnav, message).set_config_param(key, model_name)
-        await cls.show_llm_preferences(botnav, message)
+        await cls.show_media_models(key, botnav, message)
 
     @classmethod
     async def switch_speech_model(cls, model_name: str, botnav: TeleBotNav, message: Message) -> None:
@@ -943,13 +957,9 @@ class LLMRouter:
         conversation_length = len(conversation.messages)
         role = message.state_data.get('current_role', DEFAULT_ROLE)
         model = conversation.config.model
-        memory_permited = is_permitted(user_id, 'can_use_memory_tool')
-        memory_enabled = "✅" if conversation.config.memory else "❌"
         prettyfy_answers = "✅" if message.state_data.get('prettify_answers', True) else "❌"
         speech_model = message.state_data.get('speech_model', 'Off')
         model_title = get_model_title(model)
-        can_connect = can_connect_interests(message, user_id)
-        interests_status = "✅" if is_interests_connected(user_id) else "⏸" if get_interests_token(user_id) else "❌"
         # Telegram opens Mini Apps only from private chats
         can_call = message.chat.type == 'private' and is_call_available(user_id)
 
@@ -966,13 +976,10 @@ class LLMRouter:
                     '🏁 Set system prompt': cls.request_set_system_prompt,
                     f'🤖 Model({model_title})': cls.show_models_list,
                     f'👥 Role({role})': cls.show_roles_list,
-                    '🛠 Capabilities': cls.show_capabilities if cls._get_capabilities(botnav, message) else None,
-                    f'💾 Memory {memory_enabled}': cls.show_memory_list if memory_permited else None,
-                    f'🗣️ Speech Model({speech_model})': cls.show_speech_models_list,
-                    '🎛 LLM preferences': cls.show_llm_preferences if is_replicate_available(user_id) else None,
-                    f'📚 Interests {interests_status}': (
-                        functools.partial(show_interests, cls.show_chat_options) if can_connect else None
+                    '🛠 Capabilities': (
+                        cls.show_capabilities if cls._get_capabilities(botnav, message) or is_replicate_available(user_id) else None
                     ),
+                    f'🗣️ Speech Model({speech_model})': cls.show_speech_models_list,
                     '🔄 Reset conversation': cls.reset_conversation,
                     f'🧹 Clean conversation({conversation_length})': cls.clean_conversation,
                     '❓ Help': cls.show_help,

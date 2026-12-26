@@ -439,7 +439,7 @@ class GreekLearningManager:
         )
 
     def _get_speech_model(self) -> str:
-        """The model chosen in "LLM preferences" of the bot"""
+        """The model chosen in "Capabilities" of the bot"""
         preferred = get_settings(self.user_id)['tts_model']
         available = replicate_module.get_speech_models(self.user_id)
         # The app has a voice even for users who can not run Replicate models

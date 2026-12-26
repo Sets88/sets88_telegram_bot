@@ -9,15 +9,15 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 ## 🛠️ Advanced Features
 - **Function Calling & Tools**: LLM models can call functions, generate images, search web
 - **Telegram Features**: Streaming answers with a stop button, rich messages, interactive charts and HTML widgets, questions about a replied message, quote or photo, each can be turned off per user
-- **Capabilities**: every user can switch off Interests, reading of web pages, the app creator, images, video, music and memory for the model
+- **Capabilities**: one menu where every user switches Interests, reading of web pages, the app creator, images, video, music and memory, and chooses models for media
 - **Memory System**: AI remembers user preferences and information across conversations
 - **Video and Music Generation**: Google Veo 3.1, Seedance 2.6, Gemini Omni, Lyria 4, ElevenLabs Music and MiniMax songs, covers of your own audio
-- **Voice Processing**: Speech-to-text with Whisper or GPT-4o Transcribe, text-to-speech with MiniMax, Gemini 3.8 and ElevenLabs, the models are chosen in LLM preferences
+- **Voice Processing**: Speech-to-text with Whisper or GPT-4o Transcribe, text-to-speech with MiniMax, Gemini 3.8 and ElevenLabs, the models are chosen in Capabilities
 - **Greek Learning App**: exercises, cards, quizzes, a dungeon game and conversations by voice with corrections and pronunciation hints
 - **Image Analysis**: Upload and analyze images with AI
 - **Illustrated answers**: the model can put its drawings, charts, your photos and pictures from the internet (posters, covers) between paragraphs of a rich message
 - **Documents**: PDF is read by the model itself (models with 📄), Word, Excel, text files and code are turned into a text for any model
-- **Interests**: an agent which works with your account in the Interests app (games, movies, books, links and notes), every user sets their own API token in the LLM options. Set `INTERESTS_BASE_URL` in `config.json`
+- **Interests**: an agent which works with your account in the Interests app (games, movies, books, links and notes), every user sets their own API token in Capabilities. Set `INTERESTS_BASE_URL` in `config.json`
 - **Permissions System**: Granular access control per user and feature
 - **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian, and your own ones with a prompt, model and other parameters
 - **Video Downloads**: Support for various video hosting platforms
