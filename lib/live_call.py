@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import time
+from collections import Counter
 from datetime import datetime
 from typing import Any
 
@@ -21,6 +22,7 @@ from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType
 from lib.live_call_chat import CallChat
 from lib.permissions import is_permitted
 from lib.structs import ToolError, ToolParameter
+from lib.user_helpers import get_user_display_name
 from lib.user_settings import get_settings
 from logger import logger
 
@@ -56,7 +58,8 @@ ask the helper to send it to the chat."""
 TASK_PROMPT = """You help an assistant in a live voice call. You get the transcript of the call, it may contain \
 recognition mistakes and later corrections. Do what the user asked for last, use the tools for it and for fresh facts.
 Your answer will be said aloud: give only the facts, in 1-4 short sentences, in the language of the user, \
-without markup, ids and links. If a needed detail is unclear, say what to ask the user.
+without markup, ids and links. Say that something is done only if a tool has confirmed it in this very task, \
+whatever the assistant has said in the transcript. If a needed detail is unclear, say what to ask the user.
 Media, charts and apps made by the tools are already in the chat with the user, just say that they are there. \
 Links, lists, code and long texts can't be said aloud, send them with send_to_chat."""
 
@@ -68,14 +71,15 @@ ABILITIES = {
     'show_chart': 'show charts',
     'show_widget': 'show interactive widgets',
     'subagent_webapp': 'create and change web apps',
-    'subagent_interests': 'look into and change the Interests app of the user: games, movies, books, links and notes',
+    'subagent_interests': 'look into and change the Interests app of the user: games, movies, books, links, '
+        'notes, tasks and reminders',
     'memory': 'remember facts about the user',
 }
 
 ABILITIES_PROMPT = """
 Only the helper can do these things, you can't do them yourself: {}. When the user asks for any of them, call the helper \
 first, even if the request is tiny. Never say that something is done, saved or sent until the helper has confirmed it: \
-without the call nothing happens and the user is deceived."""
+without the call nothing happens and the user is deceived. When its answer comes, do not repeat what you have already said."""
 
 SLOW_ANSWER = 'It takes a while. Tell the user that it is in progress and go on talking, the result will come later.'
 FAILED_ANSWER = 'It was not possible to do it, tell the user about it.'
@@ -164,6 +168,7 @@ class LiveCall:
         self.tasks: set[asyncio.Task] = set()
         self.started = False
         self.ended = False
+        self.unhandled: Counter[str] = Counter()  # types of events, for the log
         self.replaced = asyncio.Event()
 
     async def run(self) -> None:
@@ -194,6 +199,10 @@ class LiveCall:
             if active_calls.get(self.user_id) is self:
                 del active_calls[self.user_id]
             self.ended = True
+            logger.info(
+                f'Live call of {self.user_id} with {self.model} has ended: {reason or "the user has hung up"}, '
+                f'events without handling: {dict(self.unhandled)}'
+            )
             await self._notify('ended', reason=reason)
             if self.started:
                 self.chat.send_text(f'📞 {reason or "The call is over"}')
@@ -203,6 +212,8 @@ class LiveCall:
 
     async def _save_transcript(self) -> None:
         """The chat goes on from the place where the call has ended"""
+        from llm_module import save_conversation_to_file
+
         phrases: list[tuple[str, str]] = []
         for speaker, text in self.transcript:
             if phrases and phrases[-1][0] == speaker:
@@ -216,6 +227,10 @@ class LiveCall:
         async with self.conversation.lock:
             for speaker, text in phrases:
                 self.conversation.add_message(MessageRole(speaker), text)
+            try:
+                save_conversation_to_file(f'{self.user_id}_{get_user_display_name(self.user_id)}', self.conversation)
+            except Exception as exc:
+                logger.exception(exc)
 
     async def _talk(self) -> str:
         """Returns why the call has ended"""
@@ -359,6 +374,7 @@ class LiveCall:
 
     async def _on_started(self) -> None:
         self.started = True
+        logger.info(f'Live call of {self.user_id} with {self.model} has started')
         await self._notify('started', limit=config.LIVE_CALL_MAX_MINUTES * 60, ahead=self.sends_ahead)
 
     async def add_photo(self, photo: str) -> bool:
@@ -438,9 +454,15 @@ class LiveCall:
                 await self.chat.close()
 
     async def _do_task(self, request: str) -> str:
+        logger.info(f'Task of a live call: {request[:500] or "from the transcript"}')
         try:
             async with asyncio.timeout(TASK_TIMEOUT):
-                return (await self._ask_llm(request)).strip() or FAILED_ANSWER
+                answer = (await self._ask_llm(request)).strip()
+            if not answer:
+                logger.error('The helper of a live call has given no answer')
+            else:
+                logger.info(f'Answer to the task of a live call: {answer[:500]}')
+            return answer or FAILED_ANSWER
         except Exception as exc:
             logger.exception(exc)
             return FAILED_ANSWER
@@ -500,8 +522,9 @@ class RealtimeCall(LiveCall):
             functions.append({
                 'type': 'function',
                 'name': 'remember',
-                'description': 'Saves a fact about the user forever. Call it every time when the user asks to remember '
-                    'or write down something, otherwise it will be lost after the call',
+                'description': 'Saves a fact about the user forever, like a name or a preference. Call it every time when '
+                    'the user asks to remember such a fact, otherwise it will be lost after the call. It reminds of nothing '
+                    'and is not a list of tasks: for reminders, tasks, notes and lists call ask_helper instead',
                 'parameters': {
                     'type': 'object',
                     'properties': {
@@ -516,7 +539,10 @@ class RealtimeCall(LiveCall):
     async def _remember(self, call_id: str, arguments: str) -> None:
         try:
             result = await MemoryAgentTool().execute(self.conversation, json.loads(arguments))
+            result += ' as a fact in the memory. If the user wanted a reminder, a task or a note, it is not created yet: call ask_helper'
+            logger.info(f'Live call has saved to the memory: {arguments[:500]}')
         except (ToolError, TypeError, ValueError) as exc:
+            logger.warning(f'Live call has not saved to the memory: {exc}, arguments: {arguments[:500]}')
             result = f'ERROR: it is not saved: {exc}'
         await self._send_result(call_id, result)
 
@@ -551,6 +577,10 @@ class RealtimeCall(LiveCall):
             await self._notify('answer')
         elif event_type == 'response.done':
             self.quiet.set()
+            response = event.get('response') or {}
+            # It is cancelled every time when the user interrupts
+            if response.get('status') in ('failed', 'incomplete'):
+                logger.error(f'Answer of a live call is {response["status"]}: {json.dumps(response.get("status_details"))[:500]}')
             if not self.is_calling:
                 self._on_phrase_end()
             elif not self.is_phrase_over and self.transcript[-1][0] == 'assistant':
@@ -567,6 +597,7 @@ class RealtimeCall(LiveCall):
             try:
                 request = str(json.loads(event['arguments'])['request'])
             except (KeyError, TypeError, ValueError):
+                logger.warning(f'Live call has asked the helper without a request: {str(event)[:500]}')
                 request = ''
             self._start_task(event['call_id'], request)
         elif event_type == 'session.updated':
@@ -574,6 +605,8 @@ class RealtimeCall(LiveCall):
             await self._send('response.create', response={'instructions': self._get_greeting()})
         elif event_type == 'openrouter.session.cost':
             self.cost = event.get('cost_dollars') or self.cost
+        else:
+            self.unhandled[event_type] += 1
 
     async def _hang_up(self) -> None:
         await super()._hang_up()
@@ -736,6 +769,8 @@ class GptLiveCall(LiveCall):
         elif event_type == 'session.closed':
             self._log_usage(event)
             raise CallEnd('The voice model has ended the call')
+        else:
+            self.unhandled[event_type] += 1
 
     def _log_usage(self, event: dict[str, Any]) -> None:
         self.closed = True

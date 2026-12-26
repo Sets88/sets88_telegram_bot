@@ -9,6 +9,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import json
+import time
 from collections import Counter
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -139,12 +140,15 @@ class ToolGuard:
             return ToolResult(f'{call.name} is switched off by the user or not available, do not call it again', True)
 
         logger.info(f'Executing tool {call.name} with arguments {str(call.arguments)[:500]}')
+        started = time.monotonic()
         try:
             # extra_params are the last: the model must not be able to override user_id
             result = await asyncio.wait_for(
                 tool.execute(conversation, call.arguments | extra_params), timeout=tool.timeout
             )
-            return ToolResult(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str))
+            content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+            logger.info(f'Tool {call.name} finished in {time.monotonic() - started:.1f}s: {content[:300]!r}')
+            return ToolResult(content)
         except ToolError as exc:
             logger.warning(f'Tool {call.name} failed: {exc}')
             return ToolResult(f'ERROR: {exc}', True, is_tool_broken=not isinstance(exc, ToolTargetError))

@@ -2,6 +2,9 @@
 import asyncio
 import base64
 import json
+import logging
+import os
+import tempfile
 from types import SimpleNamespace
 
 import aiohttp
@@ -124,7 +127,9 @@ def run(monkeypatch, scenario, status=None):
         assert not live_call.active_calls
     monkeypatch.setattr(llm_module, 'conversations', {})
     monkeypatch.setattr(config, 'USER_PERMISSIONS', {'1': {'can_use_live_calls': True}, 'default': {}})
-    asyncio.run(main())
+    with tempfile.TemporaryDirectory() as path:
+        monkeypatch.setattr(llm_module, 'CONV_PATH', path)
+        asyncio.run(main())
 
 
 async def connect(client, user_id=1, model=GEMINI, init_data=None):
@@ -371,6 +376,11 @@ def test_chat_is_a_part_of_the_call(monkeypatch):
         assert [x.role.value for x in messages] == ['user', 'assistant']
         assert 'Hello from the chat' in messages[0].content and 'image_id' in messages[0].content
         assert messages[1].content == 'It is a cat.'
+        # It is not lost if the bot is restarted before the next message
+        name, = os.listdir(llm_module.CONV_PATH)
+        with open(os.path.join(llm_module.CONV_PATH, name), encoding='utf-8') as fh:
+            saved = fh.read()
+        assert name.startswith('1_') and 'Hello from the chat' in saved and 'It is a cat.' in saved
         assert not await handle_chat_message(nav, make_message('the call is over'))
     run(monkeypatch, scenario)
 
@@ -444,6 +454,39 @@ def test_slow_task(monkeypatch, hang_up):
             await page.close()
         await until(lambda: not live_call.active_calls and not live_call.running_tasks)
     run(monkeypatch, scenario)
+
+
+def test_log(monkeypatch, caplog):
+    """Everything what the model does or fails to do can be found in the log"""
+    fake_llm(monkeypatch, '')
+
+    async def scenario(client, provider):
+        conversation = llm_module.get_user_conversation(provider.nav, 1)
+        conversation.set_config_param('memory', True)
+        conversation.memory = {}
+        monkeypatch.setattr(conversation, 'save_memory', lambda: None)
+        page, _ = await start(client)
+        tools = {x['name']: x['description'] for x in (await provider.wait('session.update'))['session']['tools']}
+        assert 'for reminders, tasks, notes and lists call ask_helper' in tools['remember']
+        for name, arguments in (
+            ('remember', '{"key": "task", "value": "fix notes"}'), ('remember', '['), ('ask_helper', '{"request": "add a task"}'), ('ask_helper', '[')
+        ):
+            await provider.send('response.function_call_arguments.done', name=name, call_id='c1', arguments=arguments)
+            output = (await provider.wait('conversation.item.create'))['item']['output']
+            assert name == 'ask_helper' or 'ERROR' in output or 'it is not created yet' in output
+        await provider.send('response.done', response={'status': 'failed', 'status_details': {'error': 'quota'}})
+        await provider.send('some.new.event')
+        await until(lambda: live_call.active_calls[1].unhandled)
+        await page.close()
+        await until(lambda: not live_call.active_calls)
+        await asyncio.sleep(.05)
+    with caplog.at_level(logging.INFO, logger='bot'):
+        run(monkeypatch, scenario)
+    for text in (
+        'has started', 'saved to the memory: {"key": "task"', 'has not saved to the memory', 'Task of a live call: add a task',
+        'has given no answer', 'without a request', 'is failed: {"error": "quota"}', 'the user has hung up', "'some.new.event': 1"
+    ):
+        assert text in caplog.text, text
 
 
 def test_split_update():
