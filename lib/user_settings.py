@@ -91,3 +91,9 @@ def set_setting(user_id: int, key: str, value: Any) -> None:
         write_json(_get_path(user_id), settings)
     except OSError as exc:
         logger.error(f'Failed to save settings: {exc}')
+
+
+def get_enabled_features(user_id: int, is_private: bool) -> set[str]:
+    """Tools which show something in the chat, Telegram allows widgets only in private chats"""
+    settings = get_settings(user_id)
+    return {name for name in ('charts', 'widgets') if settings[name] and is_private}

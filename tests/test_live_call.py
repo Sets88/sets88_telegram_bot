@@ -14,12 +14,14 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import config
-import llm_module
 import webapp_server
 from lib import live_call
 from lib.utils import mask_secrets
 from live_call_module import LiveCallWebApp, handle_chat_message
 from test_web_security import make_init_data
+from lib import call_session, conversation_store
+from lib.llm import MessageRole, MessageType
+from lib.tool_context import ToolContext
 
 
 AUDIO = b'\x01\x02' * 960
@@ -126,11 +128,11 @@ def run(monkeypatch, scenario, status=None):
             monkeypatch.setattr(live_call, 'LIVE_URL', str(upstream.make_url('/realtime')))
             async with asyncio.timeout(10):
                 await scenario(client, provider)
-        assert not live_call.active_calls
-    monkeypatch.setattr(llm_module, 'conversations', {})
+        assert not call_session.active_calls
+    monkeypatch.setattr(conversation_store, 'conversations', {})
     monkeypatch.setattr(config, 'USER_PERMISSIONS', {'1': {'can_use_live_calls': True}, 'default': {}})
     with tempfile.TemporaryDirectory() as path:
-        monkeypatch.setattr(llm_module, 'CONV_PATH', path)
+        monkeypatch.setattr(conversation_store, 'CONV_PATH', path)
         asyncio.run(main())
 
 
@@ -150,7 +152,7 @@ async def start(client, **kwargs):
 def fake_llm(monkeypatch, answer):
     questions = []
 
-    async def ask(self, request):
+    async def ask(self, request, context):
         questions.append((request, self.transcript))
         if isinstance(answer, Exception):
             raise answer
@@ -206,7 +208,7 @@ def test_grok(monkeypatch):
         session = (await provider.wait('session.update'))['session']
         assert session['audio']['output']['voice'] == 'eve'
         await provider.wait('response.create')
-        call = live_call.active_calls[1]
+        call = call_session.active_calls[1]
         sent = provider.nav.bot.sent
 
         # The phrase is recognized in several steps
@@ -253,7 +255,7 @@ def test_grok(monkeypatch):
         assert await handle_chat_message(provider.nav, make_message(photo='cat'))
         assert 'can not see photos' in sent[-1]
         await page.close()
-        await until(lambda: not live_call.active_calls)
+        await until(lambda: not call_session.active_calls)
     run(monkeypatch, scenario)
 
 
@@ -300,7 +302,7 @@ def test_refused_by_openrouter(monkeypatch):
     ('SILENCE_TIMEOUT', .1, 'suspended'), ('LIVE_CALL_MAX_MINUTES', .1 / 60, 'time limit'),
 ])
 def test_call_does_not_last_forever(monkeypatch, name, value, reason):
-    monkeypatch.setattr(live_call if hasattr(live_call, name) else config, name, value)
+    monkeypatch.setattr(call_session if hasattr(call_session, name) else config, name, value)
 
     async def scenario(client, provider):
         page = await connect(client)
@@ -373,14 +375,14 @@ def test_chat_is_a_part_of_the_call(monkeypatch):
         await until(lambda: any('It is a cat.' in x for x in nav.bot.sent))
 
         await page.close()
-        await until(lambda: any('📞' in x for x in nav.bot.sent) and not live_call.active_calls)
-        messages = llm_module.conversations[1].messages
+        await until(lambda: any('📞' in x for x in nav.bot.sent) and not call_session.active_calls)
+        messages = conversation_store.conversations[1].messages
         assert [x.role.value for x in messages] == ['user', 'assistant']
         assert 'Hello from the chat' in messages[0].content and 'image_id' in messages[0].content
         assert messages[1].content == 'It is a cat.'
         # It is not lost if the bot is restarted before the next message
-        name, = os.listdir(llm_module.CONV_PATH)
-        with open(os.path.join(llm_module.CONV_PATH, name), encoding='utf-8') as fh:
+        name, = os.listdir(conversation_store.CONV_PATH)
+        with open(os.path.join(conversation_store.CONV_PATH, name), encoding='utf-8') as fh:
             saved = fh.read()
         assert name.startswith('1_') and 'Hello from the chat' in saved and 'It is a cat.' in saved
         assert not await handle_chat_message(nav, make_message('the call is over'))
@@ -389,7 +391,7 @@ def test_chat_is_a_part_of_the_call(monkeypatch):
 
 def test_memory_is_saved_by_the_model_itself(monkeypatch):
     async def scenario(client, provider):
-        conversation = llm_module.get_user_conversation(provider.nav, 1)
+        conversation = conversation_store.get_conversation(1)
         conversation.set_config_param('memory', True)
         conversation.memory = {}
         saved = []
@@ -404,36 +406,36 @@ def test_memory_is_saved_by_the_model_itself(monkeypatch):
             assert item['call_id'] == 'c1' and item['output'].startswith(result)
         assert saved == [{'dog': 'Rex'}]
         await page.close()
-        await until(lambda: not live_call.active_calls)
+        await until(lambda: not call_session.active_calls)
     run(monkeypatch, scenario)
 
 
 def test_role_memory_and_history_get_into_the_call(monkeypatch):
     async def scenario(client, provider):
-        conversation = llm_module.get_user_conversation(provider.nav, 1)
+        conversation = conversation_store.get_conversation(1)
         conversation.set_config_param('system_prompt', 'You are a pirate')
         conversation.set_config_param('memory', True)
         conversation.memory = {'city': 'Limassol'}
-        conversation.add_message(live_call.MessageRole.USER, 'My ship is called Aurora')
+        conversation.add_message(MessageRole.USER, 'My ship is called Aurora')
         for kind, params in (('IMAGE', {'image_id': 'abc'}), ('DOCUMENT', {'file_name': 'map.pdf'})):
-            conversation.add_message(live_call.MessageRole.USER, 'base64', live_call.MessageType[kind], **params)
-        conversation.add_message(live_call.MessageRole.ASSISTANT, 'x' * 15_000)
+            conversation.add_message(MessageRole.USER, 'base64', MessageType[kind], **params)
+        conversation.add_message(MessageRole.ASSISTANT, 'x' * 15_000)
         page, _ = await start(client)
         prompt = (await provider.wait('session.update'))['session']['instructions']
         assert all(x in prompt for x in ('You are a pirate', 'Limassol', 'Aurora', 'voice call'))
         assert '[photo, image_id: abc' in prompt and '[PDF "map.pdf"' in prompt and 'base64' not in prompt
         await page.close()
         await provider.closed.wait()
-        await until(lambda: not live_call.active_calls)
+        await until(lambda: not call_session.active_calls)
     run(monkeypatch, scenario)
 
 
 @pytest.mark.parametrize('hang_up', [False, True])
 def test_slow_task(monkeypatch, hang_up):
-    monkeypatch.setattr(live_call, 'SLOW_TASK', .05)
+    monkeypatch.setattr(call_session, 'SLOW_TASK', .05)
     ready = []
 
-    async def ask(self, request):
+    async def ask(self, request, context):
         await until(lambda: ready)
         return 'The video is in the chat'
     monkeypatch.setattr(live_call.LiveCall, '_ask_llm', ask)
@@ -446,7 +448,7 @@ def test_slow_task(monkeypatch, hang_up):
         assert item['type'] == 'function_call_output' and item['output'] == live_call.SLOW_ANSWER
         if hang_up:
             await page.close()
-            await until(lambda: not live_call.active_calls)
+            await until(lambda: not call_session.active_calls)
         ready.append(True)
         if hang_up:
             await until(lambda: any('The video is in the chat' in x for x in provider.nav.bot.sent))
@@ -454,7 +456,7 @@ def test_slow_task(monkeypatch, hang_up):
             item = (await provider.wait('conversation.item.create'))['item']
             assert 'The video is in the chat' in item['content'][0]['text']
             await page.close()
-        await until(lambda: not live_call.active_calls and not live_call.running_tasks)
+        await until(lambda: not call_session.active_calls and not call_session.running_tasks)
     run(monkeypatch, scenario)
 
 
@@ -463,7 +465,7 @@ def test_log(monkeypatch, caplog):
     fake_llm(monkeypatch, '')
 
     async def scenario(client, provider):
-        conversation = llm_module.get_user_conversation(provider.nav, 1)
+        conversation = conversation_store.get_conversation(1)
         conversation.set_config_param('memory', True)
         conversation.memory = {}
         monkeypatch.setattr(conversation, 'save_memory', lambda: None)
@@ -478,9 +480,9 @@ def test_log(monkeypatch, caplog):
             assert name == 'ask_helper' or 'ERROR' in output or 'it is not created yet' in output
         await provider.send('response.done', response={'status': 'failed', 'status_details': {'error': 'quota'}})
         await provider.send('some.new.event')
-        await until(lambda: live_call.active_calls[1].unhandled)
+        await until(lambda: call_session.active_calls[1].unhandled)
         await page.close()
-        await until(lambda: not live_call.active_calls)
+        await until(lambda: not call_session.active_calls)
         await asyncio.sleep(.05)
     with caplog.at_level(logging.INFO, logger='bot'):
         run(monkeypatch, scenario)
@@ -492,13 +494,13 @@ def test_log(monkeypatch, caplog):
 
 
 def test_secrets_are_masked(monkeypatch, caplog):
-    async def ask(call, request):
+    async def ask(call, request, context):
         return 'The network Home has got 12345678' if 'Wi-Fi' in request else 'It is sunny'
     monkeypatch.setattr(live_call.LiveCall, '_ask_llm', ask)
     call = live_call.LiveCall.__new__(live_call.LiveCall)
     with caplog.at_level(logging.INFO, logger='bot'):
-        assert '12345678' in asyncio.run(call._do_task('QR code for Wi-Fi Home, 12345678 is the password'))
-        asyncio.run(call._do_task('What is the weather?'))
+        assert '12345678' in asyncio.run(call._do_task('QR code for Wi-Fi Home, 12345678 is the password', ToolContext()))
+        asyncio.run(call._do_task('What is the weather?', ToolContext()))
     assert '12345678' not in caplog.text and '*** Wi-Fi *** password ***' in caplog.text
     assert 'What is the weather?' in caplog.text and 'It is sunny' in caplog.text
 
@@ -532,3 +534,100 @@ def test_split_update():
     parts = live_call.split_update('Sentence number one. ' * 200)
     assert len(parts) == live_call.MAX_UPDATES and all(len(x) <= live_call.UPDATE_LENGTH for x in parts)
     assert all(x.endswith('.') for x in parts)
+
+
+@pytest.mark.parametrize('model', [GEMINI, GROK, GPT])
+def test_tapped_circle_drops_the_rest_of_the_answer(monkeypatch, model):
+    monkeypatch.setattr(live_call, 'ANSWER_GAP', .3)
+    is_gpt = model == GPT
+    prefix = 'session' if is_gpt else 'response'
+
+    async def scenario(client, provider):
+        async def play(sound):
+            await provider.send(f'{prefix}.output_audio.delta', item_id='a', delta=base64.b64encode(sound).decode())
+
+        page, _ = await start(client, model=model)
+        if not is_gpt:
+            await provider.send('response.created')
+            assert (await page.receive_json())['type'] == 'answer'
+        await play(AUDIO)
+        assert await page.receive_bytes() == AUDIO
+        await page.send_str('{"type":"interrupt"}')
+        assert (await page.receive_json())['type'] == 'interrupted'
+        await play(b'old!')
+        await play(b'old!')
+        if is_gpt:
+            await asyncio.sleep(.4)
+        else:
+            await provider.send('response.done')
+            await provider.send('response.created')
+        await play(AUDIO)
+        assert (await page.receive_json())['type'] == 'answer'
+        assert await page.receive_bytes() == AUDIO
+        if not is_gpt:
+            # Nothing is being said, so there is nothing to skip in the next answer
+            await provider.send('response.done')
+            await until(lambda: call_session.active_calls[1].quiet.is_set())
+            await page.send_str('{"type":"interrupt"}')
+            assert (await page.receive_json())['type'] == 'interrupted'
+            await play(AUDIO)
+            assert await page.receive_bytes() == AUDIO
+        await page.close()
+        await until(lambda: not call_session.active_calls)
+    run(monkeypatch, scenario)
+
+
+def test_tap_in_silence_does_not_mute_gpt_live(monkeypatch):
+    monkeypatch.setattr(live_call, 'ANSWER_GAP', .3)
+
+    async def scenario(client, provider):
+        async def play(sound):
+            await provider.send('session.output_audio.delta', delta=base64.b64encode(sound).decode())
+
+        async def tap():
+            await page.send_str('{"type":"interrupt"}')
+            assert (await page.receive_json())['type'] == 'interrupted'
+
+        page, _ = await start(client, model=GPT)
+        await tap()  # nothing has been said yet
+        await play(AUDIO)
+        assert await page.receive_bytes() == AUDIO
+        await asyncio.sleep(.4)
+        await tap()
+        await play(AUDIO)
+        assert await page.receive_bytes() == AUDIO
+
+        # An answer without pauses is not skipped forever
+        monkeypatch.setattr(live_call, 'SKIP_LIMIT', .2)
+        monkeypatch.setattr(live_call, 'ANSWER_GAP', 10)
+        await tap()
+        await play(b'old!')
+        await asyncio.sleep(.3)
+        await play(AUDIO)
+        assert (await page.receive_json())['type'] == 'answer'
+        assert await page.receive_bytes() == AUDIO
+        await page.close()
+        await until(lambda: not call_session.active_calls)
+    run(monkeypatch, scenario)
+
+
+def test_tasks_are_limited(monkeypatch):
+    ready = []
+
+    async def ask(self, request, context):
+        await until(lambda: ready)
+        return 'Done'
+    monkeypatch.setattr(live_call.LiveCall, '_ask_llm', ask)
+
+    async def scenario(client, provider):
+        page, _ = await start(client)
+        for number in range(call_session.MAX_TASKS + 1):
+            await provider.send('response.function_call_arguments.done', call_id=str(number), arguments='{"request": "x"}')
+        item = (await provider.wait('conversation.item.create'))['item']
+        assert item['call_id'] == str(call_session.MAX_TASKS) and item['output'] == call_session.TOO_MANY_TASKS
+        ready.append(True)
+        for _ in range(call_session.MAX_TASKS):
+            assert (await provider.wait('conversation.item.create'))['item']['output'] == 'Done'
+        await page.close()
+        await until(lambda: not call_session.active_calls and not call_session.running_tasks)
+    run(monkeypatch, scenario)

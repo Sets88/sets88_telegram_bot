@@ -2,6 +2,8 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 # Real config.json must not be needed to run the tests
@@ -20,8 +22,18 @@ sys.modules.setdefault('config', SimpleNamespace(
     WEBAPP_BASE_URL='https://bot.test',
 ))
 
+from lib import media_usage  # noqa: E402
 from logger import logger  # noqa: E402
 
 # Tests must not write to the log of the bot
 for handler in [x for x in logger.handlers if hasattr(x, 'baseFilename')]:
     logger.removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def media_usage_file(tmp_path, monkeypatch):
+    """Runs of paid models are counted in a file, tests must not touch the real one"""
+    path = str(tmp_path / 'media_usage.json')
+    monkeypatch.setattr(media_usage, 'get_path', lambda: path)
+    monkeypatch.setattr(media_usage, '_usage', None)
+    return path

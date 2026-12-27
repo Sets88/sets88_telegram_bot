@@ -1,88 +1,45 @@
 import asyncio
 import base64
-from typing import Callable, Coroutine, Type
+from typing import Callable, Coroutine
 import functools
-from types import SimpleNamespace
 from typing import Any
 from contextlib import aclosing
 from io import BytesIO
-import os
 
 from telebot.types import Message, MessageGenerationStopped
 from pydub import AudioSegment
 from telebot.asyncio_helper import ApiTelegramException
 
 import config
+from lib import conversation_store, user_roles
 from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType, LLMModel
 from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
+from lib.llm.errors import describe_error, is_context_exceeded
+from lib.llm_models import AVAILABLE_LLM_MODELS, get_model_title
+from lib.agents import OPENAI_IMAGE_MODELS
 from lib.audio import AudioError, get_audio, get_audio_title, load_audio, make_llm_audio
+from lib.conversation_store import CHAT_ROLES, DEFAULT_ROLE, apply_role, save_conversation
 from lib.documents import Document, DocumentError, describe_text, get_document, load_document
+from lib.interests import get_base_url as get_interests_url, is_connected as is_interests_connected
 from lib.live_call import is_call_available
+from lib.media_models import choose_model, get_drawing_models, get_music_models, get_video_models
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
 from lib.reply_context import get_replied_photo_id, get_replied_source, get_reply_context
 from lib.speech import OPENAI_STT_MODEL, recognize_speech
 from lib.speech_models import accepts_audio, get_call_models, get_speech_models, get_transcription_models
-from lib.storage import write_json
 from lib.telegram_format import RICH_OUTPUT_HINT
 from lib.telegram_reply import ReplySender, stop_generation
-from lib import user_roles
+from lib.tool_context import ToolContext
 from lib.user_roles import RoleError
-from lib.user_settings import DRAFT_INTERVALS, get_settings, set_setting
-from lib.utils import ConvEncoder
+from lib.user_settings import DRAFT_INTERVALS, get_enabled_features, get_settings, set_setting
 from lib.widgets import are_widgets_blocked
-from lib.chat_roles import get_chat_roles
-from lib.agents import (
-    OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool, AgentTool,
-    MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ReplicateAgentTool, ShowChartAgentTool, CreateQrCodeAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool, LoadImagesAgentTool
-)
-from lib.agents import OPENAI_IMAGE_MODELS
-from replicate_module import (
-    choose_model, get_drawing_models, get_music_models, get_video_models
-)
 from interests_module import show_interests
-from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, is_connected as is_interests_connected
 from live_call_module import get_call_page
 from telebot_nav import TeleBotNav
 from logger import logger
 from help_content import HELP_CONTENT
-from lib.user_helpers import get_user_display_name
 
-
-AVAILABLE_LLM_MODELS = {
-    'gpt-6-luna': LLMModel(AIProvider.OPENAI, 'gpt-6-luna', documents=True),
-    'gpt-6.2-sol': LLMModel(AIProvider.OPENAI, 'gpt-6.2-sol', documents=True),
-    'gpt-6.3-astra': LLMModel(AIProvider.OPENAI, 'gpt-6.3-astra', audio=True, documents=True),
-    'claude-haiku-5-5': LLMModel(AIProvider.ANTHROPIC, 'claude-haiku-5-5', documents=True),
-    'claude-sonnet-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-sonnet-5-6', documents=True),
-    'claude-opus-5-6': LLMModel(AIProvider.ANTHROPIC, 'claude-opus-5-6', documents=True),
-    'gpt-oss:20b': LLMModel(AIProvider.OLLAMA, 'gpt-oss-20-128k', vision=False),
-    'gemma4:26b': LLMModel(AIProvider.OLLAMA, 'gemma4:26b'),
-    'qwen4': LLMModel(AIProvider.OLLAMA, 'qwen4'),
-    'medgemma:27b': LLMModel(AIProvider.OLLAMA, 'medgemma:27b', thinking=False, tool_calling=False),
-    'qwen3:4b-instruct': LLMModel(AIProvider.OLLAMA, 'qwen3:4b-instruct', thinking=False, vision=False),
-    'anthropic/claude-haiku': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-haiku-latest', 'or/claude-haiku', documents=True),
-    'anthropic/claude-sonnet': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-sonnet-latest', 'or/claude-sonnet', documents=True),
-    'anthropic/claude-opus': LLMModel(AIProvider.OPENROUTER, '~anthropic/claude-opus-latest', 'or/claude-opus', documents=True),
-    '~openai/gpt-astra-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-astra-latest', 'or/gpt-astra', audio=True, documents=True),
-    '~openai/gpt-sol-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-sol-latest', 'or/gpt-sol', documents=True),
-    '~openai/gpt-luna-latest': LLMModel(AIProvider.OPENROUTER, '~openai/gpt-luna-latest', 'or/gpt-luna', documents=True),
-    '~google/gemini-pro-latest': LLMModel(AIProvider.OPENROUTER, '~google/gemini-pro-latest', 'or/gemini-pro', audio=True, documents=True),
-    '~google/gemini-flash-latest': LLMModel(AIProvider.OPENROUTER, '~google/gemini-flash-latest', 'or/gemini-flash', audio=True, documents=True),
-    '~x-ai/grok-latest': LLMModel(AIProvider.OPENROUTER, '~x-ai/grok-latest', 'or/grok', documents=True),
-    '~deepseek/deepseek-pro-latest': LLMModel(AIProvider.OPENROUTER, '~deepseek/deepseek-pro-latest', 'or/deepseek-pro'),
-    'particle-ai/particle-1:free': LLMModel(AIProvider.OPENROUTER, 'particle-ai/particle-1:free', 'or/particle-1-free')
-}
-
-CHAT_ROLES = get_chat_roles(AVAILABLE_LLM_MODELS, config.DEFAULT_LLM_MODEL)
-
-DEFAULT_TOOLS: list[Type[AgentTool]] = [
-    OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool,
-    MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ReplicateAgentTool, ShowChartAgentTool, CreateQrCodeAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool,
-    SubAgentInterestsTool, LoadImagesAgentTool
-]
 
 SPEECH_MODELS = [
     "alloy",
@@ -108,9 +65,6 @@ MEDIA_PREFERENCES: dict[str, tuple[str, Callable[[int], list[str]]]] = {
     'call_stt_model': ('📞 Recognition in calls', lambda user_id: get_call_models(user_id, 'is_transcription') if is_call_available(user_id) else []),
 }
 
-DEFAULT_ROLE = 'Assistant'
-DEFAULT_MAX_TOKENS = 32768
-
 MESSAGE_LIMIT = 4096
 SPLIT_MESSAGE = 3900  # a longer message may be a part of a text split by Telegram
 PROMPT_PREVIEW = 1000
@@ -119,10 +73,6 @@ OLD_CONVERSATION_TIMEOUT = 3600 # 1 hour
 
 # Switch of a capability -> the setting with its model
 CAPABILITY_MODELS = {'images': 'drawing_model', 'video': 'video_model', 'music': 'music_model'}
-
-CONV_PATH = os.path.join(os.path.dirname(__file__), "conv")
-
-conversations: dict[int, ConversationManager] = {}
 
 
 async def openai_send_speech(botnav: TeleBotNav, message: Message, text: str, speech_model: str) -> None:
@@ -135,43 +85,9 @@ async def openai_send_speech(botnav: TeleBotNav, message: Message, text: str, sp
     await botnav.bot.send_voice(message.chat.id, audio_file)
 
 
-def get_model_title(model: LLMModel) -> str:
-    title = (model.title or model.name) + ' '
-    if model.thinking:
-        title += "🧠"
-    if model.tool_calling:
-        title += "🔧"
-    if model.vision:
-        title += "👁️"
-    if model.audio:
-        title += "👂"
-    if model.documents:
-        title += "📄"
-    return title
-
-
-def get_enabled_features(user_id: int, is_private: bool) -> set[str]:
-    """Tools which show something in the chat, Telegram allows widgets only in private chats"""
-    settings = get_settings(user_id)
-    return {name for name in ('charts', 'widgets') if settings[name] and is_private}
-
-
 def can_connect_interests(message: Message, user_id: int) -> bool:
     # The token must not be sent to a group
     return bool(message.chat.type == 'private' and get_interests_url() and is_permitted(user_id, 'can_use_tools'))
-
-
-def describe_error(exc: Exception) -> str:
-    status = getattr(exc, 'status_code', None)
-    if status in (429, 503, 529):
-        return 'The model is overloaded or its limit is reached, try again later'
-    if status in (401, 403, 404):
-        return 'This model is not available, choose another one in the options'
-    return 'Something went wrong, try again later'
-
-
-def is_context_exceeded(exc: Exception) -> bool:
-    return getattr(exc, 'code', None) == 'context_length_exceeded' or 'prompt is too long' in str(exc)
 
 
 def get_available_models(botnav: TeleBotNav, message: Message) -> dict[str, LLMModel]:
@@ -196,71 +112,18 @@ def get_available_models(botnav: TeleBotNav, message: Message) -> dict[str, LLMM
 
 def get_or_create_conversation(botnav: TeleBotNav, message: Message) -> ConversationManager:
     user_id = botnav.get_user(message).id
-    if user_id not in conversations:
-        conversations[user_id] = get_new_conversation_manager(botnav, message)
-    return conversations[user_id]
+    if user_id not in conversation_store.conversations:
+        return start_conversation(botnav, message)
+    return conversation_store.get_conversation(user_id)
 
 
-def get_user_conversation(botnav: TeleBotNav, user_id: int) -> ConversationManager:
-    """For places without a message, for example a call from a Mini App"""
-    return get_or_create_conversation(botnav, SimpleNamespace(from_user=SimpleNamespace(id=user_id), state_data={}))
-
-
-def save_conversation_to_file(user: str, conversation: ConversationManager) -> None:
-    write_json(os.path.join(CONV_PATH, f"{user}_{conversation.id}.json"), conversation.dump(), cls=ConvEncoder)
-
-
-def get_role(user_id: int, name: str) -> dict[str, Any] | None:
-    if name in CHAT_ROLES:
-        return CHAT_ROLES[name]
-    role = user_roles.get_user_roles(user_id).get(name)
-    if role:
-        # The model may have been removed from the bot since then
-        model = AVAILABLE_LLM_MODELS.get(role['model']) or AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL]
-        return role | {'model': model}
-    return None
+def start_conversation(botnav: TeleBotNav, message: Message) -> ConversationManager:
+    message.state_data['current_role'] = DEFAULT_ROLE
+    return conversation_store.start_conversation(botnav.get_user(message).id)
 
 
 def set_role(botnav: TeleBotNav, message: Message, conversation: ConversationManager, name: str) -> None:
-    user_id = botnav.get_user(message).id
-    role = get_role(user_id, name)
-    if not role:
-        name = DEFAULT_ROLE
-        role = CHAT_ROLES[name]
-
-    message.state_data['current_role'] = name
-    conversation.set_config_param('system_prompt', role['system_prompt'])
-    if 'one_off' in role:
-        conversation.set_config_param('one_off', role['one_off'])
-
-    model: LLMModel | None = role.get('model')
-    if not model or not is_llm_model_allowed(user_id, model):
-        model = AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL]
-    conversation.set_model(model)
-    # After the model: it turns thinking on
-    if 'thinking' in role:
-        conversation.set_config_param('thinking', role['thinking'])
-
-
-def get_new_conversation_manager(botnav: TeleBotNav, message: Message) -> ConversationManager:
-    manager = ConversationManager()
-
-    set_role(botnav, message, manager, DEFAULT_ROLE)
-    manager.set_config_param('max_tokens', DEFAULT_MAX_TOKENS)
-    user_id = botnav.get_user(message).id
-
-    if is_permitted(user_id, 'can_use_tools'):
-        tools = [x() for x in DEFAULT_TOOLS]
-        manager.set_config_param('tools', tools)
-
-    if is_permitted(user_id, 'can_use_memory_tool') and get_settings(user_id)['memory']:
-        manager.set_config_param('memory', True)
-
-    manager.set_user_id(user_id)
-    for name in MEDIA_PREFERENCES:
-        manager.set_config_param(name, get_settings(user_id)[name])
-
-    return manager
+    message.state_data['current_role'] = apply_role(botnav.get_user(message).id, conversation, name)
 
 
 def encode_jpg_image(image: bytes):
@@ -500,8 +363,7 @@ class RoleEditor:
 class LLMRouter:
     @classmethod
     async def reset_conversation(cls, botnav: TeleBotNav, message: Message) -> None:
-        user_id = botnav.get_user(message).id
-        conversations[user_id] = get_new_conversation_manager(botnav, message)
+        start_conversation(botnav, message)
 
         if message.state_data:
             message.state_data.pop('delayed_message', None)
@@ -1257,14 +1119,12 @@ class LLMRouter:
 
         async def generate() -> None:
             answer = conversation.make_request(
-                extra_params={
-                    'botnav': botnav,
-                    'user_id': user.id,
-                    'features': get_enabled_features(user.id, is_private),
-                    'processing_callback': show_typing,
-                    'status_callback': sender.set_status,
-                    'inline_images': sender.pending_images if sender.rich else None
-                }
+                ToolContext(
+                    user_id=user.id, chat_id=chat_id, botnav=botnav,
+                    features=get_enabled_features(user.id, is_private),
+                    inline_images=sender.pending_images if sender.rich else None,
+                    processing_callback=show_typing, status_callback=sender.set_status
+                )
             )
             async with aclosing(answer):
                 async for chunk in answer:
@@ -1303,7 +1163,7 @@ class LLMRouter:
             # Otherwise the stopped question would be answered together with the next one
             conversation.add_message(role=MessageRole.ASSISTANT, content='(stopped by the user)')
 
-        save_conversation_to_file(f'{user.id}_{get_user_display_name(user.id)}', conversation)
+        save_conversation(user.id, conversation)
 
         if error is None:
             return

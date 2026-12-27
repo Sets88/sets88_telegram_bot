@@ -17,6 +17,7 @@ from lib.structs import ToolError
 from llm_module import LLMRouter
 from telebot_nav import TeleBotNav
 from test_user_roles import Chat
+from lib.tool_context import ToolContext
 
 
 TOKEN = 'int_' + 'a' * 43
@@ -85,25 +86,27 @@ def test_reference():
 
 def test_requests(app):
     user_settings.set_setting(1, 'interests_token', TOKEN)
-    read = functools.partial(InterestsReadTool().execute, None)
-    write = functools.partial(InterestsWriteTool().execute, None)
+    read, write = (
+        lambda params, tool=tool: tool.execute(None, params, ToolContext(user_id=1))
+        for tool in (InterestsReadTool(), InterestsWriteTool())
+    )
 
     async def scenario():
         query = {'archived': True, 'tag': ['a', 'b'], 'q': None}
-        await read({'user_id': 1, 'path': '/api/notes/list', 'query': query})
-        assert await write({'user_id': 1, 'method': 'put', 'path': '/api/links/3', 'body': {'title': 'я'}}) == 'done'
-        await write({'user_id': 1, 'method': 'PUT', 'path': '/api/links/3', 'query': {'tag': ['a']}, 'body': {}})
+        await read({'path': '/api/notes/list', 'query': query})
+        assert await write({'method': 'put', 'path': '/api/links/3', 'body': {'title': 'я'}}) == 'done'
+        await write({'method': 'PUT', 'path': '/api/links/3', 'query': {'tag': ['a']}, 'body': {}})
         for params, error in (
             ({'path': '/api/games/../tokens'}, 'not available'), ({'path': '/api/games', 'query': 'x'}, 'JSON objects'),
             ({'path': '/api/links/1'}, 'answered 302')  # the token is not sent anywhere else
         ):
             with pytest.raises(ToolError, match=error):
-                await read({'user_id': 1} | params)
+                await read(params)
         with pytest.raises(ToolError, match='method'):
-            await write({'user_id': 1, 'method': 'GET', 'path': '/api/games'})
+            await write({'method': 'GET', 'path': '/api/games'})
         user_settings.set_setting(1, 'interests_token', 'int_old')
         with pytest.raises(ToolError, match='does not accept the token'):
-            await read({'user_id': 1, 'path': '/api/games/list'})
+            await read({'path': '/api/games/list'})
     app.run(scenario)
     assert app.requests[0][1] == '/api/notes/list?archived=true&tag=a&tag=b' and len(app.requests) == 5
     assert app.requests[2][:2] == ('PUT', '/api/links/3?tag=a')
@@ -111,10 +114,10 @@ def test_requests(app):
 
 def test_agent_knows_the_api(app):
     tool, manager = SubAgentInterestsTool(), ConversationManager()
-    params = {'user_id': 1}
+    params = ToolContext(user_id=1)
     assert not tool.is_enabled(manager, params)
     user_settings.set_setting(1, 'interests_token', TOKEN)
-    assert tool.is_enabled(manager, params) and not tool.is_enabled(manager, {'user_id': 2})
+    assert tool.is_enabled(manager, params) and not tool.is_enabled(manager, ToolContext(user_id=2))
     prompt = app.run(lambda: tool.get_system_prompt(params))
     assert 'PUT /api/links/{link_id}' in prompt and '{url}' not in prompt and TOKEN not in prompt
 
@@ -155,18 +158,18 @@ def test_connecting(app):
         await press('Interests')
         await press('Switch off')
         assert 'switched off' in chat.text and get_token(1) == TOKEN
-        assert not tool.is_enabled(manager, {'user_id': 1})
+        assert not tool.is_enabled(manager, ToolContext(user_id=1))
         await press('Back')
         assert any('Interests ❌' in x for x in chat.buttons)
         user_settings._cache.clear()
         await press('Interests')
         await press('Switch on')
-        assert 'Status: connected' in chat.text and tool.is_enabled(manager, {'user_id': 1})
+        assert 'Status: connected' in chat.text and tool.is_enabled(manager, ToolContext(user_id=1))
         await press('Switch off')
         await press('token')
         await send(TOKEN)
-        assert tool.is_enabled(manager, {'user_id': 1})  # a new token is meant to be used
+        assert tool.is_enabled(manager, ToolContext(user_id=1))  # a new token is meant to be used
         await press('Remove token')
-        assert not get_token(1) and not tool.is_enabled(manager, {'user_id': 1})
+        assert not get_token(1) and not tool.is_enabled(manager, ToolContext(user_id=1))
         assert not any('Switch' in title and handler for title, handler in chat.buttons.items())
     app.run(scenario)

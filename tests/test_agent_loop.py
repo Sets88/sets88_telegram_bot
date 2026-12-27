@@ -17,6 +17,7 @@ from lib.agents import AgentTool, AntropicWebSearchAgentTool, OpenAiWebSearchAge
 from lib.llm.anthropic_provider import AnthropicConverter
 from lib.llm.openai_provider import OpenRouterConverter
 from lib.structs import AIProvider, LLMModel, MessageRole, MessageType, ToolError, ToolParameter, ToolTargetError
+from lib.tool_context import ToolContext
 
 
 PROVIDERS = [AIProvider.ANTHROPIC, AIProvider.OPENAI, AIProvider.OLLAMA]
@@ -32,9 +33,11 @@ class EchoTool(AgentTool):
     def __init__(self, failing=False):
         self.failing = failing
         self.calls = []
+        self.users = []
 
-    async def execute(self, conversation, params):
+    async def execute(self, conversation, params, context):
         self.calls.append(params)
+        self.users.append(context.user_id)
         if self.failing:
             raise ToolError('service is down')
         return f'echo {params["text"]}'
@@ -158,7 +161,7 @@ def run(provider, script, tools=(), conversation=None, scenario=None):
             conv.ollama_instance.client = ollama.AsyncClient(host=url)
             if scenario:
                 return await scenario(conv), conv, server
-            chunks = [x async for x in conv.make_request({'user_id': 1})]
+            chunks = [x async for x in conv.make_request(ToolContext(user_id=1))]
             return chunks, conv, server
     return asyncio.run(main())
 
@@ -185,7 +188,7 @@ def test_rare_tool(provider):
     async def scenario(conversation):
         async def status(name):
             statuses.append(name)
-        return [x async for x in conversation.make_request({'user_id': 1, 'status_callback': status})]
+        return [x async for x in conversation.make_request(ToolContext(user_id=1, status_callback=status))]
     chunks, conversation, server = run(provider, [
         {'calls': [{'name': 'get_tool_details', 'input': {'names': ['rare']}}]},
         {'calls': [use(name='rare', arguments={'text': 'a', 'user_id': 2})]},
@@ -193,7 +196,7 @@ def test_rare_tool(provider):
     ], [EchoTool(), tool], scenario=scenario)
     assert chunks[-1] == 'done' and statuses == ['get_tool_details', 'rare']
     # The model can't replace the user
-    assert [(x['text'], x['user_id']) for x in tool.calls] == [('a', 1)]
+    assert [x['text'] for x in tool.calls] == ['a'] and tool.users == [1]
     first = json.dumps(server.requests[0]['tools'])
     assert 'one line' in first and 'the long description' not in first and first == json.dumps(server.requests[2]['tools'])
     results = [x.content for x in conversation.messages if x.content_type == MessageType.TOOL_RESULT]
@@ -206,10 +209,10 @@ def test_rare_tool(provider):
 def test_claude_is_asked_to_cache(one_off):
     conversation = make_conversation(AIProvider.ANTHROPIC, [EchoTool()])
     conversation.set_config_param('one_off', one_off)
-    assert ('cache_control' in AnthropicConverter(conversation).get_request_parameters({'user_id': 1})) != one_off
+    assert ('cache_control' in AnthropicConverter(conversation).get_request_parameters(ToolContext(user_id=1))) != one_off
     for name, is_claude in (('~anthropic/claude-haiku-latest', True), ('anthropic/claude', True), ('~google/gemini', False)):
         conversation.set_model(LLMModel(AIProvider.OPENROUTER, name))
-        data = OpenRouterConverter(conversation).get_request_parameters({'user_id': 1})
+        data = OpenRouterConverter(conversation).get_request_parameters(ToolContext(user_id=1))
         assert ('extra_body' in data) == (is_claude and not one_off)
 
 
@@ -219,7 +222,7 @@ def test_wrong_calls_of_rare_tools():
 
     def execute(tool_name='run_tool', /, **arguments):
         call = agent_loop.ToolCall('1', tool_name, arguments)
-        return asyncio.run(agent_loop.ToolGuard().run(conversation, call, {'user_id': 1}))
+        return asyncio.run(agent_loop.ToolGuard().run(conversation, call, ToolContext(user_id=1)))
 
     for arguments, error in (({}, 'text is required'), ({'text': 'a', 'kind': 'c'}, 'kind has to be one of: a, b')):
         result = execute(name='rare', arguments=arguments)
@@ -235,13 +238,13 @@ def test_wrong_calls_of_rare_tools():
     guard = agent_loop.ToolGuard()
     for broken in ('{"text": "a "b""}', '{"text": "a', '["a"]'):
         call = agent_loop.ToolCall('1', 'run_tool', {'name': 'rare', 'arguments': broken})
-        result = asyncio.run(guard.run(conversation, call, {'user_id': 1}))
+        result = asyncio.run(guard.run(conversation, call, ToolContext(user_id=1)))
         assert result.is_error and 'JSON' in result.content and 'required' not in result.content
     assert not guard.refused
 
     guard = agent_loop.ToolGuard()
     call = agent_loop.ToolCall('1', 'run_tool', {'name': 'rare', 'arguments': {'text': 'x'}})
-    results = [asyncio.run(guard.run(conversation, call, {'user_id': 1})) for _ in range(2)]
+    results = [asyncio.run(guard.run(conversation, call, ToolContext(user_id=1))) for _ in range(2)]
     assert 'already executed' in results[1].content
 
 
@@ -252,7 +255,7 @@ def test_parallel_tools_and_history(provider):
         provider, [{'text': ['Let me ', 'check'], 'calls': [call('a'), call('b')]}, {'text': ['Done']}], [tool]
     )
     assert chunks == ['Let me ', 'check', None, 'Done']
-    assert [x['text'] for x in tool.calls] == ['a', 'b'] and tool.calls[0]['user_id'] == 1
+    assert [x['text'] for x in tool.calls] == ['a', 'b'] and tool.users[0] == 1
     assert [x.content_type.value for x in conv.messages] == [
         'text', 'text', 'tool_use', 'tool_use', 'tool_result', 'tool_result', 'text'
     ]
@@ -269,7 +272,7 @@ def test_parallel_tools_and_history(provider):
 
     # The next question is built from the neutral history
     conv.add_message(MessageRole.USER, 'next')
-    request = conv.converters[provider].get_request_parameters({})
+    request = conv.converters[provider].get_request_parameters(ToolContext())
     if provider == AIProvider.ANTHROPIC:
         assert [x['role'] for x in request['messages']] == ['user', 'assistant', 'user', 'assistant', 'user']
         assert [x['type'] for x in request['messages'][1]['content']] == ['text', 'tool_use', 'tool_use']
@@ -282,7 +285,7 @@ def test_only_reading_tools_run_at_once():
     log = []
 
     class SlowTool(EchoTool):
-        async def execute(self, conversation, params):
+        async def execute(self, conversation, params, context):
             log.append(f'+{params["text"]}')
             await asyncio.sleep(0.05 if params['text'] == 'a' else 0.01)
             log.append(f'-{params["text"]}')
@@ -332,7 +335,7 @@ def test_unavailable_sites_do_not_disable_the_tool():
     class SiteTool(EchoTool):
         parallel = True
 
-        async def execute(self, conversation, params):
+        async def execute(self, conversation, params, context):
             self.calls.append(params)
             if params['text'].startswith('bad'):
                 raise ToolTargetError('404')
@@ -354,7 +357,7 @@ def test_addresses_found_by_search_are_known(provider, search):
     known = []
 
     class CheckTool(EchoTool):
-        async def execute(self, conversation, params):
+        async def execute(self, conversation, params, context):
             known.append(conversation.get_unknown_urls([url, 'https://other.test']))
             return 'ok'
 
@@ -421,7 +424,7 @@ def test_subagent_returns_its_report(inner, expected):
             sub.ollama_instance = conv.ollama_instance
             return sub
         conv.invoke_subagent = invoke
-        return [x async for x in conv.make_request({'user_id': 1})]
+        return [x async for x in conv.make_request(ToolContext(user_id=1))]
 
     chunks, conv, server = run(AIProvider.OLLAMA, script, conversation=conv, scenario=scenario)
     assert chunks == ['Final']
@@ -434,7 +437,7 @@ def test_subagent_returns_its_report(inner, expected):
 def test_stopped_answer_is_kept_in_history():
     async def scenario(conv):
         async def consume():
-            async for _ in conv.make_request({}):
+            async for _ in conv.make_request(ToolContext()):
                 received.set()
         received = asyncio.Event()
         task = asyncio.create_task(consume())
@@ -500,12 +503,12 @@ def test_one_question():
 @pytest.mark.parametrize('failing', [False, True])
 def test_secrets_of_tools_are_not_logged(caplog, text, private, is_logged, failing):
     class Tool(EchoTool):
-        async def execute(self, conversation, params):
+        async def execute(self, conversation, params, context):
             if failing:
                 raise ToolError('bad value 12345678')
             return 'saved 12345678'
 
-        def is_enabled(self, conversation, extra_params):
+        def is_enabled(self, conversation, context):
             return True
 
     tool = Tool()
@@ -515,7 +518,7 @@ def test_secrets_of_tools_are_not_logged(caplog, text, private, is_logged, faili
 
     async def scenario():
         for _ in range(3):  # the repeated call is refused with the previous result
-            result = await guard.run(conversation, agent_loop.ToolCall('1', 'echo', {'text': text}), {})
+            result = await guard.run(conversation, agent_loop.ToolCall('1', 'echo', {'text': text}), ToolContext())
             assert '12345678' in result.content
     with caplog.at_level(logging.INFO, logger='bot'):
         asyncio.run(scenario())

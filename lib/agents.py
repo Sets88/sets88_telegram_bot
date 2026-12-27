@@ -5,7 +5,7 @@ import asyncio
 import copy
 from io import BytesIO
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Coroutine, Literal
 import json
 import os
 import uuid
@@ -16,15 +16,16 @@ from telebot.asyncio_helper import ApiTelegramException
 
 
 import config
-from replicate_module import (
-    REPLICATE_MODELS, InputError, choose_model, describe_model, get_drawing_models, get_images_field, get_input_field,
-    get_music_models, get_video_models, replicate_execute_and_send,
-    send_result
-)
+from lib import media_runner
 from lib.audio import get_audio_format, is_audio_url, make_audio_file
-from lib.permissions import get_allowed_replicate_models
+from lib.confirmation import confirm
+from lib.media_models import (
+    REPLICATE_MODELS, InputError, choose_model, convert_param, describe_model, get_allowed_replicate_models, get_drawing_models,
+    get_images_field, get_input_field, get_media_kind, get_music_models, get_video_models, prepare_input
+)
+from lib.media_runner import get_allowed_models, get_media_model
 from lib.qr_code import QR_KINDS, make_content, render_qr_code
-from lib.speech_models import SPEECH_MODELS, execute_and_send, get_speech_models, get_transcription_models
+from lib.speech_models import get_speech_models, get_transcription_models
 from logger import logger
 from lib.storage import write_text
 from lib.structs import AIProvider, ToolError, ToolParameter, ToolTargetError, MessageRole, MessageType
@@ -37,11 +38,12 @@ from lib.web_pages import load_page
 from lib.widgets import (
     CHART_TYPES, MAX_CAPTION, are_widgets_blocked, build_chart_html, check_widget_html, mark_widgets_blocked, prepare_chart
 )
-from telebot_nav import TeleBotNav
+from lib.tool_context import ToolContext
 
 
 if TYPE_CHECKING:
     from lib.llm import ConversationManager
+    from telebot_nav import TeleBotNav
 
 
 SUBAGENT_PROMPT = '''You are a worker agent, your task is given by another model, not by the user.
@@ -94,22 +96,22 @@ class AgentTool(abc.ABC):
 
         return result
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
         return True
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+    def for_request(self, manager: 'ConversationManager', context: ToolContext) -> 'AgentTool':
         """The tool as the model sees it, may depend on what is allowed to the user"""
         return self
 
-    def get_summary(self, manager: 'ConversationManager', params: dict[str, Any]) -> str:
+    def get_summary(self, manager: 'ConversationManager', context: ToolContext) -> str:
         return self.summary or ''
 
-    def describe_part(self, name: str, params: dict[str, Any]) -> str | None:
+    def describe_part(self, name: str, context: ToolContext) -> str | None:
         """Details which are too long for the description of the tool"""
         return None
 
     @abc.abstractmethod
-    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> Any:
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any], context: ToolContext) -> Any:
         pass
 
 
@@ -121,6 +123,7 @@ class OpenAiWebSearchAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         return 'Not implemented yet'
 
@@ -135,6 +138,7 @@ class AntropicWebSearchAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         return 'Not implemented yet'
 
@@ -151,6 +155,7 @@ class GetCurrentTimeAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
@@ -196,14 +201,14 @@ IN_TEXT_PARAM = ToolParameter(
 )
 
 
-def is_for_text(params: dict[str, Any]) -> bool:
+def is_for_text(params: dict[str, Any], context: ToolContext) -> bool:
     """Not every answer can have pictures inside"""
-    return params.get('in_text') is True and params.get('inline_images') is not None
+    return params.get('in_text') is True and context.inline_images is not None
 
 
-def keep_for_text(conversation: 'ConversationManager', params: dict[str, Any], image_ids: list[str]) -> str:
+def keep_for_text(conversation: 'ConversationManager', context: ToolContext, image_ids: list[str]) -> str:
     for image_id in image_ids:
-        params['inline_images'][image_id] = conversation.get_cached_data(image_id)
+        context.inline_images[image_id] = conversation.get_cached_data(image_id)
     return json.dumps({
         'status': 'ready for the answer you are writing now: put it there on a separate line. If you do not, it is sent '
             'to the user right after this answer. In both cases the user gets it now, so do not put it into later answers '
@@ -232,17 +237,17 @@ class ImageGenerationAgentTool(AgentTool):
             )
         }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        user_id: int = params.get('user_id')
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        user_id: int = context.user_id
 
         if not user_id or not is_capability_on(user_id, 'images'):
             return False
 
         return bool(get_drawing_models(user_id))
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+    def for_request(self, manager: 'ConversationManager', context: ToolContext) -> 'AgentTool':
         tool = copy.copy(self)
-        names = [*get_drawing_models(params['user_id']), *OPENAI_IMAGE_MODELS]
+        names = [*get_drawing_models(context.user_id), *OPENAI_IMAGE_MODELS]
         tool.schema = {
             **self.schema,
             'model': ToolParameter(
@@ -251,7 +256,7 @@ class ImageGenerationAgentTool(AgentTool):
                 ptype=Literal[tuple(names)], required=False
             )
         }
-        if params.get('inline_images') is not None:
+        if context.inline_images is not None:
             tool.schema['in_text'] = IN_TEXT_PARAM
             tool.description += ' The exception is in_text=true: use it for illustrations of your text.'
         return tool
@@ -260,12 +265,13 @@ class ImageGenerationAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         if not params.get('prompt'):
             raise ToolError('prompt is required')
 
-        botnav: TeleBotNav = params['botnav']
-        user_id: int = params['user_id']
+        botnav: 'TeleBotNav' = context.botnav
+        user_id: int = context.user_id
         prompt: str = params['prompt']
         available = get_drawing_models(user_id)
         if not available:
@@ -278,27 +284,25 @@ class ImageGenerationAgentTool(AgentTool):
                 )
             model = choose_model(model, available)
         images = get_images_list(conversation, params.get('images'))
-        for_text = is_for_text(params)
+        for_text = is_for_text(params, context)
+        input_data: dict[str, Any] = {'prompt': prompt}
+        if images and model not in OPENAI_IMAGE_MODELS:
+            image_field = get_images_field(model)
+            if not image_field:
+                raise ToolError(f'model {model} can not edit images')
+            input_data[image_field] = images
 
+        context.budget.take_media('image')
         try:
             if model in OPENAI_IMAGE_MODELS:
-                result = await conversation.openai_instance.image_generate(
-                    image_model=model, prompt=prompt, images=images
-                )
-                for image in [] if for_text else result:
-                    await botnav.await_coro_sending_action(
-                        user_id, botnav.bot.send_photo(user_id, image), 'upload_photo'
+                async with media_runner.paid_run(user_id, 'image'):
+                    result = await conversation.openai_instance.image_generate(
+                        image_model=model, prompt=prompt, images=images
                     )
             else:
-                input_data: dict[str, Any] = {'prompt': prompt}
-                if images:
-                    image_field = get_images_field(model)
-                    if not image_field:
-                        raise ToolError(f'model {model} can not edit images')
-                    input_data[image_field] = images
-                result = await replicate_execute_and_send(botnav, user_id, model, input_data, send=not for_text)
-        except ToolError:
-            raise
+                result = await media_runner.run_with_status(botnav, context.chat_id, user_id, model, input_data)
+        except InputError as exc:
+            raise ToolError(str(exc))
         except Exception as exc:
             logger.exception(exc)
             # Such errors explain what is wrong with the request, e.g. that the prompt is not allowed
@@ -306,16 +310,30 @@ class ImageGenerationAgentTool(AgentTool):
 
         image_ids = await cache_files(conversation, result)
         if for_text and image_ids:
-            return keep_for_text(conversation, params, image_ids)
-        if for_text:
-            # It could not be downloaded, but Telegram may get it by the link
-            for item in result if isinstance(result, list) else [result]:
-                await send_result(botnav, user_id, 'photo', item)
-        return json.dumps({'status': 'the image is already sent to the user', 'image_ids': image_ids})
+            return keep_for_text(conversation, context, image_ids)
+
+        async def send() -> None:
+            if model not in OPENAI_IMAGE_MODELS:
+                # Even if it could not be downloaded, Telegram may get it by the link
+                await media_runner.deliver(botnav, context.chat_id, model, input_data, result)
+                return
+            for image in result:
+                await botnav.await_coro_sending_action(
+                    context.chat_id, botnav.bot.send_photo(context.chat_id, image), 'upload_photo'
+                )
+
+        status = await try_to_send(send(), 'the image is already sent to the user')
+        return json.dumps({'status': status, 'image_ids': image_ids})
 
 
-def get_media_model(model_name: str) -> dict[str, Any]:
-    return SPEECH_MODELS.get(model_name) or REPLICATE_MODELS[model_name]
+async def try_to_send(sending: Coroutine[Any, Any, None], success: str) -> str:
+    """The result is paid for: when Telegram has not accepted it, the model must not make it again"""
+    try:
+        await sending
+        return success
+    except Exception as exc:
+        logger.exception(exc)
+        return 'it is made and paid for, but Telegram has not accepted it. Do not make it again, tell the user about it'
 
 
 def get_media_capability(model_name: str) -> str | None:
@@ -332,8 +350,7 @@ def get_media_capability(model_name: str) -> str | None:
 
 def get_media_models(user_id: int) -> list[str]:
     """Models which are allowed to the user and not switched off by them"""
-    allowed = [*get_allowed_replicate_models(user_id), *get_speech_models(user_id), *get_transcription_models(user_id)]
-    names = {x: get_media_capability(x) for x in allowed}
+    names = {x: get_media_capability(x) for x in get_allowed_models(user_id)}
     return [name for name, capability in names.items() if not capability or is_capability_on(user_id, capability)]
 
 
@@ -351,15 +368,16 @@ class ReplicateAgentTool(AgentTool):
         'which image_generation does not have. For other pictures use image_generation instead. '
         'If the user has named a model, use exactly it. '
         'The result is sent to the user right away. Runs cost real money, video the most: make a video or music only '
-        'when the user asks for it, one at a time, and do not repeat a successful run. '
+        'when the user asks for it, one at a time, and do not repeat a successful run. Before a video the user gets a button '
+        'to confirm it, so do not ask them yourself. '
         'Images are passed as image_id. Audio is passed as audio_id: you get it when the user attaches an audio file or '
         'replies to it, and in results of this tool. A link given by the user can be passed instead of audio_id, but only '
         'a direct one to an mp3 or wav file: pages of YouTube, Spotify and the like do not work, ask for a file then. '
         'The prompt is better in English, lyrics in the language of the song.'
     )
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return bool(params.get('user_id') and get_media_models(params['user_id']))
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return bool(context.user_id and get_media_models(context.user_id))
 
     def get_preferred_models(self, manager: 'ConversationManager', user_id: int) -> dict[str, str]:
         """Purpose -> the model chosen in the settings"""
@@ -375,16 +393,16 @@ class ReplicateAgentTool(AgentTool):
         }
         return {purpose: model for purpose, model in preferred.items() if model}
 
-    def get_summary(self, manager: 'ConversationManager', params: dict[str, Any]) -> str:
+    def get_summary(self, manager: 'ConversationManager', context: ToolContext) -> str:
         # The settings are here and not in the details: those stay in the conversation and become old
         lines = [self.summary]
-        preferred = self.get_preferred_models(manager, params['user_id'])
+        preferred = self.get_preferred_models(manager, context.user_id)
         if preferred:
             lines.append(
                 f'Models chosen in the settings: {", ".join(f"{x} - {y}" for x, y in preferred.items())}. Take another one only '
                 'if the user has named it, or if the chosen one is not able to do what is asked, for example such a length.'
             )
-        switched_off = [x for x in ('images', 'video', 'music') if not is_capability_on(params['user_id'], x)]
+        switched_off = [x for x in ('images', 'video', 'music') if not is_capability_on(context.user_id, x)]
         if switched_off:
             lines.append(
                 f'The user has switched off: {", ".join(switched_off)}. If they ask for it, say that it can be switched on '
@@ -392,9 +410,9 @@ class ReplicateAgentTool(AgentTool):
             )
         return ' '.join(lines)
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
-        names = get_media_models(params['user_id'])
-        preferred = self.get_preferred_models(manager, params['user_id']).values()
+    def for_request(self, manager: 'ConversationManager', context: ToolContext) -> 'AgentTool':
+        names = get_media_models(context.user_id)
+        preferred = self.get_preferred_models(manager, context.user_id).values()
         tool = copy.copy(self)
         tool.description = '\n'.join([
             self.description,
@@ -413,8 +431,8 @@ class ReplicateAgentTool(AgentTool):
         }
         return tool
 
-    def describe_part(self, name: str, params: dict[str, Any]) -> str | None:
-        return describe_model(name, get_media_model(name)) if name in get_media_models(params['user_id']) else None
+    def describe_part(self, name: str, context: ToolContext) -> str | None:
+        return describe_model(name, get_media_model(name)) if name in get_media_models(context.user_id) else None
 
     def prepare_param(self, conversation: 'ConversationManager', name: str, param: dict[str, Any], value: Any) -> Any:
         ptype = param['type']
@@ -433,27 +451,10 @@ class ReplicateAgentTool(AgentTool):
                 raise ToolError(f'{name} has to be an audio_id of an available file or a direct link, ask the user to send the audio again')
             return make_audio_file(data)
 
-        if ptype == 'select':
-            for option in param['options']:
-                if str(option) == str(value):
-                    return option
-            raise ToolError(f'{name} has to be one of: {", ".join(str(x) for x in param["options"])}')
-
-        if ptype == 'bool':
-            if isinstance(value, bool) or str(value).lower() in ('true', 'false'):
-                return str(value).lower() == 'true'
-            raise ToolError(f'{name} has to be true or false')
-
-        if ptype in ('int', 'float'):
-            try:
-                value = int(value) if ptype == 'int' else float(value)
-            except (TypeError, ValueError):
-                raise ToolError(f'{name} has to be a number')
-            if not param.get('min', value) <= value <= param.get('max', value):
-                raise ToolError(f'{name} has to be from {param["min"]} to {param["max"]}')
-            return value
-
-        return str(value)
+        try:
+            return convert_param(name, param, value)
+        except InputError as exc:
+            raise ToolError(str(exc)) from None
 
     def prepare_input(self, conversation: 'ConversationManager', model_name: str, data: Any) -> dict[str, Any]:
         if isinstance(data, str):
@@ -483,32 +484,49 @@ class ReplicateAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
-        user_id: int = params['user_id']
+        user_id: int = context.user_id
         model_name = params.get('model')
         allowed = get_media_models(user_id)
         if model_name not in allowed:
             raise ToolError(f'model {model_name} is not available, choose one of: {", ".join(allowed)}')
 
         input_data = self.prepare_input(conversation, model_name, params.get('input'))
+        model = get_media_model(model_name)
+        kind = get_media_kind(model)
         try:
-            run = execute_and_send if model_name in SPEECH_MODELS else replicate_execute_and_send
-            result = await run(params['botnav'], user_id, model_name, input_data)
+            # Before the user is asked
+            full_input = prepare_input(model, input_data)
+            context.budget.take_media(kind)
+            if kind == 'video':
+                await confirm(context, self.describe_run(model_name, full_input))
+            result = await media_runner.run_with_status(context.botnav, context.chat_id, user_id, model_name, input_data)
         except InputError as exc:
             raise ToolError(str(exc))
+        except ToolError:
+            raise
         except Exception as exc:
             logger.exception(exc)
             raise ToolError(f'{model_name} failed: {str(exc)[:500]}')
 
-        output_type = get_media_model(model_name)['output_type']
+        output_type = model['output_type']
+        sending = media_runner.deliver(context.botnav, context.chat_id, model_name, input_data, result)
         if output_type == 'text':
-            return json.dumps({'status': 'the text is already sent to the user', 'text': result}, ensure_ascii=False)
-        answer: dict[str, Any] = {'status': 'the result is already sent to the user'}
+            status = await try_to_send(sending, 'the text is already sent to the user')
+            return json.dumps({'status': status, 'text': result}, ensure_ascii=False)
+        answer: dict[str, Any] = {'status': await try_to_send(sending, 'the result is already sent to the user')}
         if output_type in ('photo', 'file'):
             answer['image_ids'] = await cache_files(conversation, result)
         if output_type == 'audio':
             answer['audio_ids'] = await cache_files(conversation, result)
         return json.dumps(answer)
+
+    @staticmethod
+    def describe_run(model_name: str, data: dict[str, Any]) -> str:
+        details = [f'{x}: {data[x]}' for x in ('duration', 'resolution') if x in data]
+        prompt = str(data.get('prompt') or '')
+        return '\n\n'.join([f'🎬 Make a video with {", ".join([model_name, *details])}? It is paid.', prompt[:500]])
 
 
 class MemoryAgentTool(AgentTool):
@@ -533,13 +551,14 @@ class MemoryAgentTool(AgentTool):
         )
     }
 
-    def is_enabled(self, manager: ConversationManager, params: dict[str, Any]) -> bool:
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
         return manager.config.memory
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         if not params or not 'key' in params or not 'value' in params:
             raise ToolError('key and value are required')
@@ -575,13 +594,14 @@ class FetchUrlAgentTool(AgentTool):
         )
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return is_capability_on(params.get('user_id'), 'web_pages')
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return is_capability_on(context.user_id, 'web_pages')
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         url = params.get('url')
         if not url or not isinstance(url, str):
@@ -623,10 +643,10 @@ class LoadImagesAgentTool(AgentTool):
         )
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return params.get('inline_images') is not None
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return context.inline_images is not None
 
-    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any], context: ToolContext) -> str:
         urls = params.get('urls')
         if isinstance(urls, str):
             urls = [urls]
@@ -634,7 +654,7 @@ class LoadImagesAgentTool(AgentTool):
             raise ToolError('urls must be a list of addresses')
         if len(urls) > MAX_LOADED_IMAGES:
             raise ToolError(f'too many addresses, load up to {MAX_LOADED_IMAGES} in one call')
-        if params.get('inline_images') is None:
+        if context.inline_images is None:
             raise ToolError('this answer can not have pictures inside')
 
         urls = list(dict.fromkeys(x.strip() for x in urls))
@@ -649,7 +669,7 @@ class LoadImagesAgentTool(AgentTool):
         for url, result in zip(allowed, results):
             if isinstance(result, bytes):
                 image_id = conversation.cache_data(result)
-                params['inline_images'][image_id] = result
+                context.inline_images[image_id] = result
                 loaded[url] = f'![caption](image:{image_id})'
             else:
                 if not isinstance(result, WebError):
@@ -698,11 +718,11 @@ class ShowChartAgentTool(AgentTool):
         'unit': ToolParameter(name='unit', description='Unit of the values, e.g. % or €', ptype=str, required=False),
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return 'charts' in params.get('features', ())
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return 'charts' in context.features
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
-        if params.get('inline_images') is None:
+    def for_request(self, manager: 'ConversationManager', context: ToolContext) -> 'AgentTool':
+        if context.inline_images is None:
             return self
         tool = copy.copy(self)
         tool.schema = {**self.schema, 'in_text': IN_TEXT_PARAM}
@@ -712,25 +732,25 @@ class ShowChartAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
-        botnav: TeleBotNav = params['botnav']
-        user_id: int = params['user_id']
+        botnav: 'TeleBotNav' = context.botnav
         chart = prepare_chart(
             params.get('chart_type', ''), params.get('labels'), params.get('series'), params.get('title'), params.get('unit')
         )
 
-        if is_for_text(params):
+        if is_for_text(params, context):
             image = await asyncio.to_thread(render_chart, chart)
-            return keep_for_text(conversation, params, [conversation.cache_data(image)])
+            return keep_for_text(conversation, context, [conversation.cache_data(image)])
 
         if supports_widgets(botnav):
             try:
-                await send_widget(botnav, user_id, build_chart_html(chart))
+                await send_widget(botnav, context.chat_id, build_chart_html(chart))
                 return 'The chart is shown to the user'
             except ToolError as exc:
                 logger.warning(f'Chart is sent as a picture: {exc}')
 
-        await botnav.bot.send_photo(user_id, await asyncio.to_thread(render_chart, chart))
+        await botnav.bot.send_photo(context.chat_id, await asyncio.to_thread(render_chart, chart))
         return 'The chart is shown to the user as a picture'
 
 
@@ -759,8 +779,8 @@ class CreateQrCodeAgentTool(AgentTool):
         )
     }
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
-        if params.get('inline_images') is None:
+    def for_request(self, manager: 'ConversationManager', context: ToolContext) -> 'AgentTool':
+        if context.inline_images is None:
             return self
         tool = copy.copy(self)
         tool.schema = {**self.schema, 'in_text': IN_TEXT_PARAM}
@@ -770,13 +790,14 @@ class CreateQrCodeAgentTool(AgentTool):
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         content, caption = make_content(params.get('kind', ''), params.get('fields'))
         image = await asyncio.to_thread(render_qr_code, content)
         image_id = conversation.cache_data(image)
-        if is_for_text(params):
-            return keep_for_text(conversation, params, [image_id])
-        await params['botnav'].bot.send_photo(params['user_id'], image, caption=caption)
+        if is_for_text(params, context):
+            return keep_for_text(conversation, context, [image_id])
+        await context.botnav.bot.send_photo(context.chat_id, image, caption=caption)
         return json.dumps({'status': 'The QR code is sent to the user', 'image_ids': [image_id]})
 
 
@@ -811,28 +832,29 @@ class ShowWidgetAgentTool(AgentTool):
         ),
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return 'widgets' in params.get('features', ()) and supports_widgets(params.get('botnav'))
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return 'widgets' in context.features and supports_widgets(context.botnav)
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         html = str(params.get('html') or '')
         check_widget_html(html)
-        await send_widget(params['botnav'], params['user_id'], html, params.get('caption'))
+        await send_widget(context.botnav, context.chat_id, html, params.get('caption'))
         return 'The widget is shown to the user'
 
 
-def supports_widgets(botnav: TeleBotNav | None) -> bool:
+def supports_widgets(botnav: 'TeleBotNav | None') -> bool:
     """send_widget appeared in pyTelegramBotAPI 4.38, there is no sense to offer such tools to the model without it"""
     return botnav is not None and hasattr(botnav.bot, 'send_widget') and not are_widgets_blocked()
 
 
-async def send_widget(botnav: TeleBotNav, user_id: int, html: str, caption: str | None = None) -> None:
+async def send_widget(botnav: 'TeleBotNav', chat_id: int, html: str, caption: str | None = None) -> None:
     try:
-        await botnav.bot.send_widget(user_id, html, caption=str(caption)[:MAX_CAPTION] if caption else None)
+        await botnav.bot.send_widget(chat_id, html, caption=str(caption)[:MAX_CAPTION] if caption else None)
     except ApiTelegramException as exc:
         if 'WIDGET_NOT_ALLOWED' in exc.description:
             mark_widgets_blocked()
@@ -870,13 +892,14 @@ class GetWebAppSourceTool(AgentTool):
         ),
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
         return bool(getattr(config, 'WEBAPP_BASE_URL', None))
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         app_id: str | None = params.get('app_id')
         if not app_id:
@@ -906,9 +929,9 @@ class CreateWebAppAgentTool(AgentTool):
     )
     replicate_models: list[str] = []
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+    def for_request(self, manager: 'ConversationManager', context: ToolContext) -> 'AgentTool':
         tool = copy.copy(self)
-        tool.replicate_models = get_allowed_replicate_models(params['user_id']) if params.get('user_id') else []
+        tool.replicate_models = get_allowed_replicate_models(context.user_id) if context.user_id else []
         return tool
 
     @property
@@ -985,18 +1008,19 @@ class CreateWebAppAgentTool(AgentTool):
         ),
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
         return bool(getattr(config, 'WEBAPP_BASE_URL', None))
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         html: str | None = params.get('html')
         title: str = params.get('title', 'Web App')
-        botnav: TeleBotNav | None = params.get('botnav')
-        user_id = params.get('user_id')
+        botnav: 'TeleBotNav | None' = context.botnav
+        user_id = context.user_id
 
         if not html:
             raise ToolError('html parameter is required')
@@ -1044,6 +1068,7 @@ class CreateWebAppAgentTool(AgentTool):
                 web_app=WebAppInfo(url=app_url),
             ))
 
+            # Telegram opens Mini Apps only from private chats
             await botnav.bot.send_message(
                 user_id,
                 f'✅ {title} is ready! {share_link}',
@@ -1093,20 +1118,21 @@ class EditWebAppAgentTool(AgentTool):
         ),
     }
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
         return bool(getattr(config, 'WEBAPP_BASE_URL', None))
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         app_id: str | None = params.get('app_id')
         if not app_id:
             raise ToolError('app_id is required')
 
         app_id = os.path.basename(app_id)
-        current_user_id = str(params.get('user_id')) if params.get('user_id') else None
+        current_user_id = str(context.user_id) if context.user_id else None
         owner_id = _app_owner(app_id)
         if owner_id != current_user_id:
             raise ToolError('Permission denied: you can only edit your own apps. '
@@ -1183,33 +1209,30 @@ class SubAgentTool(AgentTool):
             tool_class() for tool_class in self.agent_tools_classes
         ]
 
-    def get_active_tools(self, manager: 'ConversationManager', params: dict[str, Any]) -> list[AgentTool]:
-        active_tools = [tool for tool in self.agent_tools if tool.is_enabled(manager, params)]
+    def get_active_tools(self, manager: 'ConversationManager', context: ToolContext) -> list[AgentTool]:
+        active_tools = [tool for tool in self.agent_tools if tool.is_enabled(manager, context)]
         return active_tools
 
-    async def get_system_prompt(self, params: dict[str, Any]) -> str:
+    async def get_system_prompt(self, context: ToolContext) -> str:
         return SUBAGENT_PROMPT
 
     async def execute(
         self,
         conversation: 'ConversationManager',
         params: dict[str, Any],
+        context: ToolContext
     ) -> str:
         prompt = params.get('prompt')
         if not prompt:
             raise ToolError('prompt is required')
 
-        extra_params = {
-            key: params[key]
-            for key in ('botnav', 'user_id', 'processing_callback', 'status_callback') if key in params
-        }
         sub_conversation = conversation.invoke_subagent()
-        sub_conversation.set_config_param('tools', self.get_active_tools(conversation, params))
-        sub_conversation.set_config_param('system_prompt', await self.get_system_prompt(params))
+        sub_conversation.set_config_param('tools', self.get_active_tools(conversation, context))
+        sub_conversation.set_config_param('system_prompt', await self.get_system_prompt(context))
         sub_conversation.add_message(MessageRole.USER, content=prompt)
 
         report = ''
-        async for chunk in sub_conversation.make_request(extra_params=extra_params):
+        async for chunk in sub_conversation.make_request(context.for_subagent()):
             report += chunk or ''
 
         # The report alone is not enough: small models often lose ids and links
@@ -1239,5 +1262,5 @@ class SubAgentWebAppTool(SubAgentTool):
 
     agent_tools_classes = [CreateWebAppAgentTool, GetWebAppSourceTool, EditWebAppAgentTool]
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return is_capability_on(params.get('user_id'), 'web_apps') and bool(self.get_active_tools(manager, params))
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return is_capability_on(context.user_id, 'web_apps') and bool(self.get_active_tools(manager, context))

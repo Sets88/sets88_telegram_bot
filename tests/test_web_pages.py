@@ -11,6 +11,7 @@ from lib.structs import MessageRole, ToolError
 from lib.web_client import Download, WebError
 from lib.web_pages import html_to_text, load_page
 from lib.web_state import _is_asset
+from lib.tool_context import ToolContext
 
 
 URL = 'https://site.test/a/b'
@@ -137,7 +138,7 @@ def test_tool(monkeypatch):
     monkeypatch.setattr(agents, 'load_page', fail)
     for params, error in (({'url': URL}, '404'), ({}, 'required'), ({'url': 5}, 'required')):
         with pytest.raises(ToolError, match=error):
-            asyncio.run(FetchUrlAgentTool().execute(None, params))
+            asyncio.run(FetchUrlAgentTool().execute(None, params, ToolContext()))
 
 
 def test_long_made_up_address(monkeypatch):
@@ -145,7 +146,7 @@ def test_long_made_up_address(monkeypatch):
         return 'page'
 
     def fetch(url):
-        return asyncio.run(FetchUrlAgentTool().execute(conversation, {'url': url}))
+        return asyncio.run(FetchUrlAgentTool().execute(conversation, {'url': url}, ToolContext()))
 
     monkeypatch.setattr(agents, 'load_page', load)
     conversation = ConversationManager()

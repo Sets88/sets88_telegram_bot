@@ -14,6 +14,7 @@ from llm_module import AVAILABLE_LLM_MODELS, LLMRouter
 from test_llm_router import Turn, router  # noqa: F401
 from test_replicate import AUDIO, MP3, VOICE, FileBot
 from test_reply_context import make
+from lib.tool_context import ToolContext
 
 
 LISTENER = LLMModel(AIProvider.OPENROUTER, 'listener', audio=True)
@@ -96,7 +97,7 @@ def test_switch_to_deaf_model(chat):
     chat.send(voice=VOICE, text=None)
     for provider in AIProvider:
         chat.conversation.set_model(LLMModel(provider, 'deaf'))
-        data = str(chat.conversation.converters[provider].get_request_parameters({'user_id': 1}))
+        data = str(chat.conversation.converters[provider].get_request_parameters(ToolContext(user_id=1)))
         assert AUDIO_IS_NOT_HEARD in data and RECORDING not in data
     chat.conversation.set_model(LISTENER)
     assert chat.conversation.get_valid_messages() == chat.conversation.messages

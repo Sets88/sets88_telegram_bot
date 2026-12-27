@@ -11,6 +11,7 @@ from lib.agents import CreateQrCodeAgentTool
 from lib.llm import ConversationManager
 from lib.qr_code import QR_KINDS, make_content, render_qr_code
 from lib.structs import ToolError
+from lib.tool_context import ToolContext
 
 
 @pytest.mark.parametrize('kind,fields,content', [
@@ -120,16 +121,15 @@ def test_tool():
     def use(images=None, **params):
         botnav = SimpleNamespace(bot=SimpleNamespace(send_photo=send_photo))
         return json.loads(asyncio.run(tool.execute(conversation, {
-            'kind': 'wifi', 'fields': '{"ssid": "Home", "password": "secret"}', 'user_id': 1, 'botnav': botnav,
-            'inline_images': images, **params
-        })))
+            'kind': 'wifi', 'fields': '{"ssid": "Home", "password": "secret"}', **params
+        }, ToolContext(user_id=1, botnav=botnav, inline_images=images))))
 
     [image_id] = use()['image_ids']
     # The password is seen only by those who scan the code
     assert sent == [(1, conversation.get_cached_data(image_id), 'Wi-Fi: Home')]
     images = {}
     assert use(images, in_text=True)['image_ids'] == list(images) and len(sent) == 1
-    assert 'in_text' in tool.for_request(conversation, {'inline_images': {}}).schema and 'in_text' not in tool.schema
+    assert 'in_text' in tool.for_request(conversation, ToolContext(inline_images={})).schema and 'in_text' not in tool.schema
     assert all(x in tool.schema['fields'].description for x in QR_KINDS)
 
 
@@ -142,8 +142,8 @@ def test_password_is_not_logged(monkeypatch):
         pass
     conversation = SimpleNamespace(get_tool=lambda name: CreateQrCodeAgentTool(), cache_data=lambda data: 'id')
     call = agent_loop.ToolCall('1', 'create_qr_code', {'kind': 'wifi', 'fields': fields})
-    result = asyncio.run(agent_loop.ToolGuard().run(conversation, call, {
-        'user_id': 1, 'botnav': SimpleNamespace(bot=SimpleNamespace(send_photo=send_photo))
-    }))
+    result = asyncio.run(agent_loop.ToolGuard().run(conversation, call, ToolContext(
+        user_id=1, botnav=SimpleNamespace(bot=SimpleNamespace(send_photo=send_photo))
+    )))
     assert 'is sent' in result.content and any('create_qr_code' in x for x in lines)
     assert not any('secret' in x for x in lines)

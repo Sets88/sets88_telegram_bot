@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 from replicate.exceptions import ModelError, ReplicateError
 
-import llm_module
 from lib import audio, chat_call, live_call, speech_models, user_settings, voice_api
 from lib.chat_call import clean_speech, cut_phrase
 from lib.speech_models import get_call_model, get_call_models, get_voices
@@ -16,6 +15,11 @@ from lib.voice_api import VoiceApi
 from live_call_module import handle_chat_message
 from test_live_call import connect, make_message, run, until
 from test_web_security import make_init_data
+from lib import call_session, conversation_store, replicate_client
+from lib.tool_context import ToolContext
+from lib.agents import AgentTool
+from lib.media_models import REPLICATE_MODELS
+from lib.structs import ToolError
 
 
 VOICE = b'\x01\x02' * 960
@@ -78,16 +82,16 @@ class Services:
         monkeypatch.setattr(chat_call.ConversationManager, 'make_request', make_request)
         monkeypatch.setattr(chat_call, 'MAX_PAUSE', .3)
         model = LLMModel(AIProvider.OPENROUTER, 'test', 'Test model', audio=audio)
-        role = llm_module.CHAT_ROLES[llm_module.DEFAULT_ROLE]
-        monkeypatch.setitem(llm_module.CHAT_ROLES, llm_module.DEFAULT_ROLE, role | {'model': model})
-        monkeypatch.setattr(llm_module, 'is_llm_model_allowed', lambda *args: True)
+        role = conversation_store.CHAT_ROLES[conversation_store.DEFAULT_ROLE]
+        monkeypatch.setitem(conversation_store.CHAT_ROLES, conversation_store.DEFAULT_ROLE, role | {'model': model})
+        monkeypatch.setattr(conversation_store, 'is_llm_model_allowed', lambda *args: True)
 
 
 async def start(client):
     page = await connect(client, model='chat')
     event = await page.receive_json()
     assert event['type'] == 'started' and event['ahead'] and event['pause'] == 6
-    call = live_call.active_calls[1]
+    call = call_session.active_calls[1]
     await until(lambda: call.turn and call.turn.task.done())
     return page, call
 
@@ -106,7 +110,7 @@ async def wait_event(page, name):
 
 async def hang_up(page):
     await page.close()
-    await until(lambda: not live_call.active_calls)
+    await until(lambda: not call_session.active_calls)
 
 
 def test_conversation(monkeypatch):
@@ -128,7 +132,7 @@ def test_conversation(monkeypatch):
         await until(lambda: '🎤 Weather in Athens?' in provider.nav.bot.sent)
         call.play_end = 0
         await hang_up(page)
-        messages = llm_module.conversations[1].messages
+        messages = conversation_store.conversations[1].messages
         assert [x.content for x in messages] == ['Hello!', 'Weather in Athens?', 'It is sunny. Take a hat.']
     run(monkeypatch, scenario)
 
@@ -230,7 +234,7 @@ def test_interruptions(monkeypatch):
         await wait_event(page, 'interrupted')
         assert not call.turn
         await hang_up(page)
-        saved = [x.content for x in llm_module.conversations[1].messages]
+        saved = [x.content for x in conversation_store.conversations[1].messages]
         assert any(x.startswith('First sentence here. Second') and x.endswith('…') for x in saved)
     run(monkeypatch, scenario)
 
@@ -291,7 +295,7 @@ def test_silent_answer(monkeypatch):
 
 
 def allow_replicate(monkeypatch):
-    monkeypatch.setattr(speech_models, 'get_allowed_replicate_models', lambda x: list(speech_models.replicate_module.REPLICATE_MODELS))
+    monkeypatch.setattr(speech_models, 'get_allowed_replicate_models', lambda x: list(REPLICATE_MODELS))
 
 
 def test_models_of_replicate(monkeypatch):
@@ -301,7 +305,7 @@ def test_models_of_replicate(monkeypatch):
     def replicate_execute(model_id, data, stop):
         asked.append((model_id, data))
         return speech_models.SpeechFile(b'mp3') if 'audio' not in data else '(noise) Hello'
-    monkeypatch.setattr(speech_models.replicate_module, 'replicate_execute', replicate_execute)
+    monkeypatch.setattr(replicate_client, 'replicate_execute', replicate_execute)
     monkeypatch.setattr(voice_api, 'convert_to_pcm', lambda data, rate: data[:2] * rate * 2)
 
     async def scenario():
@@ -330,7 +334,7 @@ def test_refused_language(monkeypatch):
         if errors and data['language_code'] == 'be':
             raise errors[0]
         return speech_models.SpeechFile(b'mp3')
-    monkeypatch.setattr(speech_models.replicate_module, 'replicate_execute', replicate_execute)
+    monkeypatch.setattr(replicate_client, 'replicate_execute', replicate_execute)
     monkeypatch.setattr(speech_models, '_refused_languages', {})
 
     def speak(language='be', model='elevenlabs-flash-v2.5'):
@@ -399,7 +403,7 @@ def test_phrase_goes_on_after_details_of_a_tool(monkeypatch):
     waiting = asyncio.Event()
 
     async def read_details(brain, params):
-        await params['status_callback']('get_tool_details')
+        await params.status_callback('get_tool_details')
         for role, kind in ((MessageRole.ASSISTANT, MessageType.TOOL_USE), (MessageRole.USER, MessageType.TOOL_RESULT)):
             brain.add_message(role, 'details', kind, tool_call_id='1', tool_name='get_tool_details')
         waiting.set()
@@ -463,19 +467,19 @@ def test_calls_without_openrouter(monkeypatch):
 
 def test_text_photo_and_slow_tool(monkeypatch):
     services = Services(monkeypatch)
-    monkeypatch.setattr(chat_call, 'SLOW_TASK', .05)
+    monkeypatch.setattr(call_session, 'SLOW_TASK', .05)
     ready = asyncio.Event()
 
-    class Tool(live_call.AgentTool):
+    class Tool(AgentTool):
         type, name, providers = 'function', 'run_media_model', []
 
-        async def execute(self, conversation, params):
+        async def execute(self, conversation, params, context):
             await ready.wait()
             return 'the video is sent'
 
     async def use_tool(brain, params):
-        await params['status_callback']('run_media_model')
-        assert await chat_call.SlowTool(Tool(), live_call.active_calls[1]).execute(brain, {}) == chat_call.STILL_WORKING
+        await params.status_callback('run_media_model')
+        assert await chat_call.SlowTool(Tool(), call_session.active_calls[1]).execute(brain, {}, ToolContext(user_id=1)) == chat_call.STILL_WORKING
         return 'I am making it.'
     services.answers = ['Hello!', use_tool]
 
@@ -532,3 +536,68 @@ def test_phrases():
     text = 'Если говорить совсем коротко, то это'
     assert text[:cut_phrase(text, True)] == 'Если говорить совсем коротко, '
     assert cut_phrase('Τι κάνεις; Εγώ', True) == 11
+
+
+@pytest.mark.parametrize('error', [None, ToolError('no money')])
+def test_result_of_a_tool_after_the_call(monkeypatch, error):
+    services = Services(monkeypatch)
+    monkeypatch.setattr(call_session, 'SLOW_TASK', .05)
+    ready = asyncio.Event()
+
+    class Tool(AgentTool):
+        type, name, providers = 'function', 'subagent_webapp', []
+
+        async def execute(self, conversation, params, context):
+            await ready.wait()
+            if error:
+                raise error
+            return '{"report": "The app is ready"}'
+
+    async def use_tool(brain, context):
+        tool = chat_call.SlowTool(Tool(), call_session.active_calls[1])
+        for _ in range(call_session.MAX_TASKS):
+            assert await tool.execute(brain, {}, context) == chat_call.STILL_WORKING
+        with pytest.raises(ToolError, match='Too many'):
+            await tool.execute(brain, {}, context)
+        return 'I am making it.'
+    services.answers = ['Hello!', use_tool]
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        assert await handle_chat_message(provider.nav, make_message('Make an app'))
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        await hang_up(page)
+        ready.set()
+        text = 'has failed: no money' if error else 'The app is ready'
+        await until(lambda: any(text in x for x in provider.nav.bot.sent) and not call_session.running_tasks)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('is_waiting', [False, True])
+def test_hang_up_during_the_announcement(monkeypatch, is_waiting):
+    """The report must get into the chat, and nothing new is asked after the call"""
+    services = Services(monkeypatch)
+
+    async def work():
+        return '{"report": "The app is ready"}'
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        services.wait_model = asyncio.Event()  # the announcement is not heard yet
+        if is_waiting:
+            await call.turn_lock.acquire()
+        call.announce_later('subagent_webapp', call.start_job(work()))
+        if is_waiting:
+            await asyncio.sleep(.05)
+            await page.close()
+            await until(lambda: call.is_closing)
+            assert not call.ended
+            call.turn_lock.release()
+        else:
+            await until(lambda: len(services.asked) == 2)
+            await page.close()
+        await until(lambda: not call_session.active_calls)
+        await until(lambda: any('The app is ready' in x for x in provider.nav.bot.sent) and not call_session.running_tasks)
+        assert len(services.asked) == (1 if is_waiting else 2)
+    run(monkeypatch, scenario)

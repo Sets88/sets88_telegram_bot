@@ -8,8 +8,9 @@ from aiohttp import web
 from telebot.types import Message, ReactionTypeEmoji, WebAppInfo
 
 import config
+from lib.call_session import MAX_PAGE_MESSAGE, PHOTO_PREFIX, CallSession, active_calls
 from lib.chat_call import ChatCall
-from lib.live_call import CALL_TYPES as LIVE_CALL_TYPES, MAX_PAGE_MESSAGE, PHOTO_PREFIX, LiveCall, active_calls, is_call_available
+from lib.live_call import CALL_TYPES as LIVE_CALL_TYPES, is_call_available
 from lib.languages import LANGUAGES
 from lib.reply_context import get_reply_context
 from lib.webapp_auth import is_user_allowed, validate_init_data
@@ -24,7 +25,7 @@ AUTH_TIMEOUT = 10
 CALL_TYPES = {**LIVE_CALL_TYPES, ChatCall.model: ChatCall}
 
 
-def get_call_types() -> dict[str, type[LiveCall]]:
+def get_call_types() -> dict[str, type[CallSession]]:
     return CALL_TYPES if config.OPENROUTER_API_KEY else {ChatCall.model: ChatCall}
 
 

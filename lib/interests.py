@@ -8,7 +8,9 @@ import aiohttp
 
 import config
 from lib.agents import AgentTool, GetCurrentTimeAgentTool, SubAgentTool
+from lib.confirmation import CONFIRMATION_TIMEOUT, confirm
 from lib.structs import AIProvider, ToolError, ToolParameter
+from lib.tool_context import ToolContext
 from lib.user_settings import get_settings
 from logger import logger
 
@@ -27,6 +29,14 @@ ALLOWED_PATH_RE = re.compile(
     r'/api/(?:(?:sections|games|media|books|links|collections|notes(?!/(?:reveal|vault)(?:/|$)))'
     r'(?:/(?!\.{1,2}(?:/|$))[\w:.~-]+)*|config)'
 )
+
+# The API describes itself and may change, so words are searched for instead of certain calls
+PUBLIC_RE = re.compile(r'public|publish|share', re.I)
+# About a book or a game itself, not about who sees it
+EDITION_RE = re.compile(
+    r'publisher|publication|publishing_?house|(?:date|year|first)_?publish|publish(?:ed)?_?(?:at|on|date|year)', re.I
+)
+PUBLIC_VALUE_RE = re.compile(r'public|published|shared|everyone|anyone', re.I)
 
 INTERESTS_PROMPT = '''
 You manage the account of the user in the Interests app, a personal tracker of games, movies and TV shows, books, \
@@ -205,15 +215,57 @@ async def get_reference(token: str) -> str:
     return _reference[1]
 
 
-async def _execute(params: dict[str, Any], method: str) -> str:
+def _check_params(params: dict[str, Any]) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
     path = str(params.get('path') or '')
     if not ALLOWED_PATH_RE.fullmatch(path):
         raise ToolError('This path is not available, use only the calls from the reference, the query is passed separately')
     query, body = params.get('query'), params.get('body')
     if not all(x is None or isinstance(x, dict) for x in (query, body)):
         raise ToolError('query and body must be JSON objects')
+    return path, query, body
+
+
+def _is_public_key(key: str) -> bool:
+    return bool(PUBLIC_RE.search(key)) and not EDITION_RE.search(key)
+
+
+def get_public(value: Any, path: tuple[str | int, ...] = ()) -> dict[tuple[str | int, ...], Any]:
+    """Fields about publishing which are not switched off, with the places where they are"""
+    found: dict[tuple[str | int, ...], Any] = {}
+    if isinstance(value, dict):
+        for key, x in value.items():
+            place = (*path, str(key))
+            if _is_public_key(str(key)) and x or 'private' in str(key).lower() and not x:
+                found[place] = x
+            else:
+                found |= get_public(x, place)
+    elif isinstance(value, list):
+        for number, x in enumerate(value):
+            found |= get_public(x, (*path, number))
+    # The whole value, like {"visibility": "public"}: such words inside of a text mean nothing
+    elif isinstance(value, str) and PUBLIC_VALUE_RE.fullmatch(value.strip()):
+        found[path] = value
+    return found
+
+
+async def _makes_public(user_id: int | None, method: str, path: str, query: Any, body: Any) -> bool:
+    if PUBLIC_RE.search(path) or get_public(query):
+        return True
+    fields = get_public(body)
+    if not fields or method != 'PUT':
+        return bool(fields)
+    # Notes are sent back whole, so it may be public already
     try:
-        text = await request(get_token(params.get('user_id')), method, path, query, body)
+        current = get_public(json.loads(await request(get_token(user_id), 'GET', path)))
+    except (InterestsError, ValueError):
+        return True
+    return any(place not in current or current[place] != x for place, x in fields.items())
+
+
+async def _execute(params: dict[str, Any], method: str, context: ToolContext) -> str:
+    path, query, body = _check_params(params)
+    try:
+        text = await request(get_token(context.user_id), method, path, query, body)
     except InterestsError as exc:
         raise ToolError(str(exc)) from exc
     if len(text) > MAX_RESPONSE:
@@ -236,8 +288,8 @@ class InterestsReadTool(AgentTool):
         'query': ToolParameter(name='query', description='Parameters of the query', ptype=dict, required=False),
     }
 
-    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
-        return await _execute(params | {'body': None}, 'GET')
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any], context: ToolContext) -> str:
+        return await _execute(params | {'body': None}, 'GET', context)
 
 
 class InterestsWriteTool(AgentTool):
@@ -245,7 +297,7 @@ class InterestsWriteTool(AgentTool):
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'interests_write'
     description = 'Changes something in Interests: makes a POST, PUT or DELETE request to its API'
-    timeout = REQUEST_TIMEOUT + 10
+    timeout = REQUEST_TIMEOUT * 2 + CONFIRMATION_TIMEOUT + 10
     schema = {
         'method': ToolParameter(name='method', description='POST, PUT or DELETE', ptype=str, required=True),
         'path': ToolParameter(
@@ -253,17 +305,32 @@ class InterestsWriteTool(AgentTool):
         ),
         'query': ToolParameter(name='query', description='Parameters of the query', ptype=dict, required=False),
         'body': ToolParameter(name='body', description='JSON body of the request', ptype=dict, required=False),
+        'about': ToolParameter(
+            name='about', description='Required for deleting and publishing: what exactly it is, with the title, in the language '
+                'of the user. They see it and confirm the action with a button', ptype=str, required=False
+        ),
     }
 
-    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any], context: ToolContext) -> str:
         method = str(params.get('method')).upper()
         if method not in ('POST', 'PUT', 'DELETE'):
             raise ToolError('method must be POST, PUT or DELETE')
-        return await _execute(params, method)
+        path, query, body = _check_params(params)
+        question = None
+        if method == 'DELETE':
+            question = '🗑 Delete in Interests?'
+        elif await _makes_public(context.user_id, method, path, query, body):
+            question = '🌐 Make it available to others in Interests?'
+        if question:
+            about = str(params.get('about') or 'no description')[:300]
+            details = json.dumps({**(query or {}), **(body or {})}, ensure_ascii=False)[:300]
+            await confirm(context, f'{question}\n\n{about}\n\n{method} {path} {details}')
+        return await _execute(params, method, context)
 
 
 class SubAgentInterestsTool(SubAgentTool):
     name = 'subagent_interests'
+    timeout = 1800  # the user may be asked about several changes
     summary = (
         'the personal tracker of the user: their games, movies, TV shows, books, saved links, notes, tasks and reminders. '
         'Any question about their own ones goes here first, not to memory or web search, even if Interests is not mentioned: '
@@ -287,13 +354,13 @@ class SubAgentInterestsTool(SubAgentTool):
     )
     agent_tools_classes = [InterestsReadTool, InterestsWriteTool, GetCurrentTimeAgentTool]
 
-    def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
-        return bool(get_base_url() and is_connected(params.get('user_id')))
+    def is_enabled(self, manager: 'ConversationManager', context: ToolContext) -> bool:
+        return bool(get_base_url() and is_connected(context.user_id))
 
-    async def get_system_prompt(self, params: dict[str, Any]) -> str:
+    async def get_system_prompt(self, context: ToolContext) -> str:
         try:
-            reference = await get_reference(get_token(params.get('user_id')))
+            reference = await get_reference(get_token(context.user_id))
         except InterestsError as exc:
             raise ToolError(str(exc)) from exc
-        prompt = await super().get_system_prompt(params)
+        prompt = await super().get_system_prompt(context)
         return prompt + INTERESTS_PROMPT.replace('{url}', get_base_url()) + reference

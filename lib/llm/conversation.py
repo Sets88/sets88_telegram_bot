@@ -23,6 +23,7 @@ from lib.llm.openai_provider import (
 from lib.storage import PROJECT_PATH, write_json
 from lib.structs import AIProvider, ConversationConfig, LLMModel, MessageRole, MessageType, UniversalMessage
 from lib.tool_catalog import CATALOG_TOOLS
+from lib.tool_context import ToolContext
 from logger import logger
 
 
@@ -341,7 +342,7 @@ class ConversationManager:
 
     async def make_request(
         self,
-        extra_params: dict[str, Any]
+        context: ToolContext
     ) -> AsyncGenerator[str|None, None]:
         if not self.config.model:
             raise ValueError("Model is not set for the conversation.")
@@ -354,9 +355,9 @@ class ConversationManager:
             AIProvider.OPENROUTER: self.openrouter_instance,
         }
         # System prompt and tools are fixed for the whole turn, reasoning is only valid with the same ones
-        request_data = self.converters[provider].get_request_parameters(extra_params)
+        request_data = self.converters[provider].get_request_parameters(context)
         turn = instances[provider].start_turn(request_data)
 
-        async with aclosing(run_agent_loop(self, turn, extra_params)) as answer:
+        async with aclosing(run_agent_loop(self, turn, context)) as answer:
             async for chunk in answer:
                 yield chunk

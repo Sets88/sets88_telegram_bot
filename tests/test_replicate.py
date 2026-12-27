@@ -1,5 +1,6 @@
 """Replicate models in the menu and as tools of LLM, only the network is replaced"""
 import asyncio
+from io import BytesIO
 import json
 import threading
 from types import SimpleNamespace
@@ -21,9 +22,12 @@ from lib.llm.openai_provider import OpenAIConverter
 from lib.structs import ToolError
 from llm_module import LLMRouter
 from lib.speech_models import SPEECH_MODELS
-from replicate_module import REPLICATE_MODELS, build_full_params
+from lib.media_models import REPLICATE_MODELS, build_full_params
 from test_llm_router import router  # noqa: F401
 from test_reply_context import make
+from lib import conversation_store, media_models, media_runner, replicate_client
+from lib.tool_context import ToolContext
+from tool_helpers import split
 
 
 URL = 'https://replicate.delivery/x/out.mp4?sig=1'
@@ -47,8 +51,15 @@ class Nav:
     def __init__(self, bot):
         self.bot = bot
 
+        self.questions = []
+
     async def await_coro_sending_action(self, chat_id, coro, action='typing'):
         return await coro
+
+    async def print_buttons(self, chat_id, buttons, text='', **kwargs):
+        self.questions.append(text)
+        await buttons['✅ Yes'](SimpleNamespace(get_user=lambda message: SimpleNamespace(id=chat_id)), None)
+        return SimpleNamespace(message_id=1)
 
 
 @pytest.fixture
@@ -64,20 +75,20 @@ def run(monkeypatch):
     monkeypatch.setattr(FileOutput, 'read', lambda self: b'data')
     calls = []
 
-    def execute(replicate_id, input_data):
+    def execute(replicate_id, input_data, stop=None):
         calls.append((replicate_id, input_data))
         return FileOutput(URL, None)
 
     async def download_file(url):
-        return replicate_module.BytesIO(b'data')
+        return BytesIO(b'data')
 
-    monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
-    monkeypatch.setattr(replicate_module, 'download_file', download_file)
+    monkeypatch.setattr(replicate_client, 'replicate_execute', execute)
+    monkeypatch.setattr(media_runner, 'download_file', download_file)
 
     def start(model, data, user_id=1, bot=None, conversation=None, tool=None):
         bot = bot or Bot()
         params = {'model': model, 'input': data, 'botnav': Nav(bot), 'user_id': user_id}
-        answer = asyncio.run((tool or ReplicateAgentTool()).execute(conversation or ConversationManager(), params))
+        answer = asyncio.run((tool or ReplicateAgentTool()).execute(conversation or ConversationManager(), *split(params)))
         return json.loads(answer), calls[-1], bot.sent
     start.calls = calls
     return start
@@ -93,7 +104,7 @@ def test_defaults_fit_their_own_limits():
 def test_tool_lists_only_allowed_models(run, monkeypatch):
     tool = ReplicateAgentTool()
     for user_id, hidden in ((1, set()), (2, {'veo-3.1', 'flux-3.1-image'})):
-        params = {'user_id': user_id}
+        params = ToolContext(user_id=user_id)
         assert tool.is_enabled(None, params)
         schema = AnthropicConverter(None).format_tool(tool.for_request(ConversationManager(), params))
         names = schema['input_schema']['properties']['model']['enum']
@@ -103,9 +114,9 @@ def test_tool_lists_only_allowed_models(run, monkeypatch):
         assert '- veo-3.1-fast -> ' in CreateWebAppAgentTool().for_request(None, params).description
     assert set(get_media_models(3)) == set(speech_models.OPENROUTER_MODELS)
     monkeypatch.setattr(speech_models.config, 'OPENROUTER_API_KEY', None)
-    assert not tool.is_enabled(None, {'user_id': 3})
+    assert not tool.is_enabled(None, ToolContext(user_id=3))
     assert tool.schema is None  # shared by requests of different users
-    assert OpenAIConverter(None).format_tool(tool.for_request(ConversationManager(), {'user_id': 1}))['strict'] is False
+    assert OpenAIConverter(None).format_tool(tool.for_request(ConversationManager(), ToolContext(user_id=1)))['strict'] is False
 
     with pytest.raises(ToolError, match='not available'):
         run('veo-3.1', {'prompt': 'x'}, user_id=2)
@@ -169,7 +180,7 @@ def test_drawing_model_is_replaced_when_not_allowed(run):
         (1, 'black-forest-labs/flux-3.1-image', 'images'), (2, 'google/nano-banana-3', 'image_input')
     ):
         params = {'prompt': 'x', 'images': [image_id], 'botnav': Nav(Bot()), 'user_id': user_id}
-        asyncio.run(ImageGenerationAgentTool().execute(conversation, params))
+        asyncio.run(ImageGenerationAgentTool().execute(conversation, *split(params)))
         assert run.calls[-1][0] == replicate_id and len(run.calls[-1][1][field]) == 1
 
 
@@ -182,18 +193,17 @@ def test_drawing_for_the_text_is_not_sent_at_once(run, monkeypatch):
     async def cache_files(conversation, result):
         return [conversation.cache_data(b'jpeg')] if is_downloaded else []
 
-    monkeypatch.setattr('replicate_module.send_result', send_result)
-    monkeypatch.setattr('lib.agents.send_result', send_result)
+    monkeypatch.setattr('lib.media_runner.send_result', send_result)
     monkeypatch.setattr('lib.agents.cache_files', cache_files)
     params = {'prompt': 'x', 'botnav': Nav(bot), 'user_id': 1, 'in_text': True}
     is_downloaded = True
-    result = asyncio.run(ImageGenerationAgentTool().execute(conversation, {**params, 'inline_images': images}))
+    result = asyncio.run(ImageGenerationAgentTool().execute(conversation, *split({**params, 'inline_images': images})))
     assert not sent and list(images.values()) == [b'jpeg'] and list(images)[0] in result
-    asyncio.run(ImageGenerationAgentTool().execute(conversation, {**params, 'inline_images': None}))
+    asyncio.run(ImageGenerationAgentTool().execute(conversation, *split({**params, 'inline_images': None})))
     assert len(sent) == 1
     # It is paid for, so it is not lost
     is_downloaded = False
-    asyncio.run(ImageGenerationAgentTool().execute(conversation, {**params, 'inline_images': images}))
+    asyncio.run(ImageGenerationAgentTool().execute(conversation, *split({**params, 'inline_images': images})))
     assert len(sent) == 2 and len(images) == 1
 
 
@@ -273,19 +283,19 @@ def test_cover_gets_a_temporary_public_link(run, monkeypatch):
                 response = await client.get(path)
                 return response.status, response.content_type, await response.read()
 
-            def execute(replicate_id, data):
+            def execute(replicate_id, data, stop=None):
                 assert data['audio_url'].startswith('https://bot.example.com/api/media/')
                 seen['path'] = data['audio_url'].removeprefix('https://bot.example.com')
                 seen['answer'] = asyncio.run_coroutine_threadsafe(get(seen['path']), loop).result(5)
                 return FileOutput(URL, None)
 
-            monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
+            monkeypatch.setattr(replicate_client, 'replicate_execute', execute)
             monkeypatch.setattr(FileOutput, 'read', lambda self: MP3)
             conversation = ConversationManager()
             params = {'model': 'music-cover', 'botnav': Nav(Bot()), 'user_id': 1, 'input': {
                 'prompt': 'jazz', 'audio_url': conversation.cache_data(MP3)
             }}
-            answer = json.loads(await ReplicateAgentTool().execute(conversation, params))
+            answer = json.loads(await ReplicateAgentTool().execute(conversation, *split(params)))
             assert (await get(seen['path']))[0] == 404  # nobody needs it after the run
             # The result can be used for the next song
             assert conversation.get_cached_data(answer['audio_ids'][0]) == MP3
@@ -317,7 +327,7 @@ def test_preferred_video_model(run, monkeypatch):
     tool = ReplicateAgentTool()
 
     def get_hint(user_id=1):
-        return tool.get_summary(conversation, {'user_id': user_id}).split('video - ')[1].split(',')[0]
+        return tool.get_summary(conversation, ToolContext(user_id=user_id)).split('video - ')[1].split(',')[0]
 
     conversation.set_config_param('video_model', 'seedance-2.6-flash')
     assert get_hint() == 'seedance-2.6-flash'
@@ -326,9 +336,9 @@ def test_preferred_video_model(run, monkeypatch):
     conversation.set_config_param('video_model', None)
     assert get_hint() != 'veo-3.1'  # the expensive one is never chosen by itself
 
-    videos = replicate_module.get_video_models(1)
+    videos = media_models.get_video_models(1)
     config.USER_PERMISSIONS['2']['exclude_replicate_models'] = videos
-    assert 'video - ' not in tool.get_summary(conversation, {'user_id': 2})
+    assert 'video - ' not in tool.get_summary(conversation, ToolContext(user_id=2))
     # The model named by the user is run in spite of the settings
     assert run('veo-3.1', {'prompt': 'x'}, conversation=conversation)[1][0] == 'google/veo-3.1'
 
@@ -337,14 +347,14 @@ def test_named_drawing_model(run):
     conversation = ConversationManager()
     conversation.set_config_param('drawing_model', 'flux-3.1-image')
     tool = ImageGenerationAgentTool()
-    names = AnthropicConverter(None).format_tool(tool.for_request(conversation, {'user_id': 2}))
+    names = AnthropicConverter(None).format_tool(tool.for_request(conversation, ToolContext(user_id=2)))
     model = names['input_schema']['properties']['model']
     assert 'nano-banana-3' in model['enum'] and 'flux-3.1-image' not in model['enum']
     assert names['input_schema']['required'] == ['prompt'] and 'model' not in tool.schema
 
     def draw(user_id=1, **kwargs):
         params = {'prompt': 'x', 'botnav': Nav(Bot()), 'user_id': user_id, **kwargs}
-        asyncio.run(tool.execute(conversation, params))
+        asyncio.run(tool.execute(conversation, *split(params)))
         return run.calls[-1][0]
 
     assert draw() == 'black-forest-labs/flux-3.1-image'
@@ -377,7 +387,7 @@ def test_preferences_survive_a_new_conversation(run, router):  # noqa: F811
     asyncio.run(scenario())
     assert all(any(b.startswith(f'{x}({y})') for b in router.nav.buttons[-1][1]) for x, y in chosen.items())
 
-    llm_module.conversations.clear()
+    conversation_store.conversations.clear()
     user_settings._cache.clear()  # restart
     settings = llm_module.get_or_create_conversation(router.nav, make()).config
     assert [
@@ -388,21 +398,21 @@ def test_preferences_survive_a_new_conversation(run, router):  # noqa: F811
 def test_music_hint(run):
     conversation = ConversationManager()
     conversation.set_config_param('music_model', 'music-2.6')
-    assert 'music - music-2.6,' in ReplicateAgentTool().get_summary(conversation, {'user_id': 1})
+    assert 'music - music-2.6,' in ReplicateAgentTool().get_summary(conversation, ToolContext(user_id=1))
 
 
 def test_speech_hints(run):
     conversation = ConversationManager()
     conversation.set_config_param('tts_model', 'elevenlabs-v3')
     conversation.set_config_param('stt_model', 'whisper-1')  # not a tool of LLM
-    summary = ReplicateAgentTool().get_summary(conversation, {'user_id': 1})
+    summary = ReplicateAgentTool().get_summary(conversation, ToolContext(user_id=1))
     assert 'speech - elevenlabs-v3, transcription - scribe-v2.' in summary
     # Only the chosen models are described completely
-    description = ReplicateAgentTool().for_request(conversation, {'user_id': 1}).description
+    description = ReplicateAgentTool().for_request(conversation, ToolContext(user_id=1)).description
     lines = {x.split(' ')[1]: x for x in description.split('\n') if x.startswith('- ')}
     assert 'Input: ' in lines['elevenlabs-v3'] and 'Input: ' not in lines['speech-2.8-turbo']
-    assert 'Input: ' in ReplicateAgentTool().describe_part('speech-2.8-turbo', {'user_id': 1})
-    assert ReplicateAgentTool().describe_part('veo-3.1', {'user_id': 2}) is None
+    assert 'Input: ' in ReplicateAgentTool().describe_part('speech-2.8-turbo', ToolContext(user_id=1))
+    assert ReplicateAgentTool().describe_part('veo-3.1', ToolContext(user_id=2)) is None
     assert 'audio (audio_id' in description
 
 
@@ -410,7 +420,7 @@ def test_speech_hints(run):
 def test_study_speech(name):
     model = SPEECH_MODELS[name]
     data, hint = speech_models.make_study_speech_input(name, 'σπίτι', 'Greek', 'el')
-    assert data[replicate_module.get_input_field(model)] == 'σπίτι'
+    assert data[media_models.get_input_field(model)] == 'σπίτι'
     assert data.get('speed') == 0.8 or 'slowly' in data.get('style', data.get('instructions', '')) or name == 'or/eleven-v4-turbo'
     assert hint == {'minimax': {'language_boost': 'Greek'}, 'elevenlabs': {'language_code': 'el'}}.get(
         model['provider'] == 'replicate' and model['model_id'].split('/')[0], {}
@@ -433,22 +443,22 @@ def test_transcription(run, monkeypatch, output, sent, answer):
         def get_user(self, message):
             return message.from_user
 
-    def execute(replicate_id, data):
+    def execute(replicate_id, data, stop=None):
         calls.append((replicate_id, data['audio'].getvalue()))
         return output
 
-    monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
+    monkeypatch.setattr(replicate_client, 'replicate_execute', execute)
     nav = TextNav(TextBot())
     conversation = ConversationManager()
     params = {'botnav': nav, 'user_id': 1, 'model': 'scribe-v2'}
     tool = ReplicateAgentTool()
-    result = asyncio.run(tool.execute(
-        conversation, {**params, 'input': {'audio': conversation.cache_data(MP3), 'language_code': 'el'}}
-    ))
+    result = asyncio.run(tool.execute(conversation, *split(
+        {**params, 'input': {'audio': conversation.cache_data(MP3), 'language_code': 'el'}}
+    )))
     assert json.loads(result)['text'] == answer and calls == [('elevenlabs/scribe-v2', MP3)]
     assert (len(texts) if isinstance(sent, int) else texts) == sent
     with pytest.raises(ToolError, match='audio is required'):
-        asyncio.run(tool.execute(conversation, {**params, 'input': {'language_code': 'el'}}))
+        asyncio.run(tool.execute(conversation, *split({**params, 'input': {'language_code': 'el'}})))
 
     # The menu
     texts.clear()
@@ -481,7 +491,7 @@ def test_voice_message(run, monkeypatch, tmp_path, user_id, model, expected):
             return SimpleNamespace(file_path='voice.mp3')
 
     monkeypatch.setattr(speech, 'openai_instance', SimpleNamespace(whisper_transcribe=whisper))
-    monkeypatch.setattr(replicate_module, 'replicate_execute', lambda name, data, stop=None: iter(['repl', 'icate ']))
+    monkeypatch.setattr(replicate_client, 'replicate_execute', lambda name, data, stop=None: iter(['repl', 'icate ']))
     message = make(voice=VOICE, text=None)
     assert asyncio.run(llm_module.SpeechHelper.extract_text_from_voice(VoiceNav(VoiceBot()), message)) == expected
 
@@ -507,7 +517,7 @@ def test_openrouter_speech(run, monkeypatch):
 
     def use(model, user_id=3, **data):  # this user has no Replicate
         params = {'botnav': Nav(SpeechBot()), 'user_id': user_id, 'model': model, 'input': data}
-        return json.loads(asyncio.run(ReplicateAgentTool().execute(conversation, params)))
+        return json.loads(asyncio.run(ReplicateAgentTool().execute(conversation, *split(params))))
 
     [audio_id] = use('or/grok-voice-tts', text='hi')['audio_ids']
     assert requests.pop() == ('speech', {
@@ -529,7 +539,7 @@ def test_openrouter_speech(run, monkeypatch):
     with pytest.raises(ToolError, match='500'):
         use('or/eleven-v4-turbo', text='hi')
 
-    file = replicate_module.BytesIO(b'sound')
+    file = BytesIO(b'sound')
     file.name = 'voice.mp4'
     status = 200
     assert asyncio.run(speech_models.transcribe('or/scribe-v3', file)) == 'hello'
@@ -659,6 +669,21 @@ def test_menu_cover(run):
     assert run.calls[-1][1]['audio_url'] == link
 
 
+@pytest.mark.parametrize('kind', ['str', 'int', 'bool'])
+def test_param_needs_a_text(monkeypatch, kind):
+    monkeypatch.setitem(REPLICATE_MODELS, 'test', {'available_params': {'lyrics': {'type': kind}}})
+    texts = []
+
+    class MenuBot(Bot):
+        async def send_message(self, user_id, text, **kwargs):
+            texts.append(text)
+    state = {'replicate_model': 'test', 'replicate_params': {}}
+    message = with_state(make(audio=AUDIO), state)
+    message.text = None
+    asyncio.run(replicate_module.replicate_set_input_param('lyrics', Nav(MenuBot()), message))
+    assert 'has to be a text message' in texts[-1] and not state['replicate_params']
+
+
 def with_state(message, state):
     message.state_data = state
     return message
@@ -683,24 +708,24 @@ def test_output_of_a_working_model(monkeypatch):
         })
     client = replicate.Client(api_token='x', transport=httpx.MockTransport(handle))
     client.poll_interval = 0
-    monkeypatch.setattr(replicate_module, 'replicate_client', client)
+    monkeypatch.setattr(replicate_client, 'replicate_client', client)
     assert client.run('elevenlabs/scribe-v2', input={}) is None  # the reason not to use it
     answers.insert(0, ('processing', None))
-    assert replicate_module.replicate_execute('elevenlabs/scribe-v2', {}) == 'Hello'
+    assert replicate_client.replicate_execute('elevenlabs/scribe-v2', {}) == 'Hello'
     answers[:] = [('failed', None)]
     with pytest.raises(replicate.exceptions.ModelError):
-        replicate_module.replicate_execute('elevenlabs/scribe-v2', {})
+        replicate_client.replicate_execute('elevenlabs/scribe-v2', {})
 
     # Nobody waits for it anymore
-    monkeypatch.setattr(replicate_module, 'STOPPABLE_POLL_INTERVAL', .01)
+    monkeypatch.setattr(replicate_client, 'STOPPABLE_POLL_INTERVAL', .01)
     stop = threading.Event()
     answers[:] = [('processing', None), ('processing', None), ('succeeded', 'Hello')]
-    assert replicate_module.replicate_execute('elevenlabs/scribe-v2', {}, stop) == 'Hello'
+    assert replicate_client.replicate_execute('elevenlabs/scribe-v2', {}, stop) == 'Hello'
     assert not any(x.endswith('/cancel') for x in paths)
     answers[:] = [('processing', None)]
     threading.Timer(.05, stop.set).start()
     with pytest.raises(TimeoutError):
-        replicate_module.replicate_execute('elevenlabs/scribe-v2', {}, stop)
+        replicate_client.replicate_execute('elevenlabs/scribe-v2', {}, stop)
     assert paths[-1].endswith('/predictions/x/cancel')
 
 
@@ -715,20 +740,20 @@ def test_requests_to_replicate_have_timeouts(monkeypatch):
             'id': 'x', 'model': 'a/b', 'version': 'hidden', 'status': 'succeeded', 'input': {}, 'output': 'Hello', 'logs': '',
             'error': None, 'metrics': None, 'created_at': None, 'started_at': None, 'completed_at': None, 'urls': {}
         })
-    client = replicate_module.replicate_client
+    client = replicate_client.replicate_client
     monkeypatch.setenv('REPLICATE_API_TOKEN', 'x')
-    monkeypatch.setattr(replicate_module, 'replicate_client', type(client)(
+    monkeypatch.setattr(replicate_client, 'replicate_client', type(client)(
         transport=httpx.MockTransport(handle), **client._client_kwargs
     ))
-    assert replicate_module.replicate_execute('a/b', {}, threading.Event()) == 'Hello'
-    assert replicate_module.replicate_execute('a/b', {}) == 'Hello'
+    assert replicate_client.replicate_execute('a/b', {}, threading.Event()) == 'Hello'
+    assert replicate_client.replicate_execute('a/b', {}) == 'Hello'
     assert timeouts[0] == {'connect': 5, 'read': 30, 'write': 30, 'pool': 30}
     assert timeouts[1]['read'] == 60.5  # Replicate itself holds the answer for a minute
 
 
 @pytest.mark.parametrize('failures,is_heard', [(2, True), (100, False)])
 def test_connection_is_lost_while_waiting(monkeypatch, failures, is_heard):
-    monkeypatch.setattr(replicate_module, 'STOPPABLE_POLL_INTERVAL', 0)
+    monkeypatch.setattr(replicate_client, 'STOPPABLE_POLL_INTERVAL', 0)
     calls = []
 
     class Prediction:
@@ -745,9 +770,9 @@ def test_connection_is_lost_while_waiting(monkeypatch, failures, is_heard):
 
     prediction = Prediction()
     if is_heard:
-        replicate_module._wait_or_cancel(prediction, threading.Event())
+        replicate_client._wait_or_cancel(prediction, threading.Event())
         assert prediction.status == 'succeeded' and 'cancel' not in calls
     else:
-        with pytest.raises(ConnectionError):
-            replicate_module._wait_or_cancel(prediction, threading.Event())
-        assert calls == ['reload'] * replicate_module.MAX_POLL_FAILURES + ['cancel']
+        with pytest.raises(replicate_client.PredictionLost):  # it may be paid
+            replicate_client._wait_or_cancel(prediction, threading.Event())
+        assert calls == ['reload'] * replicate_client.MAX_POLL_FAILURES + ['cancel']

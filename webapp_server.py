@@ -4,7 +4,6 @@ Serves Greek learning app (/greek/), live calls (/call/) and user-generated apps
 """
 import os
 import re
-import asyncio
 import json as _json
 from pathlib import Path
 from aiohttp import web
@@ -98,9 +97,11 @@ def _authenticate_request(request: web.Request):
 
 
 async def _llm_complete(botnav, user_id: int, messages: list[dict], system: str | None, model: str | None = None) -> str:
-    from llm_module import conversations, AVAILABLE_LLM_MODELS
+    from lib.conversation_store import conversations
     from lib.llm import MessageRole
+    from lib.llm_models import AVAILABLE_LLM_MODELS
     from lib.permissions import is_llm_model_allowed
+    from lib.tool_context import ToolContext
 
     base = conversations.get(user_id)
     if base is None:
@@ -126,12 +127,7 @@ async def _llm_complete(botnav, user_id: int, messages: list[dict], system: str 
         sub.add_message(role, content=msg.get('content', ''))
 
     text_parts: list[str] = []
-    async for chunk in sub.make_request(
-        extra_params={
-            "user_id": user_id,
-            "botnav": botnav,
-        }
-    ):
+    async for chunk in sub.make_request(ToolContext(user_id=user_id, botnav=botnav)):
         if chunk:
             text_parts.append(chunk)
 
@@ -263,7 +259,10 @@ class WebAppServer:
         user_id, _, err = _authenticate_request(request)
         if err:
             return err
-        from lib.permissions import is_replicate_available, get_allowed_replicate_models
+        from lib import media_runner
+        from lib.media_models import InputError, get_allowed_replicate_models
+        from lib.media_usage import MediaLimitError
+        from lib.permissions import is_replicate_available
         if not is_replicate_available(user_id):
             return web.json_response({'error': 'Replicate not available for this user'}, status=403)
         try:
@@ -271,17 +270,22 @@ class WebAppServer:
         except Exception:
             return web.json_response({'error': 'Invalid JSON'}, status=400)
         model_name = body.get('model')
-        input_data = body.get('input', {})
+        input_data = body.get('input') or {}
         if not model_name:
             return web.json_response({'error': 'model field required'}, status=400)
-        allowed = get_allowed_replicate_models(user_id)
-        if model_name not in allowed:
+        if not isinstance(input_data, dict):
+            return web.json_response({'error': 'input has to be an object'}, status=400)
+        if model_name not in get_allowed_replicate_models(user_id):
             return web.json_response({'error': f'Model {model_name!r} not allowed'}, status=403)
-        from replicate_module import REPLICATE_MODELS, replicate_execute, build_full_params
         from replicate.helpers import FileOutput
-        replicate_model = REPLICATE_MODELS[model_name]
-        full_input = build_full_params(replicate_model, input_data)
-        output = await asyncio.to_thread(replicate_execute, replicate_model['replicate_id'], full_input)
+        try:
+            output = await media_runner.run(user_id, model_name, input_data)
+        except MediaLimitError as exc:
+            return web.json_response({'error': str(exc)}, status=429)
+        except InputError as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except TimeoutError:
+            return web.json_response({'error': 'The model has not finished in time'}, status=504)
 
         def _serialise(v):
             if isinstance(v, FileOutput):
@@ -296,8 +300,9 @@ class WebAppServer:
         user_id, _, err = _authenticate_request(request)
         if err:
             return err
-        from lib.permissions import get_allowed_replicate_models
-        from llm_module import AVAILABLE_LLM_MODELS, AIProvider
+        from lib.llm_models import AVAILABLE_LLM_MODELS
+        from lib.media_models import get_allowed_replicate_models
+        from lib.structs import AIProvider
         llm_names = [x for x, y in AVAILABLE_LLM_MODELS.items() if y.provider == AIProvider.OPENROUTER]
         replicate_names = get_allowed_replicate_models(user_id)
         return web.json_response({'llm': llm_names, 'replicate': replicate_names})

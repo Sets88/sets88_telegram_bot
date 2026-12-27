@@ -6,9 +6,7 @@ import asyncio
 import base64
 import io
 import re
-import threading
 import wave
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncGenerator, Callable
 
 import aiohttp
@@ -16,6 +14,7 @@ import aiohttp
 import config
 from lib.audio import convert_to_pcm
 from lib.speech_models import OPENROUTER_URL, SPEECH_MODELS, make_call_speech, transcribe_blocking
+from lib.threads import CALL_THREADS, run_stoppable
 from logger import logger
 
 
@@ -25,8 +24,6 @@ STT_TIMEOUT = 15
 JUDGE_TIMEOUT = 2
 TTS_TIMEOUT = 30
 REPLICATE_TIMEOUT = 60
-# Its own threads: slow answers of Replicate must not stop the rest of the bot
-REPLICATE_THREADS = ThreadPoolExecutor(16, 'call-replicate')
 
 NOTES = (
     'It is a voice call of a person with an AI assistant. You see only a text of a speech recognizer, not the sound: '
@@ -69,13 +66,7 @@ def make_wav(pcm: bytes) -> bytes:
 
 
 async def run_replicate(function: Callable[..., Any], *args: Any) -> Any:
-    """A thread can't be cancelled, so on a timeout or an interruption it is told to stop and cancels the prediction"""
-    stop = threading.Event()
-    try:
-        async with asyncio.timeout(REPLICATE_TIMEOUT):
-            return await asyncio.get_running_loop().run_in_executor(REPLICATE_THREADS, lambda: function(*args, stop=stop))
-    finally:
-        stop.set()
+    return await run_stoppable(CALL_THREADS, REPLICATE_TIMEOUT, function, *args)
 
 
 class VoiceApi:

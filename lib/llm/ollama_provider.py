@@ -8,6 +8,7 @@ from lib.agent_loop import ProviderTurn, StepResult, ToolCall, ToolResult
 from lib.agents import AgentTool
 from lib.llm.base import LLM_RESPONSE_TIMEOUT, RequestDataConverter, get_tool_parameters
 from lib.structs import AIProvider, MessageRole, MessageType, UniversalMessage
+from lib.tool_context import ToolContext
 
 
 class OllamaConverter(RequestDataConverter):
@@ -86,7 +87,7 @@ class OllamaConverter(RequestDataConverter):
                 'parameters': get_tool_parameters(tool, describe_enum=True) if tool.schema else {}
             }
         return tool_data
-    def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
+    def get_request_parameters(self, context: ToolContext) -> dict[str, Any]:
         conversation = self.conversation_manager
         model = conversation.config.model
 
@@ -102,7 +103,7 @@ class OllamaConverter(RequestDataConverter):
         }
 
         if model.tool_calling:
-            tools = self.get_tools(extra_params)
+            tools = self.get_tools(context)
             if tools:
                 request_data["tools"] = tools
 

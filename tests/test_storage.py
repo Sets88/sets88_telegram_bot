@@ -10,6 +10,7 @@ import logger as logger_module
 from lib import storage, user_settings
 from lib.state_storage import SharedStateStorage
 from lib.utils import parse_json_answer
+from lib import replicate_client
 
 
 def test_failed_save_keeps_the_old_file(tmp_path, monkeypatch):
@@ -220,7 +221,7 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
 
     monkeypatch.setattr(greek_learning, 'claude_instance', SimpleNamespace(ask=ask))
     monkeypatch.setattr(greek_learning, '__file__', str(tmp_path / 'lib' / 'x.py'))
-    monkeypatch.setattr(greek_learning.speech_models.replicate_module, 'replicate_execute', execute)
+    monkeypatch.setattr(replicate_client, 'replicate_execute', execute)
 
     def execute_openrouter(model, data):
         speech.append(data)

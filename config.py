@@ -31,6 +31,9 @@ YT_DL_URL = configdata.get('YT_DL_URL', None)
 
 USER_PERMISSIONS = configdata.get('USER_PERMISSIONS', {})
 
+# Paid media runs a day for every user except admins, like {"image": 100, "video": 10, "music": 20, "speech": 200}
+MEDIA_DAILY_LIMITS = configdata.get('MEDIA_DAILY_LIMITS', {})
+
 # The app with games, movies, books, links and notes, every user sets their own API token
 INTERESTS_BASE_URL = configdata.get('INTERESTS_BASE_URL', None)
 

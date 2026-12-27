@@ -4,12 +4,13 @@ import asyncio
 import pytest
 
 import config
-import llm_module
 from lib import user_settings
 from lib.agent_loop import ToolCall, ToolGuard
 from lib.agents import ReplicateAgentTool, get_media_models
 from llm_module import LLMRouter
 from test_user_roles import Chat
+from lib import conversation_store
+from lib.tool_context import ToolContext
 
 
 ADMIN = {'1': {'is_admin': True}, 'default': {}}
@@ -17,7 +18,7 @@ ADMIN = {'1': {'is_admin': True}, 'default': {}}
 
 @pytest.fixture
 def chat(monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_module, 'conversations', {})
+    monkeypatch.setattr(conversation_store, 'conversations', {})
     monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path))
     monkeypatch.setattr(user_settings, '_cache', {})
     monkeypatch.setattr(config, 'USER_PERMISSIONS', ADMIN)
@@ -33,8 +34,8 @@ def show(chat):
 
 
 def get_tools():
-    conversation = llm_module.conversations[1]
-    params = {'user_id': 1, 'inline_images': {}}
+    conversation = conversation_store.conversations[1]
+    params = ToolContext(user_id=1, inline_images={})
     return {x.name for x in conversation.config.tools if x.is_enabled(conversation, params)}
 
 
@@ -57,7 +58,7 @@ def test_switch(chat, title, tool):
     assert any(title in x and '❌' in x for x in chat.buttons)
     # It is kept after a restart
     user_settings._cache.clear()
-    llm_module.conversations.clear()
+    conversation_store.conversations.clear()
     show(chat)
     assert everything - get_tools() == {tool}
     switch(chat, title)
@@ -66,7 +67,7 @@ def test_switch(chat, title, tool):
 
 def test_kinds_of_media(chat):
     def describe():
-        tool, conversation, params = ReplicateAgentTool(), llm_module.conversations[1], {'user_id': 1}
+        tool, conversation, params = ReplicateAgentTool(), conversation_store.conversations[1], ToolContext(user_id=1)
         return tool.get_summary(conversation, params) + tool.for_request(conversation, params).description
 
     everything = set(get_media_models(1))
@@ -87,7 +88,7 @@ def test_switched_off_tool_is_not_executed(chat):
     """The model may repeat a call from the previous messages"""
     switch(chat, 'Web pages')
     call = ToolCall('1', 'fetch_http_content', {'url': 'https://site.test'})
-    result = asyncio.run(ToolGuard().run(llm_module.conversations[1], call, {'user_id': 1}))
+    result = asyncio.run(ToolGuard().run(conversation_store.conversations[1], call, ToolContext(user_id=1)))
     assert result.is_error and 'switched off' in result.content
 
 

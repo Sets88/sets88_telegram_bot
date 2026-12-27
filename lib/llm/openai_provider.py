@@ -11,6 +11,7 @@ from lib.agent_loop import ProviderTurn, StepResult, ToolCall, ToolResult, parse
 from lib.agents import AgentTool
 from lib.llm.base import LLM_RESPONSE_TIMEOUT, RequestDataConverter, get_tool_parameters
 from lib.structs import AIProvider, MessageRole, MessageType, UniversalMessage
+from lib.tool_context import ToolContext
 
 
 class OpenAIConverter(RequestDataConverter):
@@ -108,7 +109,7 @@ class OpenAIConverter(RequestDataConverter):
                 tool_data['strict'] = False
         tool_data.update(tool.params or {})
         return tool_data
-    def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
+    def get_request_parameters(self, context: ToolContext) -> dict[str, Any]:
         conversation = self.conversation_manager
         model = conversation.config.model
 
@@ -123,7 +124,7 @@ class OpenAIConverter(RequestDataConverter):
         }
 
         if model.tool_calling:
-            tools = self.get_tools(extra_params)
+            tools = self.get_tools(context)
             if tools:
                 request_data["tools"] = tools
 
@@ -228,8 +229,8 @@ class OpenAIInstance:
 
 
 class OpenRouterConverter(OpenAIConverter):
-    def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
-        request_data = super().get_request_parameters(extra_params)
+    def get_request_parameters(self, context: ToolContext) -> dict[str, Any]:
+        request_data = super().get_request_parameters(context)
         settings = self.conversation_manager.config
         if settings.model.name.lstrip('~').startswith('anthropic/') and not settings.one_off:
             # Other models are cached by themselves

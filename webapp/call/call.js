@@ -124,13 +124,14 @@ function connect(current, node) {
         }
         const event = JSON.parse(data);
         if (event.type === 'started') onStarted(current, event);
-        else if (event.type === 'interrupted') node.port.postMessage('clear');
+        else if (event.type === 'interrupted') {
+            // Nothing of the interrupted answer comes after it
+            current.skipping = false;
+            node.port.postMessage('clear');
+        }
         else if (event.type === 'hold') node.port.postMessage({ paused: true });
         else if (event.type === 'resume') node.port.postMessage({ paused: false });
-        else if (event.type === 'answer') {
-            current.skipping = false;
-            showState(current);
-        }
+        else if (event.type === 'answer') showState(current);
         else if (event.type === 'working') {
             current.working = event.active;
             showState(current);
@@ -177,11 +178,10 @@ function interrupt() {
     if (!call?.started) return;
     const current = call;
     current.node.port.postMessage('clear');
-    // The rest of the answer is still coming, the model stops when it hears the user
+    if (current.socket?.readyState !== WebSocket.OPEN) return;
+    // What is already on the way, until the bot confirms the interruption
     current.skipping = true;
-    if (current.socket?.readyState === WebSocket.OPEN) current.socket.send('{"type":"interrupt"}');
-    clearTimeout(current.skipTimer);
-    current.skipTimer = setTimeout(() => { current.skipping = false; }, 8000);
+    current.socket.send('{"type":"interrupt"}');
     setStatus('Go ahead');
 }
 

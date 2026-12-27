@@ -18,6 +18,8 @@ from lib.structs import MessageRole, MessageType, ToolError
 from lib.web_client import WebError
 from lib.web_images import find_page_image
 from lib.web_pages import load_page as load_page_async
+from lib.tool_context import ToolContext
+from tool_helpers import split
 
 
 def load_image(url):
@@ -265,10 +267,10 @@ def test_pictures_are_decoded_in_turn(open_site, monkeypatch):
 
 def test_tool(open_site):
     conversation, tool, images = ConversationManager(), LoadImagesAgentTool(), {}
-    assert tool.is_enabled(conversation, {'inline_images': {}}) and not tool.is_enabled(conversation, {'inline_images': None})
+    assert tool.is_enabled(conversation, ToolContext(inline_images={})) and not tool.is_enabled(conversation, ToolContext(inline_images=None))
 
     def run(urls):
-        return asyncio.run(tool.execute(conversation, {'urls': urls, 'inline_images': images}))
+        return asyncio.run(tool.execute(conversation, *split({'urls': urls, 'inline_images': images})))
 
     good, bad = open_site + '/movie', open_site + '/no'
     conversation.add_message(MessageRole.USER, f'Show {good} and {bad}')
@@ -305,7 +307,7 @@ def test_only_known_addresses():
     }
     assert conversation.get_unknown_urls([*known, *unknown]) == unknown
     with pytest.raises(ToolError, match='not from the user'):
-        asyncio.run(LoadImagesAgentTool().execute(conversation, {'urls': list(unknown), 'inline_images': {}}))
+        asyncio.run(LoadImagesAgentTool().execute(conversation, *split({'urls': list(unknown), 'inline_images': {}})))
     conversation.clear_conversation()
     assert conversation.get_unknown_urls(known) == set(known)
 

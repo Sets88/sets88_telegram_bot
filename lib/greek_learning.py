@@ -10,9 +10,10 @@ import asyncio
 import random
 import re
 import hashlib
+import weakref
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 from enum import Enum
 from random import choice
 
@@ -29,6 +30,28 @@ import aiohttp
 
 DEFAULT_MODEL = "claude-sonnet-5-6"
 DEFAULT_SPEECH_MODEL = "speech-2.8-turbo"
+MAX_SRS_INTERVAL = 365  # days
+SRS_FIELDS = ('srs_interval', 'srs_ease_factor', 'srs_repetitions', 'srs_next_review')
+MAX_FORM_REQUESTS = 4  # to LLM at once, for one user
+
+# Event loop -> key -> lock or semaphore. They live only while somebody uses them
+_shared: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_shared(key: Any, make: Callable[[], Any]) -> Any:
+    items = _shared.setdefault(asyncio.get_running_loop(), weakref.WeakValueDictionary())
+    item = items.get(key)
+    if item is None:
+        items[key] = item = make()
+    return item
+
+
+def get_file_lock(path: str) -> asyncio.Lock:
+    """
+    One lock for everybody who works with the file, managers are created anew for every request. It has to be held
+    from reading to writing, and it can't be taken twice by the same task
+    """
+    return _get_shared(('file', path), asyncio.Lock)
 
 
 @dataclass(frozen=True)
@@ -153,7 +176,7 @@ class Word:
         """Create Word from dictionary"""
         known = {f for f in Word.__dataclass_fields__}
         filtered = {k: v for k, v in data.items() if k in known}
-        return Word(**filtered)
+        return Word(**limit_schedule(filtered))
 
 
 @dataclass
@@ -204,15 +227,38 @@ class LearnedWord:
     @staticmethod
     def from_dict(data: Dict[str, Any]) -> "LearnedWord":
         """Create LearnedWord from dictionary"""
-        return LearnedWord(**data)
+        return LearnedWord(**limit_schedule(dict(data)))
+
+
+def limit_schedule(word_dict: dict) -> dict:
+    """Intervals used to grow without a limit, such words would never come back. Modifies word_dict in-place"""
+    extra = (word_dict.get('srs_interval') or 0) - MAX_SRS_INTERVAL
+    if extra > 0:
+        word_dict['srs_interval'] = MAX_SRS_INTERVAL
+        try:
+            next_review = datetime.fromisoformat(word_dict['srs_next_review'].rstrip('Z'))
+            word_dict['srs_next_review'] = (next_review - timedelta(days=extra)).isoformat() + "Z"
+        except (KeyError, AttributeError, ValueError, OverflowError):
+            word_dict['srs_next_review'] = None
+    return word_dict
+
+
+def is_review_due(next_review: Optional[str]) -> bool:
+    """New words are always due"""
+    return not next_review or datetime.fromisoformat(next_review.rstrip('Z')) <= datetime.utcnow()
 
 
 def calculate_srs(word_dict: dict, rating: int) -> dict:
     """
     Apply SM-2 spaced repetition to word_dict.
     rating: 0=Again, 3=Good, 5=Easy
+    A good answer before the time proves nothing, so then only "Again" changes the schedule.
     Modifies word_dict in-place and returns it.
     """
+    limit_schedule(word_dict)
+    if rating != 0 and not is_review_due(word_dict.get('srs_next_review')):
+        return word_dict
+
     ef = word_dict.get('srs_ease_factor', 2.5)
     reps = word_dict.get('srs_repetitions', 0)
     interval = word_dict.get('srs_interval', 1)
@@ -225,7 +271,7 @@ def calculate_srs(word_dict: dict, rating: int) -> dict:
         if reps == 0:
             interval = 3 if rating == 3 else 4
         elif reps == 1:
-            interval = 3 if rating == 3 else 6
+            interval = 6 if rating == 3 else 8
         else:
             interval = round(interval * ef)
             if rating == 5:
@@ -234,6 +280,7 @@ def calculate_srs(word_dict: dict, rating: int) -> dict:
         if rating == 5:
             ef = min(3.0, ef + 0.15)
 
+    interval = min(interval, MAX_SRS_INTERVAL)
     next_review = (datetime.utcnow() + timedelta(days=interval)).isoformat() + "Z"
     word_dict['srs_interval'] = interval
     word_dict['srs_ease_factor'] = round(ef, 2)
@@ -381,7 +428,6 @@ class GreekLearningManager:
         # Fixed here, so a long request ends in the language it was started with
         self.language_code = get_settings(user_id)['greek_language']
         self.language, self.script = LANGUAGES[self.language_code]
-        self._lock = asyncio.Lock()  # For concurrent file write protection
 
     def get_level(self) -> str:
         """Language level chosen by the user in the app"""
@@ -395,6 +441,11 @@ class GreekLearningManager:
         if is_greek == is_translation:
             return None
         return 'greek' if is_greek else 'translation'
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        """Common for all files of the user, a word moves from one to another. Methods with _ in the name need it held"""
+        return get_file_lock(self._get_words_path())
 
     # ========== File Path Helpers ==========
 
@@ -496,22 +547,21 @@ class GreekLearningManager:
             logger.error(f"Error loading words for user {self.user_id}: {exc}")
             return []
 
-    async def save_words(self, words: List[Word]) -> None:
+    async def _save_words(self, words: List[Word]) -> None:
         """Save current learning words to JSON file"""
-        async with self._lock:
-            path = self._get_words_path()
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        path = self._get_words_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-            data = {
-                "words": [w.to_dict() for w in words],
-                "total_count": len(words),
-                "last_fetch_at": datetime.utcnow().isoformat() + "Z"
-            }
+        data = {
+            "words": [w.to_dict() for w in words],
+            "total_count": len(words),
+            "last_fetch_at": datetime.utcnow().isoformat() + "Z"
+        }
 
-            try:
-                write_json(path, data, ensure_ascii=False, indent=2)
-            except Exception as exc:
-                logger.error(f"Error saving words for user {self.user_id}: {exc}")
+        try:
+            write_json(path, data, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logger.error(f"Error saving words for user {self.user_id}: {exc}")
 
     async def load_learned_words(self) -> List[LearnedWord]:
         """Load learned words from JSON file"""
@@ -528,21 +578,20 @@ class GreekLearningManager:
             logger.error(f"Error loading learned words for user {self.user_id}: {exc}")
             return []
 
-    async def save_learned_words(self, learned_words: List[LearnedWord]) -> None:
+    async def _save_learned_words(self, learned_words: List[LearnedWord]) -> None:
         """Save learned words to JSON file"""
-        async with self._lock:
-            path = self._get_learned_path()
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        path = self._get_learned_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-            data = {
-                "words": [w.to_dict() for w in learned_words],
-                "total_count": len(learned_words)
-            }
+        data = {
+            "words": [w.to_dict() for w in learned_words],
+            "total_count": len(learned_words)
+        }
 
-            try:
-                write_json(path, data, ensure_ascii=False, indent=2)
-            except Exception as exc:
-                logger.error(f"Error saving learned words for user {self.user_id}: {exc}")
+        try:
+            write_json(path, data, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logger.error(f"Error saving learned words for user {self.user_id}: {exc}")
 
     async def load_stats(self) -> UserStats:
         """Load user statistics from JSON file"""
@@ -559,24 +608,27 @@ class GreekLearningManager:
             logger.error(f"Error loading stats for user {self.user_id}: {exc}")
             return UserStats()
 
-    async def save_stats(self, stats: UserStats) -> None:
+    async def _save_stats(self, stats: UserStats) -> None:
         """Save user statistics to JSON file"""
-        async with self._lock:
-            path = self._get_stats_path()
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        path = self._get_stats_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-            try:
-                write_json(path, stats.to_dict(), ensure_ascii=False, indent=2)
-            except Exception as exc:
-                logger.error(f"Error saving stats for user {self.user_id}: {exc}")
+        try:
+            write_json(path, stats.to_dict(), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logger.error(f"Error saving stats for user {self.user_id}: {exc}")
 
     # ========== Word Management Operations ==========
 
     async def add_words(self, new_words: List[Word]) -> None:
         """Add new words to learning list"""
+        async with self._lock:
+            await self._add_words(new_words)
+
+    async def _add_words(self, new_words: List[Word]) -> None:
         current_words = await self.load_words()
         current_words.extend(new_words)
-        await self.save_words(current_words)
+        await self._save_words(current_words)
 
     async def get_word_by_id(self, word_id: str) -> Optional[Word]:
         """Get a specific word by ID"""
@@ -588,169 +640,175 @@ class GreekLearningManager:
 
     async def delete_word(self, word_id: str) -> bool:
         """Delete a word from learning list"""
-        words = await self.load_words()
-        original_count = len(words)
-        words = [w for w in words if w.id != word_id]
+        async with self._lock:
+            words = await self.load_words()
+            original_count = len(words)
+            words = [w for w in words if w.id != word_id]
 
-        if len(words) < original_count:
-            await self.save_words(words)
-            return True
-        return False
+            if len(words) < original_count:
+                await self._save_words(words)
+                return True
+            return False
 
     async def update_word(self, word_id: str, updates: Dict[str, Any]) -> Optional[Word]:
         """Update a word in learning or learned list"""
-        # Try learning words first
-        words = await self.load_words()
-        for word in words:
-            if word.id == word_id:
-                # Update fields
-                for key, value in updates.items():
-                    if hasattr(word, key):
-                        setattr(word, key, value)
-                await self.save_words(words)
-                return word
+        async with self._lock:
+            # Try learning words first
+            words = await self.load_words()
+            for word in words:
+                if word.id == word_id:
+                    # Update fields
+                    for key, value in updates.items():
+                        if hasattr(word, key):
+                            setattr(word, key, value)
+                    await self._save_words(words)
+                    return word
 
-        # Try learned words
-        learned_words = await self.load_learned_words()
-        for word in learned_words:
-            if word.id == word_id:
-                # Update fields
-                for key, value in updates.items():
-                    if hasattr(word, key):
-                        setattr(word, key, value)
-                await self.save_learned_words(learned_words)
-                return word
+            # Try learned words
+            learned_words = await self.load_learned_words()
+            for word in learned_words:
+                if word.id == word_id:
+                    # Update fields
+                    for key, value in updates.items():
+                        if hasattr(word, key):
+                            setattr(word, key, value)
+                    await self._save_learned_words(learned_words)
+                    return word
 
-        return None
+            return None
 
     async def mark_as_learned(self, word_id: str) -> bool:
         """Move word from learning to learned list"""
-        words = await self.load_words()
-        learned_words = await self.load_learned_words()
+        async with self._lock:
+            words = await self.load_words()
+            learned_words = await self.load_learned_words()
 
-        # Find word in learning list
-        word_to_learn = None
-        remaining_words = []
-        for word in words:
-            if word.id == word_id:
-                word_to_learn = word
-            else:
-                remaining_words.append(word)
+            # Find word in learning list
+            word_to_learn = None
+            remaining_words = []
+            for word in words:
+                if word.id == word_id:
+                    word_to_learn = word
+                else:
+                    remaining_words.append(word)
 
-        if not word_to_learn:
-            return False
+            if not word_to_learn:
+                return False
 
-        # Convert to learned word and add to learned list
-        learned_word = LearnedWord.from_word(word_to_learn)
-        learned_words.append(learned_word)
+            # Convert to learned word and add to learned list
+            learned_word = LearnedWord.from_word(word_to_learn)
+            learned_words.append(learned_word)
 
-        # Save both lists
-        await self.save_words(remaining_words)
-        await self.save_learned_words(learned_words)
+            # Save both lists
+            await self._save_words(remaining_words)
+            await self._save_learned_words(learned_words)
 
-        return True
+            return True
 
     async def move_to_learning(self, word_id: str) -> bool:
         """Move word from learned back to learning list"""
-        learned_words = await self.load_learned_words()
-        words = await self.load_words()
+        async with self._lock:
+            learned_words = await self.load_learned_words()
+            words = await self.load_words()
 
-        # Find word in learned list
-        learned_word = None
-        remaining_learned = []
-        for lw in learned_words:
-            if lw.id == word_id:
-                learned_word = lw
-            else:
-                remaining_learned.append(lw)
+            # Find word in learned list
+            learned_word = None
+            remaining_learned = []
+            for lw in learned_words:
+                if lw.id == word_id:
+                    learned_word = lw
+                else:
+                    remaining_learned.append(lw)
 
-        if not learned_word:
-            return False
+            if not learned_word:
+                return False
 
-        # Convert back to Word
-        word = Word(
-            id=learned_word.id,
-            greek=learned_word.greek,
-            russian=learned_word.russian,
-            added_at=datetime.utcnow().isoformat() + "Z",
-            level=learned_word.level,
-            word_type=learned_word.word_type,
-            exercise_count=learned_word.total_exercises,
-            correct_count=learned_word.total_correct,
-            lists=learned_word.lists.copy(),
-            srs_interval=learned_word.srs_interval,
-            srs_ease_factor=learned_word.srs_ease_factor,
-            srs_repetitions=learned_word.srs_repetitions,
-            srs_next_review=learned_word.srs_next_review,
-            last_practiced=None
-        )
-        words.append(word)
+            # Convert back to Word
+            word = Word(
+                id=learned_word.id,
+                greek=learned_word.greek,
+                russian=learned_word.russian,
+                added_at=datetime.utcnow().isoformat() + "Z",
+                level=learned_word.level,
+                word_type=learned_word.word_type,
+                exercise_count=learned_word.total_exercises,
+                correct_count=learned_word.total_correct,
+                lists=learned_word.lists.copy(),
+                srs_interval=learned_word.srs_interval,
+                srs_ease_factor=learned_word.srs_ease_factor,
+                srs_repetitions=learned_word.srs_repetitions,
+                srs_next_review=learned_word.srs_next_review,
+                last_practiced=None
+            )
+            words.append(word)
 
-        # Save both lists
-        await self.save_words(words)
-        await self.save_learned_words(remaining_learned)
+            # Save both lists
+            await self._save_words(words)
+            await self._save_learned_words(remaining_learned)
 
-        return True
+            return True
 
     async def update_word_stats(self, word_id: str, is_correct: bool) -> None:
         """Update word statistics after an exercise"""
-        words = await self.load_words()
+        async with self._lock:
+            words = await self.load_words()
 
-        for word in words:
-            if word.id == word_id:
-                word.exercise_count += 1
-                if is_correct:
-                    word.correct_count += 1
-                word.last_practiced = datetime.utcnow().isoformat() + "Z"
-                break
+            for word in words:
+                if word.id == word_id:
+                    word.exercise_count += 1
+                    if is_correct:
+                        word.correct_count += 1
+                    word.last_practiced = datetime.utcnow().isoformat() + "Z"
+                    break
 
-        await self.save_words(words)
+            await self._save_words(words)
 
     async def record_answer(self, word_id: str, is_correct: bool, rating: Optional[int] = None) -> None:
         """Statistics and schedule of a word at once. Without a rating the schedule stays as it is"""
-        words = await self.load_words()
-        word = next((x for x in words if x.id == word_id), None)
-        if word is None:
-            return
+        async with self._lock:
+            words = await self.load_words()
+            word = next((x for x in words if x.id == word_id), None)
+            if word is None:
+                return
 
-        word.exercise_count += 1
-        word.correct_count += int(is_correct)
-        word.last_practiced = datetime.utcnow().isoformat() + "Z"
-        if rating is not None:
-            schedule = calculate_srs(word.to_dict(), rating)
-            for key in ('srs_interval', 'srs_ease_factor', 'srs_repetitions', 'srs_next_review'):
-                setattr(word, key, schedule[key])
-        await self.save_words(words)
+            word.exercise_count += 1
+            word.correct_count += int(is_correct)
+            word.last_practiced = datetime.utcnow().isoformat() + "Z"
+            if rating is not None:
+                schedule = calculate_srs(word.to_dict(), rating)
+                for key in SRS_FIELDS:
+                    setattr(word, key, schedule[key])
+            await self._save_words(words)
 
-    async def update_word_srs(self, word_id: str, rating: int) -> bool:
-        """Update SRS fields for a word after Anki rating. rating: 0=Again, 3=Good, 5=Easy"""
+    async def update_word_srs(self, word_id: str, rating: int) -> Optional[Dict[str, Any]]:
+        """Update SRS fields for a word after Anki rating: 0=Again, 3=Good, 5=Easy. Returns the new schedule"""
         path = self._get_words_path()
 
-        # Ratings come in the background one after another, so the file is read under the lock as well
         async with self._lock:
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
             except (FileNotFoundError, json.JSONDecodeError):
-                return False
+                return None
 
             word = next((w for w in data.get('words', []) if w.get('id') == word_id), None)
             if word is None:
-                return False
+                return None
             calculate_srs(word, rating)
 
             try:
                 write_json(path, data, ensure_ascii=False, indent=2)
             except Exception as exc:
                 logger.error(f"Error saving SRS for user {self.user_id}: {exc}")
-                return False
-        return True
+                return None
+        return {key: word.get(key) for key in SRS_FIELDS}
 
     async def update_user_stats(self, direction: ExerciseDirection, is_correct: bool) -> None:
         """Update user statistics after an exercise"""
-        stats = await self.load_stats()
-        stats.update_stats(direction, is_correct)
-        await self.save_stats(stats)
+        async with self._lock:
+            stats = await self.load_stats()
+            stats.update_stats(direction, is_correct)
+            await self._save_stats(stats)
 
     async def get_all_learned_word_texts(self) -> List[str]:
         """Get list of all learned Greek words (for exclusion in OpenAI requests)"""
@@ -784,27 +842,26 @@ class GreekLearningManager:
             return None
         return await self.load_word_forms_cache(word.greek)
 
-    async def save_word_forms_cache(self, greek: str, russian: str, word_type: str, forms: List[Dict[str, str]]) -> None:
+    async def _save_word_forms_cache(self, greek: str, russian: str, word_type: str, forms: List[Dict[str, str]]) -> None:
         """Save word forms to cache file based on word hash"""
-        async with self._lock:
-            path = self._get_word_forms_cache_path(greek)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        path = self._get_word_forms_cache_path(greek)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-            word_hash = get_word_hash(greek)
-            data = {
-                "word_hash": word_hash,
-                "greek": greek,
-                "russian": russian,
-                "word_type": word_type,
-                "forms": forms,
-                "cached_at": datetime.utcnow().isoformat() + "Z"
-            }
+        word_hash = get_word_hash(greek)
+        data = {
+            "word_hash": word_hash,
+            "greek": greek,
+            "russian": russian,
+            "word_type": word_type,
+            "forms": forms,
+            "cached_at": datetime.utcnow().isoformat() + "Z"
+        }
 
-            try:
-                write_json(path, data, ensure_ascii=False, indent=2)
-                logger.info(f"Saved word forms to cache for '{greek}' (hash: {word_hash})")
-            except Exception as exc:
-                logger.error(f"Error saving word forms cache for '{greek}': {exc}")
+        try:
+            write_json(path, data, ensure_ascii=False, indent=2)
+            logger.info(f"Saved word forms to cache for '{greek}' (hash: {word_hash})")
+        except Exception as exc:
+            logger.error(f"Error saving word forms cache for '{greek}': {exc}")
 
     def _filter_words_by_types(self, words: List[Word], word_types: Optional[List[str]]) -> List[Word]:
         """
@@ -1135,12 +1192,20 @@ Respond ONLY with the JSON object, no additional text."""
         Returns list of forms with labels
         Uses file cache (based on word hash) to avoid repeated API calls
         """
-        # Check cache first (based on word hash, not ID)
         cached_forms = await self.load_word_forms_cache(greek_word)
         if cached_forms is not None:
-            logger.info(f"Using cached word forms for '{greek_word}'")
             return cached_forms
 
+        # The file is common for all users. Those who wait for the same word find it ready
+        async with get_file_lock(self._get_word_forms_cache_path(greek_word)):
+            cached_forms = await self.load_word_forms_cache(greek_word)
+            if cached_forms is not None:
+                return cached_forms
+            async with _get_shared(('forms', self.user_id), lambda: asyncio.Semaphore(MAX_FORM_REQUESTS)):
+                return await self._request_word_forms(greek_word, russian_word, word_type)
+
+    async def _request_word_forms(self, greek_word: str, russian_word: str, word_type: str) -> List[Dict[str, str]]:
+        """Ask LLM and keep the answer in the cache, the lock of its file has to be held"""
         meaning = f'{self.language}: {russian_word}' if russian_word else f'translate the forms into {self.language}'
         # Build prompt based on word type
         if word_type.lower() == 'verb':
@@ -1242,7 +1307,7 @@ Respond ONLY with the JSON array, no other text."""
             logger.info(f"Generated {len(forms)} forms for word '{greek_word}'")
 
             # Save to cache for future use (indexed by word hash)
-            await self.save_word_forms_cache(greek_word, russian_word, word_type, forms)
+            await self._save_word_forms_cache(greek_word, russian_word, word_type, forms)
 
             return forms
 
@@ -1363,30 +1428,31 @@ Respond ONLY with the JSON object, no additional text."""
             else:
                 return {'success': False, 'error': 'Invalid language parameter'}
 
-            # Check if word already exists
-            current_words = await self.load_words()
-            learned_words = await self.load_learned_words()
+            async with self._lock:
+                # Check if word already exists
+                current_words = await self.load_words()
+                learned_words = await self.load_learned_words()
 
-            # Check in current learning words
-            for w in current_words:
-                if w.greek.lower() == greek_word.lower():
-                    return {'success': False, 'error': f'The word “{greek_word}” is already in learning'}
+                # Check in current learning words
+                for w in current_words:
+                    if w.greek.lower() == greek_word.lower():
+                        return {'success': False, 'error': f'The word “{greek_word}” is already in learning'}
 
-            # Check in learned words
-            for w in learned_words:
-                if w.greek.lower() == greek_word.lower():
-                    return {'success': False, 'error': f'The word “{greek_word}” is already learned'}
+                # Check in learned words
+                for w in learned_words:
+                    if w.greek.lower() == greek_word.lower():
+                        return {'success': False, 'error': f'The word “{greek_word}” is already learned'}
 
-            # Create new word
-            new_word = Word.create(
-                greek=greek_word,
-                russian=russian_word,
-                word_type=word_type,
-                level=self.get_level()
-            )
+                # Create new word
+                new_word = Word.create(
+                    greek=greek_word,
+                    russian=russian_word,
+                    word_type=word_type,
+                    level=self.get_level()
+                )
 
-            # Add to learning list
-            await self.add_words([new_word])
+                # Add to learning list
+                await self._add_words([new_word])
 
             logger.info(f"Added custom word for user {self.user_id}: {greek_word} ({russian_word})")
 
@@ -1463,19 +1529,11 @@ Respond ONLY with the JSON object, no additional text."""
             # ElevenLabs reads everything as English without the code
             if hint and ('language_code' in hint or not is_greek and self.script == 'latin'):
                 try:
-                    result = await asyncio.to_thread(
-                        speech_models.execute,
-                        model_name,
-                        {**input_data, **hint}
-                    )
+                    result = await speech_models.execute_in_thread(model_name, {**input_data, **hint})
                 except Exception as exc:
                     logger.warning(f'Speech with the language hint {hint} failed: {exc}')
             if not result:
-                result = await asyncio.to_thread(
-                    speech_models.execute,
-                    model_name,
-                    input_data
-                )
+                result = await speech_models.execute_in_thread(model_name, input_data)
 
             if isinstance(result, speech_models.SpeechFile):
                 write_bytes(cache_path, result.read())

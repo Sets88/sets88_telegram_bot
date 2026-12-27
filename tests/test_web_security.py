@@ -131,12 +131,12 @@ def test_user_system_prompt_is_not_exposed(monkeypatch, system, expected):
         def add_message(self, *args, **kwargs):
             pass
 
-        async def make_request(self, **kwargs):
+        async def make_request(self, context):
+            assert context.user_id == 1
             yield 'ok'
 
-    monkeypatch.setitem(sys.modules, 'llm_module', SimpleNamespace(
-        conversations={1: Conversation()}, AVAILABLE_LLM_MODELS={}
-    ))
+    monkeypatch.setitem(sys.modules, 'lib.conversation_store', SimpleNamespace(conversations={1: Conversation()}))
+    monkeypatch.setitem(sys.modules, 'lib.llm_models', SimpleNamespace(AVAILABLE_LLM_MODELS={}))
     # The real modules need API keys from the config
     monkeypatch.setitem(sys.modules, 'lib.llm', SimpleNamespace(
         MessageRole=SimpleNamespace(USER='user', ASSISTANT='assistant')

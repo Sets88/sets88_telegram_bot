@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 from lib.structs import AIProvider, UniversalMessage
 from lib.tool_catalog import add_catalog, get_tool_parameters  # noqa: F401
+from lib.tool_context import ToolContext
 
 if TYPE_CHECKING:
     from lib.agents import AgentTool
@@ -31,17 +32,17 @@ class RequestDataConverter(ABC):
     def format_tool(self, tool: AgentTool) -> dict[str, Any]:
         pass
 
-    def get_tools(self, extra_params: dict[str, Any]) -> list[dict[str, Any]]:
+    def get_tools(self, context: ToolContext) -> list[dict[str, Any]]:
         conversation = self.conversation_manager
         tools = [
             tool for tool in conversation.config.tools or []
-            if self.tools_provider in tool.providers and tool.is_enabled(conversation, extra_params)
+            if self.tools_provider in tool.providers and tool.is_enabled(conversation, context)
         ]
         return [
-            self.format_tool(tool.for_request(conversation, extra_params))
-            for tool in add_catalog(tools, conversation, extra_params)
+            self.format_tool(tool.for_request(conversation, context))
+            for tool in add_catalog(tools, conversation, context)
         ]
 
     @abstractmethod
-    def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
+    def get_request_parameters(self, context: ToolContext) -> dict[str, Any]:
         pass

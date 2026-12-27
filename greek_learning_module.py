@@ -786,11 +786,11 @@ class GreekWebApp:
                 return web.json_response({'error': 'Invalid params'}, status=400)
 
             manager = GreekLearningManager(user['id'])
-            ok = await manager.update_word_srs(word_id, rating)
-            if not ok:
+            schedule = await manager.update_word_srs(word_id, rating)
+            if schedule is None:
                 return web.json_response({'error': 'Word not found'}, status=404)
 
-            return web.json_response({'ok': True})
+            return web.json_response({'ok': True, **schedule})
 
         except Exception as exc:
             logger.exception(f"Error rating anki card: {exc}")

@@ -12,6 +12,7 @@ from greek_learning_module import get_greek_page
 from live_call_module import get_call_page
 from llm_module import DEFAULT_ROLE, LLMRouter
 from telebot_nav import TeleBotNav
+from lib import conversation_store
 
 
 class Bot:
@@ -64,12 +65,12 @@ class Chat:
 
     @property
     def config(self):
-        return llm_module.conversations[1].config
+        return conversation_store.conversations[1].config
 
 
 @pytest.fixture
 def chat(monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_module, 'conversations', {})
+    monkeypatch.setattr(conversation_store, 'conversations', {})
     monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path))
     monkeypatch.setattr(user_settings, '_cache', {})
     chat = Chat()
@@ -121,7 +122,7 @@ def test_changes_of_the_current_role_work_at_once(chat):
     chat.press('Delete')
     chat.press('Yes')
     assert not user_roles.get_user_roles(1) and chat.state['current_role'] == DEFAULT_ROLE
-    assert chat.config.system_prompt == llm_module.CHAT_ROLES[DEFAULT_ROLE]['system_prompt']
+    assert chat.config.system_prompt == conversation_store.CHAT_ROLES[DEFAULT_ROLE]['system_prompt']
 
 
 @pytest.mark.parametrize('name', ['', None, 'x' * 33, '/start', 'a\nb', 'assistant', 'PIRATE'])

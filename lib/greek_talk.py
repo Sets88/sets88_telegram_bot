@@ -413,6 +413,10 @@ Respond ONLY with the JSON object, no additional text.""")
 
     async def add_word(self, number: int) -> dict[str, Any]:
         """Add a word of the review to the words the user learns"""
+        async with greek_learning.get_file_lock(self.path):
+            return await self._add_word(number)
+
+    async def _add_word(self, number: int) -> dict[str, Any]:
         talk = self._get('review')
         words = talk['review']['words']
         if not 0 <= number < len(words):
@@ -422,7 +426,10 @@ Respond ONLY with the JSON object, no additional text.""")
             await self.manager.add_words([Word.create(
                 greek=item['greek'], russian=item['translation'], level=talk['level'], word_type=item['type']
             )])
-        item['is_added'] = True
+        # The list of words might have been busy, then the user could do something else meanwhile
+        self._check_same(talk)
+        talk = self._get('review')
+        talk['review']['words'][number]['is_added'] = True
         return self._save(talk)
 
     async def close(self) -> dict[str, Any]:

@@ -27,6 +27,8 @@ from lib.telegram_format import (
 from lib.telegram_reply import ReplySender, stop_generation
 from lib import widgets
 from lib.widgets import CHART_TYPES, check_widget_html, prepare_chart
+from lib.tool_context import ToolContext
+from tool_helpers import split
 
 
 class Telegram:
@@ -429,16 +431,16 @@ def test_chart_for_the_text(telegram):
     params = {
         'chart_type': 'bar', 'title': 'T', 'labels': ['a'], 'series': '{"S": [1]}', 'user_id': 1, 'in_text': True
     }
-    assert 'in_text' not in tool.for_request(conversation, {'inline_images': None}).schema
-    assert 'in_text' in tool.for_request(conversation, {'inline_images': {}}).schema and 'in_text' not in tool.schema
+    assert 'in_text' not in tool.for_request(conversation, ToolContext(inline_images=None)).schema
+    assert 'in_text' in tool.for_request(conversation, ToolContext(inline_images={})).schema and 'in_text' not in tool.schema
 
     async def scenario(bot):
         images = {}
         params['botnav'] = SimpleNamespace(bot=bot)
-        result = json.loads(await tool.execute(conversation, {**params, 'inline_images': images}))
+        result = json.loads(await tool.execute(conversation, *split({**params, 'inline_images': images})))
         assert result['image_ids'] == list(images) and not telegram.calls
         # There is no text which could have it
-        await tool.execute(conversation, {**params, 'inline_images': None})
+        await tool.execute(conversation, *split({**params, 'inline_images': None}))
         assert telegram.calls
 
     telegram.run(scenario)
@@ -531,7 +533,7 @@ def test_chart(telegram, chart_type):
     }
 
     async def scenario(bot):
-        return await ShowChartAgentTool().execute(None, {**params, 'botnav': SimpleNamespace(bot=bot)})
+        return await ShowChartAgentTool().execute(None, *split({**params, 'botnav': SimpleNamespace(bot=bot)}))
 
     telegram.run(scenario)
     html = telegram.get('sendWidget')[0]['html']
@@ -549,10 +551,10 @@ def test_chart_is_a_picture_while_widgets_are_blocked(telegram, chart_type):
 
     async def scenario(bot):
         params['botnav'] = SimpleNamespace(bot=bot)
-        assert ShowWidgetAgentTool().is_enabled(None, params)
+        assert ShowWidgetAgentTool().is_enabled(None, split(params)[1])
         for _ in range(2):
-            assert 'picture' in await ShowChartAgentTool().execute(None, params)
-        assert ShowChartAgentTool().is_enabled(None, params) and not ShowWidgetAgentTool().is_enabled(None, params)
+            assert 'picture' in await ShowChartAgentTool().execute(None, *split(params))
+        assert ShowChartAgentTool().is_enabled(None, split(params)[1]) and not ShowWidgetAgentTool().is_enabled(None, split(params)[1])
 
     telegram.run(scenario)
     # The second time Telegram is not asked
@@ -577,9 +579,9 @@ def test_widget_errors(telegram):
 
     async def scenario(bot):
         with pytest.raises(ToolError, match='can not parse'):
-            await ShowWidgetAgentTool().execute(None, {
+            await ShowWidgetAgentTool().execute(None, *split({
                 'html': '<p>x</p>', 'user_id': 1, 'botnav': SimpleNamespace(bot=bot)
-            })
+            }))
     telegram.run(scenario)
 
 

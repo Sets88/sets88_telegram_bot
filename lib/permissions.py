@@ -1,8 +1,5 @@
 from typing import Any
 
-from telebot.types import Message
-
-from telebot_nav import TeleBotNav
 from lib.structs import AIProvider, LLMModel
 import config
 
@@ -53,26 +50,3 @@ def get_permission(user_id: int, permission: str) -> Any:
         permission_value = default_permissions.get(permission, None)
 
     return permission_value
-
-
-def get_permission_for_id(user_id_str: str, permission: str) -> Any:
-    if not config.USER_PERMISSIONS:
-        return None
-    default_permissions = config.USER_PERMISSIONS.get('default', {})
-    user_permissions = config.USER_PERMISSIONS.get(user_id_str, None)
-    if not user_permissions:
-        user_permissions = default_permissions
-    permission_value = user_permissions.get(permission, None)
-    if permission_value is None:
-        permission_value = default_permissions.get(permission, None)
-    return permission_value
-
-
-def get_allowed_replicate_models(user_id: int) -> list[str]:
-    from replicate_module import REPLICATE_MODELS  # local import — avoids circular dep
-    if not is_replicate_available(user_id):
-        return []
-    if get_permission(user_id, 'is_admin'):
-        return list(REPLICATE_MODELS)
-    exclude = get_permission(user_id, 'exclude_replicate_models') or []
-    return [m for m in REPLICATE_MODELS if m not in exclude]

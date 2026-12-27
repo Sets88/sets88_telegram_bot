@@ -9,6 +9,7 @@ from lib import user_settings
 from lib.agent_loop import ProviderTurn, StepResult, ToolCall
 from lib.structs import MessageRole
 from llm_module import LLMRouter
+from lib import conversation_store
 
 
 class Bot:
@@ -70,8 +71,8 @@ def make_message(text):
 
 @pytest.fixture
 def router(monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_module, 'conversations', {})
-    monkeypatch.setattr(llm_module, 'CONV_PATH', str(tmp_path / 'conv'))
+    monkeypatch.setattr(conversation_store, 'conversations', {})
+    monkeypatch.setattr(conversation_store, 'CONV_PATH', str(tmp_path / 'conv'))
     monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path / 'settings'))
     monkeypatch.setattr(user_settings, '_cache', {})
     nav = Nav()

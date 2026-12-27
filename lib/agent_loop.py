@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator
 
 from lib.structs import MessageRole, MessageType, ToolError, ToolTargetError
 from lib.tool_catalog import ToolDetailsAgentTool, check_arguments, parse_arguments, unwrap_call
+from lib.tool_context import ToolContext
 from lib.utils import has_secrets, mask_secrets
 from logger import logger
 
@@ -91,7 +92,7 @@ class ToolGuard:
         logger.warning(f'Tool call {call.name} refused: {mask_secrets(text, is_secret)[:200]}')
         return ToolResult(text, is_error)
 
-    async def run(self, conversation: 'ConversationManager', call: ToolCall, extra_params: dict[str, Any]) -> ToolResult:
+    async def run(self, conversation: 'ConversationManager', call: ToolCall, context: ToolContext) -> ToolResult:
         original, call = call, unwrap(call)
         tool = conversation.get_tool(call.name)
         # Broken arguments are all empty, only the errors differ
@@ -99,6 +100,10 @@ class ToolGuard:
         previous = self.finished.get(key)
         is_secret = _is_secret(tool, call)
 
+        if not context.budget.take_call():
+            return self._refuse(
+                call, 'Too many calls of tools for one answer. Do not call them again, answer with what you already have.', True
+            )
         if self.failures[call.name] >= MAX_TOOL_FAILURES:
             return self._refuse(
                 call, f'{call.name} failed {MAX_TOOL_FAILURES} times in a row and is not available anymore. '
@@ -115,7 +120,7 @@ class ToolGuard:
                 f'The error was: {previous.content}', True, is_secret
             )
 
-        result = await self._execute(conversation, tool, call, extra_params, is_checked=call is original)
+        result = await self._execute(conversation, tool, call, context, is_checked=call is original)
         self.attempts[key] += 1
         self.finished[key] = result
         if not result.is_error:
@@ -125,18 +130,18 @@ class ToolGuard:
         return result
 
     async def _execute(
-        self, conversation, tool, call: ToolCall, extra_params: dict[str, Any], is_checked: bool
+        self, conversation, tool, call: ToolCall, context: ToolContext, is_checked: bool
     ) -> ToolResult:
         if tool is None:
             names = ', '.join(conversation.get_tool_names())
             return ToolResult(f'Unknown tool {call.name}. Available tools: {names}', True)
         if call.error:
             return ToolResult(call.error, True)
-        if not tool.is_enabled(conversation, extra_params):
+        if not tool.is_enabled(conversation, context):
             # The model has seen it in the previous messages
             return ToolResult(f'{call.name} is switched off by the user or not available, do not call it again', True)
         is_secret = _is_secret(tool, call)
-        problem = None if is_checked else check_arguments(tool, call.arguments, conversation, extra_params)
+        problem = None if is_checked else check_arguments(tool, call.arguments, conversation, context)
         if problem:
             logger.warning(f'Tool {call.name}: {mask_secrets(problem, is_secret)[:200]}')
             return ToolResult(problem, True)
@@ -145,9 +150,8 @@ class ToolGuard:
         logger.info(f'Executing tool {call.name} with arguments {arguments}')
         started = time.monotonic()
         try:
-            # extra_params are the last: the model must not be able to override user_id
             result = await asyncio.wait_for(
-                tool.execute(conversation, call.arguments | extra_params), timeout=tool.timeout
+                tool.execute(conversation, call.arguments, context), timeout=tool.timeout
             )
             content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
             text = mask_secrets(content, is_secret)[:300]
@@ -203,7 +207,7 @@ async def _notify(callback, *args) -> None:
 async def run_agent_loop(
     conversation: 'ConversationManager',
     turn: ProviderTurn,
-    extra_params: dict[str, Any]
+    context: ToolContext
 ) -> AsyncGenerator[str | None, None]:
     """Yield text of the answer, None means that everything yielded before has to be shown to the user"""
     guard = ToolGuard()
@@ -216,7 +220,7 @@ async def run_agent_loop(
         try:
             async with aclosing(turn.step(allow_tools)) as stream:
                 async for chunk in stream:
-                    await _notify(extra_params.get('processing_callback'))
+                    await _notify(context.processing_callback)
                     if chunk:
                         text += chunk
                         yield chunk
@@ -254,8 +258,8 @@ async def run_agent_loop(
             names = [unwrap(x).name for x in group]
             # Reading of the details is not the work itself
             name = next((x for x in names if x != ToolDetailsAgentTool.name), names[0])
-            await _notify(extra_params.get('status_callback'), name)
-            group_results = await asyncio.gather(*(guard.run(conversation, x, extra_params) for x in group))
+            await _notify(context.status_callback, name)
+            group_results = await asyncio.gather(*(guard.run(conversation, x, context) for x in group))
             results.extend(zip(group, group_results))
 
         # Stored together, a call without a result makes the whole conversation invalid

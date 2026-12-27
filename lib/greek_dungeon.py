@@ -6,19 +6,19 @@ the exercise, the stronger the hit. The state is kept in a file, so a run may be
 the server before the turn is over
 """
 import asyncio
+import functools
 import json
 import os
 import random
 import re
 import unicodedata
 import uuid
-from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 import config
 from logger import logger
 from lib import greek_learning
-from lib.greek_learning import LEVEL_GUIDES, ExerciseDirection, GreekLearningManager, Word
+from lib.greek_learning import LEVEL_GUIDES, ExerciseDirection, GreekLearningManager, Word, get_file_lock, is_review_due
 from lib.storage import write_json
 from lib.utils import parse_json_answer
 
@@ -128,9 +128,7 @@ def is_seen(word: Word) -> bool:
 
 def is_due(word: Word) -> bool:
     """New words are always due"""
-    if not word.srs_next_review:
-        return True
-    return datetime.fromisoformat(word.srs_next_review.rstrip('Z')) <= datetime.utcnow()
+    return is_review_due(word.srs_next_review)
 
 
 def is_hard(word: Word) -> bool:
@@ -205,6 +203,15 @@ def make_floors(boss: str) -> list[list[str]]:
 _preparations: dict[str, asyncio.Task] = {}
 
 
+def exclusive(method: Callable[..., Any]) -> Callable[..., Any]:
+    """From loading to saving nobody else changes the file. Such methods must not call each other or wait for LLM"""
+    @functools.wraps(method)
+    async def wrapper(self: 'Dungeon', *args: Any) -> Any:
+        async with get_file_lock(self.path):
+            return await method(self, *args)
+    return wrapper
+
+
 class Dungeon:
     def __init__(self, user_id: int):
         self.manager = GreekLearningManager(user_id)
@@ -214,7 +221,6 @@ class Dungeon:
         self.data: dict[str, Any] = {}
         self.words: dict[str, Word] = {}
 
-    # There must be no real waiting between loading and saving, otherwise requests of a user overwrite each other
     async def _load(self) -> None:
         self.data = {'xp': 0, 'runs': 0, 'wins': 0, 'trophies': {}, 'run': None}
         try:
@@ -237,6 +243,7 @@ class Dungeon:
 
     # ---------- Runs ----------
 
+    @exclusive
     async def get_state(self) -> dict[str, Any]:
         await self._load()
         run = self.data['run']
@@ -252,6 +259,7 @@ class Dungeon:
     def _is_turn_broken(self, run: dict[str, Any]) -> bool:
         return run['turn']['word_id'] not in self.words
 
+    @exclusive
     async def start(self) -> dict[str, Any]:
         await self._load()
         if len(self.words) < MIN_WORDS:
@@ -284,28 +292,32 @@ class Dungeon:
         self._prepare(run)
         return self._view()
 
+    @exclusive
     async def give_up(self) -> dict[str, Any]:
         await self._load()
         self.data['run'] = None
         self._save()
         return self._view()
 
-    async def enter(self, floor: int, room_index: int) -> dict[str, Any]:
+    async def _load_room(self, floor: int, room_index: int) -> tuple[dict[str, Any], str]:
         await self._load()
         run = self._get_run('map')
         rooms = run['floors'][len(run['path'])]
         if floor != len(run['path']) or room_index not in range(len(rooms)):
             raise DungeonError('This room is closed')
+        return run, rooms[room_index]
 
-        room = rooms[room_index]
+    async def enter(self, floor: int, room_index: int) -> dict[str, Any]:
+        # Without the lock: the tasks which are waited for are saved to the same file
+        run, room = await self._load_room(floor, room_index)
         special = 'forms' if room in BOSSES else 'phrases' if room == 'sphinx' else None
         if special and special not in run['special']:
             await self._wait_for_preparation(run)
-            await self._load()
-            run = self._get_run('map')
-            if floor != len(run['path']):
-                raise DungeonError('This room is closed')
+        return await self._enter(floor, room_index)
 
+    @exclusive
+    async def _enter(self, floor: int, room_index: int) -> dict[str, Any]:
+        run, room = await self._load_room(floor, room_index)
         run['path'].append(room_index)
         reward = None
         if room in MONSTERS or room in BOSSES:
@@ -324,6 +336,7 @@ class Dungeon:
         self._save()
         return {**self._view(), 'reward': reward}
 
+    @exclusive
     async def buy(self, item: str) -> dict[str, Any]:
         await self._load()
         run = self._get_run('merchant')
@@ -336,12 +349,14 @@ class Dungeon:
         self._save()
         return self._view()
 
+    @exclusive
     async def leave_merchant(self) -> dict[str, Any]:
         await self._load()
         self._get_run('merchant')['phase'] = 'map'
         self._save()
         return self._view()
 
+    @exclusive
     async def use_item(self, item: str) -> dict[str, Any]:
         await self._load()
         run = self._get_run('map', 'fight', 'merchant')
@@ -415,6 +430,7 @@ class Dungeon:
             return ['quick', 'write']
         return ['quick', 'sound', 'write'] if is_sound_available() else ['quick', 'write']
 
+    @exclusive
     async def attack(self, attack: str) -> dict[str, Any]:
         await self._load()
         run = self._get_run('fight')
@@ -476,6 +492,7 @@ class Dungeon:
             (same_type if other.word_type == word.word_type else others).append(text)
         return (same_type + others)[:3]
 
+    @exclusive
     async def mute(self) -> dict[str, Any]:
         """The sound can't be played, so the word has to be written by its translation"""
         await self._load()
@@ -494,6 +511,7 @@ class Dungeon:
             raise DungeonError('This is not possible now')
         return task['answer']
 
+    @exclusive
     async def answer(self, task_id: str, answer: str) -> dict[str, Any]:
         await self._load()
         run = self._get_run('fight')
@@ -640,13 +658,17 @@ class Dungeon:
             # The run has moved on since then
             dungeon = Dungeon(self.manager.user_id)
             dungeon.path = self.path
-            await dungeon._load()
-            current = dungeon.data['run']
-            if current and current['id'] == run['id'] and name not in current['special']:
-                current['special'][name] = tasks
-                dungeon._save()
+            await dungeon._add_special(run['id'], name, tasks)
 
         await asyncio.gather(*(make(name, job) for name, job in jobs.items()))
+
+    @exclusive
+    async def _add_special(self, run_id: str, name: str, tasks: list[dict[str, Any]]) -> None:
+        await self._load()
+        run = self.data['run']
+        if run and run['id'] == run_id and name not in run['special']:
+            run['special'][name] = tasks
+            self._save()
 
     async def _make_forms(self, boss: str, words: list[Word]) -> list[dict[str, Any]]:
         info = BOSSES[boss]

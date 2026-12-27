@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from lib.agents import AgentTool
 from lib.structs import AIProvider, ToolError, ToolParameter
+from lib.tool_context import ToolContext
 
 if TYPE_CHECKING:
     from lib.llm.conversation import ConversationManager
@@ -57,14 +58,14 @@ def get_tool_parameters(tool: AgentTool, describe_enum: bool = False) -> dict[st
     }
 
 
-def describe_tool(tool: AgentTool, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
-    tool = tool.for_request(conversation, params)
+def describe_tool(tool: AgentTool, conversation: 'ConversationManager', context: ToolContext) -> str:
+    tool = tool.for_request(conversation, context)
     schema = json.dumps(get_tool_parameters(tool), ensure_ascii=False)
     return f'{tool.name}: {tool.description}\nJSON schema of its arguments: {schema}'
 
 
-def get_rare_tools(conversation: 'ConversationManager', params: dict[str, Any]) -> list[AgentTool]:
-    return [x for x in conversation.config.tools or [] if x.summary and x.is_enabled(conversation, params)]
+def get_rare_tools(conversation: 'ConversationManager', context: ToolContext) -> list[AgentTool]:
+    return [x for x in conversation.config.tools or [] if x.summary and x.is_enabled(conversation, context)]
 
 
 class ToolDetailsAgentTool(AgentTool):
@@ -82,19 +83,19 @@ class ToolDetailsAgentTool(AgentTool):
     }
     parallel = True
 
-    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any], context: ToolContext) -> str:
         names = params.get('names')
         if isinstance(names, str):
             names = [names]
         if not isinstance(names, list) or not names:
             raise ToolError('names must be a list of names')
-        tools = {x.name: x for x in get_rare_tools(conversation, params)}
+        tools = {x.name: x for x in get_rare_tools(conversation, context)}
         details = []
         for name in names:
             if name in tools:
-                details.append(describe_tool(tools[name], conversation, params))
+                details.append(describe_tool(tools[name], conversation, context))
                 continue
-            part = next(filter(None, (x.describe_part(str(name), params) for x in tools.values())), None)
+            part = next(filter(None, (x.describe_part(str(name), context) for x in tools.values())), None)
             if not part:
                 raise ToolError(f'there is no {name}, available: {", ".join(tools)}')
             details.append(part)
@@ -108,21 +109,21 @@ class RunToolAgentTool(AgentTool):
     name = 'run_tool'
     description = 'Runs a tool from the list of get_tool_details, get its details first'
 
-    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> str:
+    async def execute(self, conversation: 'ConversationManager', params: dict[str, Any], context: ToolContext) -> str:
         raise ToolError('name of a tool from the list of get_tool_details is required')
 
 
 CATALOG_TOOLS: dict[str, AgentTool] = {x.name: x for x in (ToolDetailsAgentTool(), RunToolAgentTool())}
 
 
-def add_catalog(tools: list[AgentTool], conversation: 'ConversationManager', params: dict[str, Any]) -> list[AgentTool]:
+def add_catalog(tools: list[AgentTool], conversation: 'ConversationManager', context: ToolContext) -> list[AgentTool]:
     """Tools of a request: the rare ones are replaced with their list"""
     rare = [x for x in tools if x.summary]
     if not rare:
         return tools
     details, run = (copy.copy(x) for x in CATALOG_TOOLS.values())
     details.description = '\n'.join([
-        details.description, *(f'- {x.name}: {x.get_summary(conversation, params)}' for x in rare)
+        details.description, *(f'- {x.name}: {x.get_summary(conversation, context)}' for x in rare)
     ])
     run.schema = {
         'name': ToolParameter(name='name', description='Name of the tool', ptype=Literal[tuple(x.name for x in rare)], required=True),
@@ -153,10 +154,10 @@ def unwrap_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, An
 
 
 def check_arguments(
-    tool: AgentTool, arguments: dict[str, Any], conversation: 'ConversationManager', params: dict[str, Any]
+    tool: AgentTool, arguments: dict[str, Any], conversation: 'ConversationManager', context: ToolContext
 ) -> str | None:
     """Providers don't check arguments of run_tool. An error has the details, so the next attempt is right"""
-    schema = get_tool_parameters(tool.for_request(conversation, params))
+    schema = get_tool_parameters(tool.for_request(conversation, context))
     problems = [f'{x} is required' for x in schema['required'] if arguments.get(x) is None]
     problems += [
         f'{key} has to be one of: {", ".join(x["enum"])}' for key, x in schema['properties'].items()
@@ -164,4 +165,4 @@ def check_arguments(
     ]
     if not problems:
         return None
-    return f'ERROR: wrong arguments: {"; ".join(problems)}.\n{describe_tool(tool, conversation, params)}'
+    return f'ERROR: wrong arguments: {"; ".join(problems)}.\n{describe_tool(tool, conversation, context)}'

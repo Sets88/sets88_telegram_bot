@@ -23,6 +23,9 @@ from telebot.types import WebAppInfo
 from logger import logger
 
 
+ACTION_INTERVAL = 4  # seconds, Telegram shows the action for 5
+
+
 def get_app_page(url: str) -> WebAppInfo | None:
     """Value of a button which opens a Mini App. Telegram refuses the whole menu if the address is not https"""
     return WebAppInfo(url=url) if url.startswith('https://') else None
@@ -42,7 +45,8 @@ def throttle(delay: int):
 
             task = run_task(time_arg, func, *args, **kwargs)
 
-            return await task
+            # The task may be shared, so a cancelled caller must not stop it for the others
+            return await asyncio.shield(task)
 
         return wrapper
 
@@ -214,7 +218,7 @@ class TeleBotNav:
         message_to_rewrite: Message | None = None,
         row_width: int = 1,
         parse_mode: Optional[str] = None
-    ) -> None:
+    ) -> Message:
         markup = InlineKeyboardMarkup()
         markup.row_width = row_width
 
@@ -229,14 +233,14 @@ class TeleBotNav:
 
         markup.add(*items)
         if message_to_rewrite:
-            await self.bot.edit_message_text(
+            return await self.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=message_to_rewrite.message_id,
                 text=text,
                 reply_markup=markup
             )
         else:
-            await self.bot.send_message(chat_id, text, reply_markup=markup, parse_mode=parse_mode)
+            return await self.bot.send_message(chat_id, text, reply_markup=markup, parse_mode=parse_mode)
 
     @throttle(1)
     async def send_chat_action(self, chat_id: int, action: str) -> None:
@@ -248,13 +252,20 @@ class TeleBotNav:
         coro: Coroutine[Any, Any, Any],
         action: str = 'typing'
     ) -> Any:
-        task = asyncio.create_task(coro)
+        """The status is only a decoration: its failure or delay doesn't touch the work. A cancellation stops the work too"""
+        status = asyncio.create_task(self._show_action(chat_id, action))
+        try:
+            return await coro
+        finally:
+            status.cancel()
 
-        while not task.done():
-            await self.send_chat_action(chat_id, action)
-            await asyncio.sleep(0.5)
-
-        return await task
+    async def _show_action(self, chat_id: int, action: str) -> None:
+        while True:
+            try:
+                await self.send_chat_action(chat_id, action)
+            except Exception as exc:
+                logger.warning(f'Failed to send chat action: {type(exc).__name__}: {exc}')
+            await asyncio.sleep(ACTION_INTERVAL)
 
     def get_user(self, message: Message) -> User:
         if hasattr(message ,'user'):

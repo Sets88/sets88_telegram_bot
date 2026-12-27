@@ -13,6 +13,7 @@
     "YT_DL_DIR": "/var/data/uploads",
     "YT_DL_URL": "https://somehost.com/uploads",
     "LIVE_CALL_MAX_MINUTES": 15,
+    "MEDIA_DAILY_LIMITS": {"image": 100, "video": 10, "music": 20, "speech": 200},
     "INTERESTS_BASE_URL": "https://interests.example.com",
     "WEBAPP_PORT": 8180,
     "WEBAPP_BASE_URL": "https://somehost.com",

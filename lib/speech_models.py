@@ -3,7 +3,6 @@
 Used by the settings, voice messages, the Greek app, calls and the tools of LLM. Models of Replicate are taken from its own
 list, names of the models of OpenRouter start with `or/`, like the names of its LLM.
 """
-import asyncio
 import base64
 import os
 import re
@@ -14,19 +13,19 @@ from typing import Any
 
 import httpx
 from replicate.exceptions import ModelError, ReplicateError
-from telebot.util import smart_split
 
 import config
-import replicate_module
+from lib import replicate_client
 from lib.audio import convert_to_mp3
-from lib.permissions import get_allowed_replicate_models
-from lib.structs import ToolError
+from lib.media_models import REPLICATE_MODELS, InputError, build_full_params, get_allowed_replicate_models, get_input_field
+from lib.media_models import accepts_audio as accepts_audio_on_replicate
+from lib.threads import MEDIA_THREADS, run_stoppable
 from logger import logger
-from telebot_nav import TeleBotNav
 
 
 OPENROUTER_URL = 'https://openrouter.ai/api/v1'
 OPENROUTER_TIMEOUT = 300
+RUN_TIMEOUT = 600
 REFUSED_LANGUAGE_LIFETIME = 3600  # seconds, then the language is tried again
 AUDIO_FORMATS = {'mp4': 'm4a', 'oga': 'ogg'}
 
@@ -110,7 +109,7 @@ OPENROUTER_MODELS: dict[str, dict[str, Any]] = {
 SPEECH_MODELS: dict[str, dict[str, Any]] = {
     **{
         name: {**model, 'provider': 'replicate', 'model_id': model['replicate_id']}
-        for name, model in replicate_module.REPLICATE_MODELS.items() if model.get('is_speech') or model.get('is_transcription')
+        for name, model in REPLICATE_MODELS.items() if model.get('is_speech') or model.get('is_transcription')
     },
     **OPENROUTER_MODELS
 }
@@ -180,7 +179,7 @@ def get_voices(model_name: str) -> dict[str, str]:
 
 
 def accepts_audio(user_id: int) -> bool:
-    return bool(get_transcription_models(user_id)) or replicate_module.accepts_audio(user_id)
+    return bool(get_transcription_models(user_id)) or accepts_audio_on_replicate(user_id)
 
 
 def make_study_speech_input(model_name: str, text: str, language: str, code: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -190,8 +189,12 @@ def make_study_speech_input(model_name: str, text: str, language: str, code: str
     if 'language_param' in model:
         name, kind = model['language_param']
         hint[name] = code if kind == 'code' else language
-    data = {replicate_module.get_input_field(model): text, **model['study_params']}
-    return replicate_module.build_full_params(model, data), hint
+    data = {get_input_field(model): text, **model['study_params']}
+    return build_full_params(model, data), hint
+
+
+class SpeechServiceError(Exception):
+    """OpenRouter has refused the request, nothing is paid"""
 
 
 def _ask_openrouter(path: str, data: dict[str, Any]) -> httpx.Response:
@@ -200,7 +203,7 @@ def _ask_openrouter(path: str, data: dict[str, Any]) -> httpx.Response:
         headers={'Authorization': f'Bearer {config.OPENROUTER_API_KEY}'}
     )
     if response.status_code != 200:
-        raise RuntimeError(f'OpenRouter {response.status_code}: {response.text[:300]}')
+        raise SpeechServiceError(f'OpenRouter {response.status_code}: {response.text[:300]}')
     return response
 
 
@@ -216,7 +219,7 @@ def _execute_openrouter(model: dict[str, Any], input_data: dict[str, Any]) -> Sp
 
     file = data.pop('audio_file')
     if not isinstance(file, BytesIO):
-        raise ToolError('this model does not accept links, ask the user to send the file or use a model without or/')
+        raise InputError('this model does not accept links, ask the user to send the file or use a model without or/')
     extension = os.path.splitext(getattr(file, 'name', ''))[1].lstrip('.').lower() or 'mp3'
     audio = {'data': base64.b64encode(file.getvalue()).decode(), 'format': AUDIO_FORMATS.get(extension, extension)}
     answer = _ask_openrouter('audio/transcriptions', {'model': model['model_id'], 'input_audio': audio, **data}).json()
@@ -227,7 +230,7 @@ def execute(model_name: str, input_data: dict[str, Any], stop: threading.Event |
     """Blocks. Speech is a link, a file of Replicate or SpeechFile, a recognized text may come in parts. `stop` is only for Replicate"""
     model = SPEECH_MODELS[model_name]
     if model['provider'] == 'replicate':
-        return replicate_module.replicate_execute(model['model_id'], input_data, stop)
+        return replicate_client.replicate_execute(model['model_id'], input_data, stop)
     return _execute_openrouter(model, input_data)
 
 
@@ -235,16 +238,20 @@ def transcribe_blocking(
     model_name: str, audio: BytesIO, language: str | None = None, stop: threading.Event | None = None
 ) -> str:
     model = SPEECH_MODELS[model_name]
-    input_data = {replicate_module.get_input_field(model): audio}
+    input_data = {get_input_field(model): audio}
     if language:
         input_data[model.get('language_field', 'language')] = language
-    input_data = replicate_module.build_full_params(model, input_data)
+    input_data = build_full_params(model, input_data)
     # The output is read here too, it may come in parts
     return ''.join(execute(model_name, input_data, stop) or []).strip()
 
 
 async def transcribe(model_name: str, audio: BytesIO, language: str | None = None) -> str:
-    return await asyncio.to_thread(transcribe_blocking, model_name, audio, language)
+    return await run_stoppable(MEDIA_THREADS, RUN_TIMEOUT, transcribe_blocking, model_name, audio, language)
+
+
+async def execute_in_thread(model_name: str, input_data: dict[str, Any]) -> Any:
+    return await run_stoppable(MEDIA_THREADS, RUN_TIMEOUT, execute, model_name, input_data)
 
 
 def _may_be_refusal(exc: Exception) -> bool:
@@ -264,42 +271,22 @@ def make_call_speech(
 ) -> bytes:
     """Only for Replicate. Blocks, returns a file in the format of the model"""
     model = SPEECH_MODELS[model_name]
-    data = {replicate_module.get_input_field(model): text, **model.get('call_params', {})}
+    data = {get_input_field(model): text, **model.get('call_params', {})}
     if 'voice' in model['available_params']:
         data['voice'] = voice
     # ElevenLabs thinks that the text is English without it, the others find out the language by themselves
     key = (model_name, language.split('-')[0]) if language and 'language_code' in model['available_params'] else None
     hint = {'language_code': key[1]} if key and _refused_languages.get(key, 0) < time.monotonic() else {}
     try:
-        result = execute(model_name, replicate_module.build_full_params(model, {**data, **hint}), stop)
+        result = execute(model_name, build_full_params(model, {**data, **hint}), stop)
     except Exception as exc:
         if not hint or not _may_be_refusal(exc) or stop and stop.is_set():
             raise
         logger.warning(f'{model_name} has refused a phrase with the language {key[1]}: {exc}')
-        result = execute(model_name, replicate_module.build_full_params(model, data), stop)
+        result = execute(model_name, build_full_params(model, data), stop)
         # Only now it is clear that the language was the reason. After a random failure the next phrase is sent with it again
         if _is_refusal(exc):
             _refused_languages[key] = time.monotonic() + REFUSED_LANGUAGE_LIFETIME
     if isinstance(result, str):
         return httpx.get(result, timeout=60, follow_redirects=True).raise_for_status().content
     return result.read()
-
-
-async def execute_and_send(botnav: TeleBotNav, user_id: int, model_name: str, input_data: dict[str, Any]) -> Any:
-    """For tools of LLM, the same as the function of Replicate"""
-    model = SPEECH_MODELS[model_name]
-    if model['provider'] == 'replicate':
-        return await replicate_module.replicate_execute_and_send(botnav, user_id, model_name, input_data)
-
-    full_input = replicate_module.build_full_params(model, input_data)
-    replicate_module.check_input(model, full_input)
-    result = await botnav.await_coro_sending_action(
-        user_id, asyncio.to_thread(execute, model_name, full_input), replicate_module.get_await_action_type(model)
-    )
-    if model.get('is_speech'):
-        await replicate_module.send_result(botnav, user_id, 'audio', result)
-        return result
-    text = ''.join(result).strip()
-    for part in smart_split(text or 'The model returned no text'):
-        await botnav.bot.send_message(user_id, part)
-    return text

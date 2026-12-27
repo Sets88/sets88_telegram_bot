@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 
 from logger import logger
+from lib.greek_learning import get_file_lock
 from lib.languages import LANGUAGES
 from lib.llm import claude_instance
 from lib.storage import write_json
@@ -477,7 +478,6 @@ class QuizManager:
 
     def __init__(self, user_id: int):
         self.user_id = user_id
-        self._lock = asyncio.Lock()  # For concurrent file write protection
 
     # ========== File Path Helpers ==========
 
@@ -548,35 +548,39 @@ class QuizManager:
             logger.error(f"Error loading quiz {quiz_id} for user {self.user_id}: {exc}")
             return None
 
-    async def save_quiz(self, quiz: Quiz) -> None:
-        """Save a quiz to disk"""
+    def _get_lock(self, quiz_id: str) -> asyncio.Lock:
+        """Held from loading of a quiz to saving it, the generation goes on while the user does something with it"""
+        return get_file_lock(self._get_quiz_path(quiz_id) or '')
+
+    async def _save_quiz(self, quiz: Quiz) -> None:
+        """Save a quiz to disk, its lock has to be held"""
         path = self._get_quiz_path(quiz.id)
         if not path:
             return
 
-        async with self._lock:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-            try:
-                write_json(path, quiz.to_dict(), ensure_ascii=False, indent=2)
-            except Exception as exc:
-                logger.error(f"Error saving quiz {quiz.id} for user {self.user_id}: {exc}")
+        try:
+            write_json(path, quiz.to_dict(), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logger.error(f"Error saving quiz {quiz.id} for user {self.user_id}: {exc}")
 
     async def delete_quiz(self, quiz_id: str) -> bool:
         """Delete a quiz file. Returns True if it existed."""
         path = self._get_quiz_path(quiz_id)
 
-        if not path or not os.path.exists(path):
-            return False
+        async with self._get_lock(quiz_id):
+            if not path or not os.path.exists(path):
+                return False
 
-        try:
-            os.remove(path)
-            _META_CACHE.pop(path, None)
-            logger.info(f"Deleted quiz {quiz_id} for user {self.user_id}")
-            return True
-        except OSError as exc:
-            logger.error(f"Error deleting quiz {quiz_id} for user {self.user_id}: {exc}")
-            return False
+            try:
+                os.remove(path)
+                _META_CACHE.pop(path, None)
+                logger.info(f"Deleted quiz {quiz_id} for user {self.user_id}")
+                return True
+            except OSError as exc:
+                logger.error(f"Error deleting quiz {quiz_id} for user {self.user_id}: {exc}")
+                return False
 
     # ========== Quiz Creation & Generation ==========
 
@@ -612,7 +616,8 @@ class QuizManager:
             source_language=source_script,
             target_language=target_language
         )
-        await self.save_quiz(quiz)
+        async with self._get_lock(quiz.id):
+            await self._save_quiz(quiz)
 
         logger.info(
             f"Created quiz {quiz.id} ({quiz.title!r}) for user {self.user_id}: "
@@ -645,23 +650,24 @@ class QuizManager:
             for future in asyncio.as_completed(tasks):
                 questions = await future
 
-                quiz = await self.load_quiz(quiz_id)
-                if quiz is None:
-                    logger.info(f"Quiz {quiz_id} disappeared during generation, aborting")
-                    aborted = True
-                    break
+                async with self._get_lock(quiz_id):
+                    quiz = await self.load_quiz(quiz_id)
+                    if quiz is None:
+                        logger.info(f"Quiz {quiz_id} disappeared during generation, aborting")
+                        aborted = True
+                        break
 
-                # Dense generation makes near-duplicates likely across chunks
-                seen = {normalize_question(q.question) for q in quiz.questions}
-                for question in questions:
-                    key = normalize_question(question.question)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    quiz.questions.append(question)
+                    # Dense generation makes near-duplicates likely across chunks
+                    seen = {normalize_question(q.question) for q in quiz.questions}
+                    for question in questions:
+                        key = normalize_question(question.question)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        quiz.questions.append(question)
 
-                quiz.chunks_done += 1
-                await self.save_quiz(quiz)
+                    quiz.chunks_done += 1
+                    await self._save_quiz(quiz)
 
             if aborted:
                 for task in tasks:
@@ -669,26 +675,28 @@ class QuizManager:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 return
 
-            quiz = await self.load_quiz(quiz_id)
-            if quiz is None:
-                return
+            async with self._get_lock(quiz_id):
+                quiz = await self.load_quiz(quiz_id)
+                if quiz is None:
+                    return
 
-            if quiz.questions:
-                quiz.status = 'ready'
-            else:
-                quiz.status = 'failed'
-                quiz.error = 'Couldn’t create questions from this material'
+                if quiz.questions:
+                    quiz.status = 'ready'
+                else:
+                    quiz.status = 'failed'
+                    quiz.error = 'Couldn’t create questions from this material'
 
-            await self.save_quiz(quiz)
+                await self._save_quiz(quiz)
             logger.info(f"Quiz {quiz_id} finished with status {quiz.status}, {len(quiz.questions)} questions")
 
         except Exception as exc:
             logger.exception(f"Error generating quiz {quiz_id} for user {self.user_id}: {exc}")
-            quiz = await self.load_quiz(quiz_id)
-            if quiz is not None:
-                quiz.status = 'failed'
-                quiz.error = str(exc)
-                await self.save_quiz(quiz)
+            async with self._get_lock(quiz_id):
+                quiz = await self.load_quiz(quiz_id)
+                if quiz is not None:
+                    quiz.status = 'failed'
+                    quiz.error = str(exc)
+                    await self._save_quiz(quiz)
 
     async def _generate_chunk(
         self,
@@ -885,15 +893,16 @@ Respond ONLY with the JSON object, no additional text."""
 
     async def record_result(self, quiz_id: str, correct: int, total: int) -> Optional[Dict[str, Any]]:
         """Record the result of a finished session. Returns updated metadata."""
-        quiz = await self.load_quiz(quiz_id)
-        if quiz is None:
-            return None
+        async with self._get_lock(quiz_id):
+            quiz = await self.load_quiz(quiz_id)
+            if quiz is None:
+                return None
 
-        quiz.attempts += 1
-        quiz.last_score = correct
-        quiz.last_total = total
-        if quiz.best_score is None or correct > quiz.best_score:
-            quiz.best_score = correct
+            quiz.attempts += 1
+            quiz.last_score = correct
+            quiz.last_total = total
+            if quiz.best_score is None or correct > quiz.best_score:
+                quiz.best_score = correct
 
-        await self.save_quiz(quiz)
-        return quiz.meta_dict()
+            await self._save_quiz(quiz)
+            return quiz.meta_dict()

@@ -11,20 +11,21 @@ import json
 import time
 from collections import Counter
 from datetime import datetime
-from typing import Any
+from typing import Any, Coroutine
 
 import aiohttp
-from aiohttp import web
 
 import config
 from lib.agents import AgentTool, MemoryAgentTool, get_media_capability, get_media_models
-from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType
-from lib.live_call_chat import CallChat
+from lib.call_session import (
+    SLOW_TASK, TOO_MANY_TASKS, WAITS_FOR_BUTTON, CallEnd, CallSession, SendToChatTool, TooManyTasks
+)
+from lib.llm import ConversationManager, MessageRole
+from lib.llm_models import AVAILABLE_LLM_MODELS
 from lib.permissions import is_permitted
 from lib.speech_models import can_talk
-from lib.structs import ToolError, ToolParameter
-from lib.user_helpers import get_user_display_name
-from lib.user_settings import get_settings
+from lib.structs import ToolError
+from lib.tool_context import ToolContext
 from lib.utils import has_secrets, mask_secrets
 from logger import logger
 
@@ -33,20 +34,13 @@ LIVE_URL = 'wss://openrouter.ai/api/alpha/realtime'
 
 CONNECT_TIMEOUT = 20
 CLOSE_TIMEOUT = 5
-# The page sends audio or pings all the time, even when the microphone is muted. Without them it is suspended or lost,
-# but the call is still paid
-# Timers of a minimized page may fire once a minute
-SILENCE_TIMEOUT = 75
-MAX_PAGE_MESSAGE = 64 * 1024
 
-MAX_TASKS = 3
-SLOW_TASK = 20  # seconds, then the model stops waiting and gets the result later
 TASK_TIMEOUT = 3600  # tools have their own timeouts
 MAX_TASK_TRANSCRIPT = 8000
 UPDATE_LENGTH = 900  # GPT-Live accepts up to 500 tokens at once
 MAX_UPDATES = 3
-MAX_HISTORY = 20_000  # characters
-HISTORY_LIFETIME = 3600
+ANSWER_GAP = 1.5  # seconds, the sound of GPT-Live comes without such pauses inside of one answer
+SKIP_LIMIT = 30  # seconds, GPT-Live doesn't tell where an answer ends, so silence must not last forever
 
 CALL_PROMPT = """This is a voice call, these rules are more important than any other ones about the form of the answer.
 Speak the language of the user and switch it when they do. Answer briefly and naturally, as people talk: \
@@ -87,18 +81,6 @@ without the call nothing happens and the user is deceived. When its answer comes
 SLOW_ANSWER = 'It takes a while. Tell the user that it is in progress and go on talking, the result will come later.'
 FAILED_ANSWER = 'It was not possible to do it, tell the user about it.'
 
-CONNECT_ERRORS = {
-    402: 'Not enough money on the OpenRouter balance',
-    403: 'OpenRouter does not allow this model for the account of the bot, choose another one',
-    429: 'Too many calls, try again in a minute',
-}
-
-PHOTO_PREFIX = 'data:image/jpeg;base64,'
-
-active_calls: dict[int, 'LiveCall'] = {}
-# Tasks outlive the calls, a video may be ready when the user has already hung up
-running_tasks: set[asyncio.Task] = set()
-
 
 def is_call_available(user_id: int) -> bool:
     """Live models work only through OpenRouter, the model of the chat can talk through Replicate too"""
@@ -118,100 +100,18 @@ def split_update(text: str) -> list[str]:
     return parts
 
 
-class SendToChatTool(AgentTool):
-    type = 'function'
-    providers = list(AIProvider)
-    name = 'send_to_chat'
-    description = 'Sends a text message to the Telegram chat with the user, Markdown is supported'
-    schema = {'text': ToolParameter(name='text', description='Text of the message', ptype=str, required=True)}
-
-    def __init__(self, chat: CallChat) -> None:
-        self.chat = chat
-
-    async def execute(self, conversation: ConversationManager, params: dict[str, Any]) -> str:
-        text = str(params.get('text') or '').strip()
-        if not text:
-            raise ToolError('text is required')
-        self.chat.send_text(text)
-        return 'sent'
-
-
-class CallEnd(Exception):
-    """The text is shown to the user, an empty one means that the user has ended the call"""
-
-
-class LiveCall:
-    """Common part of the calls, the protocols of the models are in the subclasses"""
-    model: str
-    title: str
-    accepts_photos = False
-    sends_ahead = False  # sound comes faster than it is played
-    pause_chunks: int | None = None  # how long the page listens after the last sound, None is the default
-    voices: dict[str, str]  # name -> description, the first one is the default
-
-    def __init__(
-        self, botnav: Any, user_id: int, page: web.WebSocketResponse, language: str | None = None, voice: str = ''
-    ) -> None:
-        from llm_module import get_enabled_features, get_user_conversation  # local import, it depends on the whole bot
-
-        self.botnav = botnav
-        self.user_id = user_id
-        self.page = page
-        self.conversation: ConversationManager = get_user_conversation(botnav, user_id)
-        self.chat = CallChat(botnav.bot, user_id, get_settings(user_id))
-        self.tool_params = {
-            'botnav': botnav, 'user_id': user_id, 'features': get_enabled_features(user_id, is_private=True)
-        }
-        self.language = language
-        # An unknown voice breaks the session
-        self.voice = voice if voice in self.voices else next(iter(self.voices))
+class LiveCall(CallSession):
+    """A model which talks by itself through a WebSocket, its helper is the usual LLM"""
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self.upstream: aiohttp.ClientWebSocketResponse | None = None
-        self.transcript: list[list[str]] = []  # [speaker, text]
-        self.is_phrase_over = True
-        self.quiet = asyncio.Event()  # the model says nothing
-        self.quiet.set()
-        self.tasks: set[asyncio.Task] = set()
-        self.started = False
-        self.ended = False
         self.unhandled: Counter[str] = Counter()  # types of events, for the log
-        self.replaced = asyncio.Event()
+        self.is_skipping = False  # the rest of an interrupted answer is still coming
 
-    @classmethod
-    def get_voices(cls, user_id: int | None) -> dict[str, str]:
-        return cls.voices
-
-    async def run(self) -> None:
-        previous = active_calls.get(self.user_id)
-        if previous:
-            previous.replaced.set()
-        active_calls[self.user_id] = self
-
-        reason = ''
-        try:
-            reason = await self._connect()
-        except aiohttp.WSServerHandshakeError as exc:
-            logger.error(f'Live call with {self.model} is refused: {exc.status}')
-            reason = CONNECT_ERRORS.get(exc.status, 'The voice model is not available, try again later')
-        except (aiohttp.ClientError, TimeoutError) as exc:
-            logger.error(f'Live call has failed: {type(exc).__name__}')
-            reason = 'Could not connect to the voice model, try again later'
-        finally:
-            if active_calls.get(self.user_id) is self:
-                del active_calls[self.user_id]
-            self.ended = True
-            logger.info(
-                f'Live call of {self.user_id} with {self.model} has ended: {reason or "the user has hung up"}, '
-                f'events without handling: {dict(self.unhandled)}'
-            )
-            await self._notify('ended', reason=reason)
-            if self.started:
-                self.chat.send_text(f'📞 {reason or "The call is over"}')
-                await self._save_transcript()
-            if not self.tasks:
-                await self.chat.close()
+    def _get_log_details(self) -> str:
+        return f', events without handling: {dict(self.unhandled)}'
 
     async def _connect(self) -> str:
-        """The whole call, returns why it has ended"""
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
             async with asyncio.timeout(CONNECT_TIMEOUT):
                 self.upstream = await session.ws_connect(
@@ -223,58 +123,10 @@ class LiveCall:
             finally:
                 await asyncio.shield(self._hang_up())
 
-    async def _save_transcript(self) -> None:
-        """The chat goes on from the place where the call has ended"""
-        from llm_module import save_conversation_to_file
-
-        phrases: list[tuple[str, str]] = []
-        for speaker, text in self.transcript:
-            if phrases and phrases[-1][0] == speaker:
-                phrases[-1] = (speaker, f'{phrases[-1][1]}\n{text.strip()}')
-            elif text.strip():
-                phrases.append((speaker, text.strip()))
-        if not phrases:
-            return
-        if phrases[-1][0] == 'user':
-            phrases.append(('assistant', '(the call has ended)'))
-        async with self.conversation.lock:
-            for speaker, text in phrases:
-                self.conversation.add_message(MessageRole(speaker), text)
-            try:
-                save_conversation_to_file(f'{self.user_id}_{get_user_display_name(self.user_id)}', self.conversation)
-            except Exception as exc:
-                logger.exception(exc)
-
-    async def _talk(self) -> str:
-        """Returns why the call has ended"""
-        await self._start()
-        jobs = [asyncio.create_task(x) for x in (
-            self._listen_to_page(), self._listen_to_model(), self._wait_for_limit(), self._wait_for_replacement()
-        )]
-        try:
-            done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
-            exc = done.pop().exception()
-            if isinstance(exc, CallEnd):
-                return str(exc)
-            logger.error(f'Live call is broken: {exc!r}')
-            return 'The connection is lost'
-        finally:
-            for job in jobs:
-                job.cancel()
-            await asyncio.gather(*jobs, return_exceptions=True)
-
-    async def _start(self) -> None:
-        raise NotImplementedError
+    def _get_jobs(self) -> list[Coroutine[Any, Any, None]]:
+        return [self._listen_to_model()]
 
     async def _send_audio(self, audio: str) -> None:
-        raise NotImplementedError
-
-    async def _send_photo(self, photo: str, image_id: str) -> None:
-        """The model doesn't answer to it until the user says something"""
-        raise NotImplementedError
-
-    async def _send_text(self, text: str) -> None:
-        """The model answers to it at once"""
         raise NotImplementedError
 
     async def _handle_event(self, event_type: str, event: dict[str, Any]) -> None:
@@ -301,35 +153,16 @@ class LiveCall:
             prompt += f'\n\nLast messages of the chat before the call:\n<history>\n{history}\n</history>'
         return prompt
 
-    def _get_history(self) -> str:
-        if self.conversation.config.one_off or self.conversation.is_old_conversation(HISTORY_LIFETIME):
-            return ''
-        lines: list[str] = []
-        for message in self.conversation.messages:
-            if message.content_type == MessageType.TEXT:
-                text = message.content
-            elif message.content_type == MessageType.IMAGE:
-                # The helper can still edit it by the id
-                text = f'[photo, image_id: {message.image_id}, you can not see it now]'
-            elif message.content_type == MessageType.DOCUMENT:
-                text = f'[PDF "{message.file_name}", you can not read it now]'
-            else:
-                continue
-            lines.append(f'{message.role.value}: {text}')
-        return '\n'.join(lines)[-MAX_HISTORY:]
-
     def _get_tools(self) -> list[AgentTool]:
         """Tools of the chat which the helper can use"""
         helper = self._make_helper()
         provider = helper.config.model.provider
         return [
             x for x in helper.config.tools or []
-            if provider in x.providers and x.is_enabled(helper, self.tool_params)
+            if provider in x.providers and x.is_enabled(helper, self.context)
         ]
 
     def _make_helper(self) -> ConversationManager:
-        from llm_module import AVAILABLE_LLM_MODELS
-
         # Shares memory, images and chosen media models with the chat. The model is the default one: the user is waiting
         helper = self.conversation.invoke_subagent()
         helper.set_model(AVAILABLE_LLM_MODELS[config.DEFAULT_LLM_MODEL])
@@ -337,51 +170,23 @@ class LiveCall:
         helper.set_config_param('tools', [*(helper.config.tools or []), SendToChatTool(self.chat)])
         return helper
 
-    def _get_greeting(self) -> str:
-        language = f'in the language with the code "{self.language}"' if self.language else 'in English'
-        return f'Greet the user now {language} with a couple of words, then pause and listen.'
-
     async def _send(self, event_type: str, **data: Any) -> None:
         await self.upstream.send_str(json.dumps({'type': event_type, **data}))
-
-    async def _notify(self, event_type: str, **data: Any) -> None:
-        if not self.page.closed:
-            try:
-                await self.page.send_json({'type': event_type, **data})
-            except (ConnectionError, RuntimeError):
-                pass  # the page is closed, _listen_to_page notices it
-
-    async def _wait_for_limit(self) -> None:
-        await asyncio.sleep(config.LIVE_CALL_MAX_MINUTES * 60)
-        raise CallEnd('The time limit of the call is reached')
-
-    async def _wait_for_replacement(self) -> None:
-        await self.replaced.wait()
-        raise CallEnd('The call is continued in another window')
-
-    async def _listen_to_page(self) -> None:
-        while True:
-            try:
-                message = await self.page.receive(timeout=SILENCE_TIMEOUT)
-            except TimeoutError:
-                raise CallEnd('The call was suspended') from None
-            if message.type == aiohttp.WSMsgType.BINARY:
-                # Audio before the start is an error
-                if self.started and message.data and len(message.data) % 2 == 0:
-                    await self._on_sound(message.data)
-            elif message.type != aiohttp.WSMsgType.TEXT:
-                raise CallEnd('')
-            elif self.started and message.data != '{}':  # it is a ping
-                try:
-                    await self._on_page_command(str(json.loads(message.data)['type']))
-                except (KeyError, TypeError, ValueError):
-                    logger.warning('Live call has got a wrong message from the page')
 
     async def _on_sound(self, sound: bytes) -> None:
         await self._send_audio(base64.b64encode(sound).decode())
 
-    async def _on_page_command(self, command: str) -> None:
-        pass
+    async def _play(self, sound: str) -> None:
+        if not self.is_skipping:
+            await self.page.send_bytes(base64.b64decode(sound))
+
+    async def _interrupt(self) -> None:
+        """The model stops by itself only when it hears the user"""
+        self.is_skipping = True
+
+    async def _on_answer(self) -> None:
+        self.is_skipping = False
+        await self._notify('answer')
 
     async def _listen_to_model(self) -> None:
         async for message in self.upstream:
@@ -396,92 +201,51 @@ class LiveCall:
         logger.error(f'Live call is closed by the provider: {self.upstream.close_code}')
         raise CallEnd('The voice model has ended the call')
 
-    async def _on_started(self) -> None:
-        self.started = True
-        logger.info(f'Live call of {self.user_id} with {self.model} has started')
-        await self._notify('started', limit=config.LIVE_CALL_MAX_MINUTES * 60, ahead=self.sends_ahead, pause=self.pause_chunks)
-
-    async def add_photo(self, photo: str) -> bool:
-        """`photo` is a data URL"""
-        if not self.started or self.ended or not self.accepts_photos:
-            return False
-        # Tools of the helper take images by id
-        image_id = self.conversation.cache_data(base64.b64decode(photo[len(PHOTO_PREFIX):]))
-        await self._send_photo(photo, image_id)
-        self._add_transcript('user', f'[sent a photo, image_id: {image_id}]')
-        self.is_phrase_over = True
-        return True
-
-    async def add_text(self, text: str) -> bool:
-        """Text written in the chat"""
-        if not self.started or self.ended:
-            return False
-        self.is_phrase_over = True
-        self._add_transcript('user', text)
-        self.is_phrase_over = True
-        await self._send_text(text)
-        return True
-
-    def _on_transcript(self, speaker: str, text: str) -> None:
-        self._add_transcript(speaker, text)
-        self.chat.add_speech(speaker, text)
-
-    def _on_phrase_end(self) -> None:
-        self.is_phrase_over = True
-        self.chat.end_phrase()
-
-    def _add_transcript(self, speaker: str, text: str) -> None:
-        if not self.is_phrase_over and self.transcript and self.transcript[-1][0] == speaker:
-            self.transcript[-1][1] += text
-        else:
-            self.transcript.append([speaker, text])
-        self.is_phrase_over = False
-
     def _start_task(self, task_id: str, request: str = '') -> None:
-        task = asyncio.create_task(self._run_task(task_id, request))
-        for tasks in (self.tasks, running_tasks):
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+        self.deliver(self._run_task(task_id, request))
 
     async def _run_task(self, task_id: str, request: str) -> None:
+        context = self.context.for_answer()
         try:
-            if len(self.tasks) > MAX_TASKS:
-                await self._send_result(task_id, 'Too many tasks at once, ask the user to wait for the previous ones.')
-                return
-            await self._notify('working', active=True)
-            job = asyncio.create_task(self._do_task(request))
-            done, _ = await asyncio.wait([job], timeout=SLOW_TASK)
-            if not done and not self.ended:
-                await self._send_result(task_id, SLOW_ANSWER)
-            answer = await job
-            await self._notify('working', active=len(self.tasks) > 1)
+            job = self.start_job(self._do_task(request, context))
+        except TooManyTasks:
+            await self._send_result(task_id, TOO_MANY_TASKS)
+            return
+        await self._notify('working', active=True)
+        is_soon = await self.is_done_soon(job)
+        if not is_soon and not self.ended:
+            try:
+                await self._send_result(task_id, WAITS_FOR_BUTTON if context.budget.questions else SLOW_ANSWER)
+            except (ConnectionError, aiohttp.ClientError):
+                pass  # the call is ending, the result goes to the chat
+        answer = await job
+        await self._notify('working', active=bool(self.jobs))
 
-            if self.ended:
-                self.chat.send_text(answer)
-            elif done:
+        if not self.ended and not is_soon:
+            try:
+                await asyncio.wait_for(self.quiet.wait(), SLOW_TASK)
+            except TimeoutError:
+                pass
+        if self.ended:
+            self.chat.send_text(answer)
+            return
+        try:
+            if is_soon:
                 await self._send_result(task_id, answer)
             else:
-                try:
-                    await asyncio.wait_for(self.quiet.wait(), SLOW_TASK)
-                except TimeoutError:
-                    pass
                 await self._send_text(
                     '[Message of the application, not of the user] The helper has finished the task '
                     f'"{request[:300]}": {answer}\nTell the user about it.'
                 )
         except (ConnectionError, aiohttp.ClientError):
             logger.warning('The result of a task has not got into the live call')
-        except Exception as exc:
-            logger.exception(exc)
-        finally:
-            if self.ended and len(self.tasks) <= 1:
-                await self.chat.close()
+            self.chat.send_text(answer)
 
-    async def _do_task(self, request: str) -> str:
+    async def _do_task(self, request: str, context: ToolContext) -> str:
         logger.info(f'Task of a live call: {mask_secrets(request)[:500] or "from the transcript"}')
         try:
             async with asyncio.timeout(TASK_TIMEOUT):
-                answer = (await self._ask_llm(request)).strip()
+                answer = (await self._ask_llm(request, context)).strip()
             if not answer:
                 logger.error('The helper of a live call has given no answer')
             else:
@@ -491,7 +255,7 @@ class LiveCall:
             logger.exception(exc)
             return FAILED_ANSWER
 
-    async def _ask_llm(self, request: str) -> str:
+    async def _ask_llm(self, request: str, context: ToolContext) -> str:
         transcript = '\n'.join(f'{speaker}: {text.strip()}' for speaker, text in self.transcript)
         question = f'<transcript>\n{transcript[-MAX_TASK_TRANSCRIPT:]}\n</transcript>'
         history = self._get_history()
@@ -504,7 +268,7 @@ class LiveCall:
         helper.add_message(MessageRole.USER, question)
         # Text before a tool call is not an answer, None separates it
         answer = ''
-        async for chunk in helper.make_request(self.tool_params):
+        async for chunk in helper.make_request(context):
             answer = '' if chunk is None else answer + chunk
         return answer
 
@@ -562,7 +326,7 @@ class RealtimeCall(LiveCall):
 
     async def _remember(self, call_id: str, arguments: str) -> None:
         try:
-            result = await MemoryAgentTool().execute(self.conversation, json.loads(arguments))
+            result = await MemoryAgentTool().execute(self.conversation, json.loads(arguments), self.context)
             result += ' as a fact in the memory. If the user wanted a reminder, a task or a note, it is not created yet: call ask_helper'
             logger.info(f'Live call has saved to the memory: {mask_secrets(arguments)[:500]}')
         except (ToolError, TypeError, ValueError) as exc:
@@ -590,7 +354,7 @@ class RealtimeCall(LiveCall):
 
     async def _handle_event(self, event_type: str, event: dict[str, Any]) -> None:
         if event_type == 'response.output_audio.delta':
-            await self.page.send_bytes(base64.b64decode(event['delta']))
+            await self._play(event['delta'])
         elif event_type == 'response.output_audio_transcript.delta':
             self._on_transcript('assistant', event['delta'])
         elif event_type == 'conversation.item.input_audio_transcription.completed':
@@ -598,9 +362,10 @@ class RealtimeCall(LiveCall):
             self._on_phrase_end()
         elif event_type == 'response.created':
             self.quiet.clear()
-            await self._notify('answer')
+            await self._on_answer()
         elif event_type == 'response.done':
             self.quiet.set()
+            self.is_skipping = False
             response = event.get('response') or {}
             # It is cancelled every time when the user interrupts
             if response.get('status') in ('failed', 'incomplete'):
@@ -631,6 +396,10 @@ class RealtimeCall(LiveCall):
             self.cost = event.get('cost_dollars') or self.cost
         else:
             self.unhandled[event_type] += 1
+
+    async def _interrupt(self) -> None:
+        # Otherwise there is nothing to skip, the next sound belongs to a new answer
+        self.is_skipping = not self.quiet.is_set()
 
     async def _hang_up(self) -> None:
         await super()._hang_up()
@@ -678,11 +447,15 @@ class GrokCall(RealtimeCall):
 
     async def add_text(self, text: str) -> bool:
         if self.started and not self.ended:
-            await self._interrupt()
+            await self._notify('interrupted')
+            await self._cut_answer()
         return await super().add_text(text)
 
     async def _interrupt(self) -> None:
-        await self._notify('interrupted')
+        await super()._interrupt()
+        await self._cut_answer()
+
+    async def _cut_answer(self) -> None:
         left = self.play_end - time.monotonic()
         self.play_end = 0.0
         if left > 0 and self.item_id:
@@ -723,9 +496,10 @@ class GrokCall(RealtimeCall):
             return
         if event_type == 'input_audio_buffer.speech_started':
             self.is_user_speaking = True
-            await self._interrupt()
+            await self._notify('interrupted')
+            await self._cut_answer()
             return
-        if event_type == 'response.output_audio.delta':
+        if event_type == 'response.output_audio.delta' and not self.is_skipping:
             length = len(event['delta']) * 3 / 4 / 48000
             self.play_end = max(self.play_end, time.monotonic()) + length
             if event.get('item_id') != self.item_id:
@@ -752,6 +526,8 @@ class GptLiveCall(LiveCall):
         'meridian': 'male', 'vesper': 'male, British'
     }
     closed = False  # the provider has confirmed that the session is over
+    sound_at = float('-inf')  # when the last sound came, even a skipped one
+    skipping_since = 0.0
 
     async def _start(self) -> None:
         await self._send('session.start', session={
@@ -763,6 +539,14 @@ class GptLiveCall(LiveCall):
             'audio': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'output': {'voice': self.voice}},
             'delegation': {'type': 'client'},
         })
+
+    async def _interrupt(self) -> None:
+        """There are no events about the beginning of an answer in this protocol"""
+        now = time.monotonic()
+        # Otherwise there is nothing to skip, the next sound belongs to a new answer
+        if not self.is_skipping and now - self.sound_at <= ANSWER_GAP:
+            self.is_skipping = True
+            self.skipping_since = now
 
     async def _send_audio(self, audio: str) -> None:
         await self._send('session.input_audio.append', audio=audio)
@@ -781,10 +565,17 @@ class GptLiveCall(LiveCall):
 
     async def _handle_event(self, event_type: str, event: dict[str, Any]) -> None:
         if event_type == 'session.output_audio.delta':
-            await self.page.send_bytes(base64.b64decode(event['delta']))
+            now = time.monotonic()
+            if self.is_skipping and (now - self.sound_at > ANSWER_GAP or now - self.skipping_since > SKIP_LIMIT):
+                await self._on_answer()
+            self.sound_at = now
+            await self._play(event['delta'])
         elif event_type == 'session.output_transcript.delta':
             self._on_transcript('assistant', event['delta'])
         elif event_type == 'session.input_transcript.delta':
+            if self.is_skipping:
+                # The model has heard the user, so it speaks about something new
+                await self._on_answer()
             self._on_transcript('user', event['delta'])
         elif event_type == 'session.started':
             await self._on_started()

@@ -299,7 +299,24 @@ function filterFormsByPreferences(forms, prefs) {
     return matching[Math.floor(Math.random() * matching.length)];
 }
 
-async function resolveWordFormForExercise(word, prefs) {
+// Forms are made by the AI if they are not in the cache, so there are never many requests at once
+const MAX_FORM_REQUESTS = 3;
+const formRequests = { active: 0, waiting: [] };
+
+async function limitFormRequests(job) {
+    // A finished request passes its place to the next one
+    if (formRequests.active >= MAX_FORM_REQUESTS) await new Promise(resolve => formRequests.waiting.push(resolve));
+    else formRequests.active++;
+    try {
+        return await job();
+    } finally {
+        const next = formRequests.waiting.shift();
+        if (next) next();
+        else formRequests.active--;
+    }
+}
+
+async function resolveWordFormForExercise(word, prefs, session) {
     // Returns {greek, russian} for the word: specific form if prefs set, base form otherwise.
     // Endpoint does cache-first + AI fallback internally.
     const noPrefs = prefs.tenses.length === 0 && prefs.persons.length === 0;
@@ -307,7 +324,10 @@ async function resolveWordFormForExercise(word, prefs) {
         return { greek: word.greek, russian: word.russian };
     }
     try {
-        const data = await apiRequest(`word-forms-cached/${word.id}`);
+        const data = await limitFormRequests(() => (
+            // The exercise could be closed while the request was waiting
+            session === state.exerciseSession ? apiRequest(`word-forms-cached/${word.id}`) : {}
+        ));
         const forms = data.forms || [];
         if (forms.length === 0) return { greek: word.greek, russian: word.russian };
         const picked = filterFormsByPreferences(forms, prefs);
@@ -465,7 +485,7 @@ async function getMatchingExercise() {
         if (prefs.tenses.length > 0 || prefs.persons.length > 0) {
             data.pairs = await Promise.all(data.pairs.map(async pair => {
                 const word = findWord(pair.word_id);
-                return word ? { ...pair, ...await resolveWordFormForExercise(word, prefs) } : pair;
+                return word ? { ...pair, ...await resolveWordFormForExercise(word, prefs, session) } : pair;
             }));
         }
         if (session !== state.exerciseSession) return;
@@ -483,12 +503,28 @@ async function getMatchingExercise() {
 
 // ========== Anki Cards Exercise ==========
 
-function buildAnkiDeck(words, limitValue) {
+// Forms of these next cards are prepared while the current one is being answered
+const ANKI_FORMS_AHEAD = 3;
+
+function isWordDue(word) {
+    return !word.srs_next_review || new Date(word.srs_next_review) <= new Date();
+}
+
+// The words which will be due first
+function buildEarlyAnkiDeck(words, limitValue) {
+    const deck = words.filter(w => !isWordDue(w)).sort((a, b) => new Date(a.srs_next_review) - new Date(b.srs_next_review));
+    return limitValue === 'all' ? deck : deck.slice(0, parseInt(limitValue));
+}
+
+// New words and the ones it is time to repeat
+function buildAnkiDeck(allWords, limitValue) {
+    const words = allWords.filter(isWordDue);
     const shuffle = arr => [...arr].sort(() => Math.random() - 0.5);
 
-    const hard   = shuffle(words.filter(w => !w.srs_next_review || w.srs_repetitions === 0));
-    const normal = shuffle(words.filter(w => w.srs_repetitions >= 1 && w.srs_repetitions <= 3));
-    const easy   = shuffle(words.filter(w => w.srs_repetitions >= 4));
+    const isHard = w => !w.srs_next_review || w.srs_repetitions === 0;
+    const hard   = shuffle(words.filter(isHard));
+    const normal = shuffle(words.filter(w => !isHard(w) && w.srs_repetitions <= 3));
+    const easy   = shuffle(words.filter(w => !isHard(w) && w.srs_repetitions >= 4));
 
     if (limitValue === 'all') {
         return [...hard, ...normal, ...easy];
@@ -517,24 +553,63 @@ function buildAnkiDeck(words, limitValue) {
                     ...extraHard, ...extraNormal, ...extraEasy]);
 }
 
-async function startAnkiExercise() {
+// isEarly: practice before the time, it doesn't change the schedule
+function startAnkiExercise(isEarly = false) {
     const limit = document.querySelector('input[name="anki-limit"]:checked').value;
-    const deck = buildAnkiDeck(getPracticeWords(), limit);
-    const prefs = getCardVerbFormPreferences();
+    const words = getPracticeWords();
+    const deck = isEarly ? buildEarlyAnkiDeck(words, limit) : buildAnkiDeck(words, limit);
     const session = showExerciseLoading();
+    if (deck.length === 0) {
+        renderAnkiEnd('Nothing to repeat now');
+        return;
+    }
+    state.ankiState = {
+        words: deck.map(word => ({ ...word })), currentIndex: 0, isEarly, session, prefs: getCardVerbFormPreferences()
+    };
+    showAnkiCard();
+}
 
-    const words = await Promise.all(deck.map(async word => {
-        const form = await resolveWordFormForExercise(word, prefs);
-        return { ...word, displayGreek: form.greek, displayRussian: form.russian };
-    }));
+async function showAnkiCard() {
+    const { words, currentIndex, prefs, session } = state.ankiState;
+    state.ankiState.greekRevealed = state.ankiState.russianRevealed = false;
+
+    const loads = words.slice(currentIndex, currentIndex + ANKI_FORMS_AHEAD + 1).map(word => {
+        word.formRequest ||= resolveWordFormForExercise(word, prefs, session).then(form => {
+            word.displayGreek = form.greek;
+            word.displayRussian = form.russian;
+        });
+        return word.formRequest;
+    });
+    if (!words[currentIndex].displayGreek) showExerciseView('exercise-loading');
+    await loads[0];
     if (session !== state.exerciseSession) return;
-
-    state.ankiState = { words, currentIndex: 0, greekRevealed: false, russianRevealed: false };
     renderAnkiCard();
 }
 
+function renderAnkiEnd(title) {
+    const words = getPracticeWords();
+    const due = words.filter(isWordDue).length;
+    const later = words.length - due;
+    const next = Math.min(...words.filter(w => !isWordDue(w)).map(w => new Date(w.srs_next_review)));
+
+    showExerciseView('anki-view');
+    setSessionProgress('exercise', '');
+    document.getElementById('anki-view').innerHTML = `
+        <div class="empty-state">
+            <svg class="icon"><use href="#i-cards"/></svg>
+            <b>${title}</b>
+            ${due ? `${due} more ${plural(due, 'word')} to repeat or learn` : later ? `The next review is ${new Date(next).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}` : ''}
+        </div>
+        ${due ? '<button class="btn btn-primary btn-wide" onclick="startAnkiExercise()">Continue</button>' : ''}
+        ${!due && later ? `
+            <button class="btn btn-soft btn-wide" onclick="startAnkiExercise(true)">Practise anyway</button>
+            <p class="hint">It doesn’t change the schedule</p>` : ''}
+    `;
+    window.scrollTo(0, 0);
+}
+
 function renderAnkiCard() {
-    const { words, currentIndex } = state.ankiState;
+    const { words, currentIndex, isEarly } = state.ankiState;
     const word = words[currentIndex];
 
     showExerciseView('anki-view');
@@ -551,12 +626,13 @@ function renderAnkiCard() {
         </div>
 
         <div id="anki-rating" class="anki-rating hidden">
+            ${isEarly ? '<button class="btn btn-primary btn-wide" onclick="nextAnkiCard()">Next</button>' : `
             <p class="hint">How easy was it to recall?</p>
             <div class="btn-row">
                 <button class="btn rate-hard" onclick="rateAnkiCard(0)">Hard</button>
                 <button class="btn rate-normal" onclick="rateAnkiCard(3)">Good</button>
                 <button class="btn rate-easy" onclick="rateAnkiCard(5)">Easy</button>
-            </div>
+            </div>`}
         </div>
 
         <div class="anki-tools">
@@ -592,20 +668,26 @@ function revealAnkiSide(side) {
 }
 
 
-function rateAnkiCard(rating) {
-    const word = state.ankiState.words[state.ankiState.currentIndex];
-    // The deck is shown again after the last card, so the new rating has to be known here as well
-    const days = { 0: 1, 3: 3, 5: 4 }[rating] || 1;
-    word.srs_next_review = new Date(Date.now() + days * 86400000).toISOString();
+async function rateAnkiCard(rating) {
+    const { id } = state.ankiState.words[state.ankiState.currentIndex];
+    // The list of words may be loaded again in the meantime
+    const update = schedule => Object.assign(state.learningWords.find(w => w.id === id) || {}, schedule);
+    const { srs_next_review: previous } = findWord(id) || {};
+    // The server knows the exact date, until it answers the word must not get into the next deck
+    update({ srs_next_review: new Date(Date.now() + 86400000).toISOString() });
     nextAnkiCard();
 
-    apiRequest('anki-rate', {
-        method: 'POST',
-        body: JSON.stringify({ word_id: word.id, rating })
-    }).catch(error => {
+    try {
+        const { ok, ...schedule } = await apiRequest('anki-rate', {
+            method: 'POST',
+            body: JSON.stringify({ word_id: id, rating })
+        });
+        update(schedule);
+    } catch (error) {
         console.error('SRS rating failed', error);
+        update({ srs_next_review: previous });
         notify('The rating wasn’t saved', { isError: true });
-    });
+    }
 }
 
 async function loadAnkiExample() {
@@ -635,18 +717,12 @@ async function loadAnkiExample() {
 }
 
 function nextAnkiCard() {
-    const { words, currentIndex } = state.ankiState;
-    let nextIndex = currentIndex + 1;
-    let nextWords = words;
-
-    if (nextIndex >= words.length) {
-        nextIndex = 0;
-        nextWords = buildAnkiDeck(words, 'all');
-        notify('All cards done, starting over');
+    state.ankiState.currentIndex++;
+    if (state.ankiState.currentIndex < state.ankiState.words.length) {
+        showAnkiCard();
+    } else {
+        renderAnkiEnd('All cards done');
     }
-
-    state.ankiState = { words: nextWords, currentIndex: nextIndex, greekRevealed: false, russianRevealed: false };
-    renderAnkiCard();
 }
 
 
@@ -2329,9 +2405,14 @@ function renderPracticeOptions() {
     } else if (mode === 'matching' && count < 10) {
         problem = `Pairs need 10 words, you have ${count}`;
     }
+    let note = '';
+    if (mode === 'anki' && !problem) {
+        const due = getPracticeWords().filter(isWordDue).length;
+        note = due ? `${due} ${plural(due, 'word')} to repeat or learn now` : 'Nothing to repeat now, you can practise without changing the schedule';
+    }
     const hint = document.getElementById('practice-hint');
-    hint.textContent = problem;
-    hint.classList.toggle('hidden', !problem);
+    hint.textContent = problem || note;
+    hint.classList.toggle('hidden', !hint.textContent);
     document.getElementById('start-practice-btn').disabled = Boolean(problem);
 }
 

@@ -6,6 +6,7 @@ If the user goes on before the answer is heard, the answer is dropped and the ph
 """
 import asyncio
 import base64
+import json
 import re
 import time
 from contextlib import aclosing
@@ -16,11 +17,13 @@ from typing import Any, AsyncGenerator
 import aiohttp
 
 from lib.agents import AgentTool
-from lib.live_call import SLOW_TASK, LiveCall, SendToChatTool, running_tasks
+from lib.call_session import TOO_MANY_TASKS, WAITS_FOR_BUTTON, CallSession, SendToChatTool, TooManyTasks
 from lib.llm import ConversationManager, MessageRole, MessageType
+from lib.llm.errors import describe_error
 from lib.speech_models import get_call_model, get_voices
-from lib.structs import UniversalMessage
+from lib.structs import ToolError, UniversalMessage
 from lib.tool_catalog import ToolDetailsAgentTool
+from lib.tool_context import ToolContext
 from lib.user_settings import get_settings
 from lib.voice_api import RATE, VoiceApi, make_wav
 from logger import logger
@@ -86,31 +89,35 @@ class SlowTool(AgentTool):
             setattr(self, name, getattr(tool, name))
         self.timeout = None
 
-    def is_enabled(self, manager: ConversationManager, params: dict[str, Any]) -> bool:
-        return self.tool.is_enabled(manager, params)
+    def is_enabled(self, manager: ConversationManager, context: ToolContext) -> bool:
+        return self.tool.is_enabled(manager, context)
 
-    def for_request(self, manager: ConversationManager, params: dict[str, Any]) -> AgentTool:
-        return self.tool.for_request(manager, params)
+    def for_request(self, manager: ConversationManager, context: ToolContext) -> AgentTool:
+        return self.tool.for_request(manager, context)
 
-    def get_summary(self, manager: ConversationManager, params: dict[str, Any]) -> str:
-        return self.tool.get_summary(manager, params)
+    def get_summary(self, manager: ConversationManager, context: ToolContext) -> str:
+        return self.tool.get_summary(manager, context)
 
-    def describe_part(self, name: str, params: dict[str, Any]) -> str | None:
-        return self.tool.describe_part(name, params)
+    def describe_part(self, name: str, context: ToolContext) -> str | None:
+        return self.tool.describe_part(name, context)
 
-    async def execute(self, conversation: ConversationManager, params: dict[str, Any]) -> Any:
-        job = asyncio.create_task(asyncio.wait_for(self.tool.execute(conversation, params), self.tool.timeout))
-        running_tasks.add(job)
-        job.add_done_callback(running_tasks.discard)
+    async def execute(self, conversation: ConversationManager, params: dict[str, Any], context: ToolContext) -> Any:
         try:
-            done, _ = await asyncio.wait([job], timeout=SLOW_TASK)
+            job = self.call.start_job(self._work(conversation, params, context))
+        except TooManyTasks:
+            raise ToolError(TOO_MANY_TASKS) from None
+        try:
+            is_soon = await self.call.is_done_soon(job)
         except asyncio.CancelledError:
             self.call.announce_later(self.name, job)
             raise
-        if done:
+        if is_soon:
             return job.result()
         self.call.announce_later(self.name, job)
-        return STILL_WORKING
+        return WAITS_FOR_BUTTON if context.budget.questions else STILL_WORKING
+
+    async def _work(self, conversation: ConversationManager, params: dict[str, Any], context: ToolContext) -> Any:
+        return await asyncio.wait_for(self.tool.execute(conversation, params, context), self.tool.timeout)
 
 
 @dataclass
@@ -127,7 +134,7 @@ class Turn:
     task: asyncio.Task | None = None
 
 
-class ChatCall(LiveCall):
+class ChatCall(CallSession):
     model = 'chat'
     title = 'Model of the chat'
     accepts_photos = True  # depends on the model
@@ -141,7 +148,7 @@ class ChatCall(LiveCall):
         self.brain = self._make_brain()
         self.title = self.conversation.config.model.title or self.conversation.config.model.name
         self.accepts_photos = self.conversation.config.model.vision
-        self.tool_params['status_callback'] = self._on_tool
+        self.context.status_callback = self._on_tool
         self.api: VoiceApi | None = None
         self.phrase = bytearray()  # what the user is saying now
         self.is_user_speaking = False
@@ -149,9 +156,9 @@ class ChatCall(LiveCall):
         self.judging: asyncio.Task | None = None
         self.turn: Turn | None = None
         self.turn_lock = asyncio.Lock()
+        self.is_closing = False  # `ended` comes only after the last turn is stopped
         self.play_end = 0.0  # when the page finishes playing everything it has got
         self.held: float | None = None  # seconds left to play, the page waits while it is found out what the user wants
-        self.announcements: set[asyncio.Task] = set()
 
     @classmethod
     def get_voices(cls, user_id: int | None) -> dict[str, str]:
@@ -191,13 +198,8 @@ class ChatCall(LiveCall):
         await self._on_started()
         await self._answer(self.brain.add_message(MessageRole.USER, f'[The call has started. {self._get_greeting()}]'))
 
-    async def _listen_to_model(self) -> None:
-        await asyncio.Event().wait()  # there is no connection which can be lost
-
     async def _hang_up(self) -> None:
-        self._stop_judging()
-        for task in self.announcements:
-            task.cancel()
+        self.is_closing = True
         await self._interrupt()
 
     async def _send_photo(self, photo: str, image_id: str) -> None:
@@ -210,11 +212,6 @@ class ChatCall(LiveCall):
             await self._answer(self.brain.add_message(MessageRole.USER, text))
 
     # What the user says
-
-    async def _on_page_command(self, command: str) -> None:
-        if command == 'interrupt':  # the circle is tapped
-            self._stop_judging()
-            await self._interrupt()
 
     async def _on_sound(self, sound: bytes) -> None:
         if any(sound):
@@ -239,7 +236,7 @@ class ChatCall(LiveCall):
                 await self._notify('hold')
         elif not turn.is_shown and turn.sound:
             # It was only a pause
-            await self._interrupt()
+            await self._drop_turn()
             self.phrase[:0] = turn.sound
 
     def _stop_judging(self) -> None:
@@ -272,7 +269,7 @@ class ChatCall(LiveCall):
                     await self._release()
                     return
                 # Speech may cancel the judge right now, but a half of the work can't be left
-                await asyncio.shield(asyncio.create_task(self._interrupt()))
+                await asyncio.shield(asyncio.create_task(self._drop_turn()))
             if verdict.get('is_complete', 0) < IS_COMPLETE:
                 await asyncio.sleep(max(MAX_PAUSE - pause, 0))
             await self._answer_to_speech(sound, text)
@@ -339,8 +336,6 @@ class ChatCall(LiveCall):
         turn.task = asyncio.create_task(self._run_turn(turn))
 
     async def _run_turn(self, turn: Turn) -> None:
-        from llm_module import describe_error  # local import, it depends on the whole bot
-
         try:
             async with asyncio.TaskGroup() as group:
                 sounds: asyncio.Queue[tuple[str, asyncio.Queue] | None] = asyncio.Queue()
@@ -366,7 +361,7 @@ class ChatCall(LiveCall):
     async def _get_phrases(self) -> AsyncGenerator[str, None]:
         text = ''
         is_first = True
-        async with aclosing(self.brain.make_request(self.tool_params)) as answer:
+        async with aclosing(self.brain.make_request(self.context.for_answer())) as answer:
             request: asyncio.Task | None = None
             try:
                 while True:
@@ -457,6 +452,10 @@ class ChatCall(LiveCall):
         ]
 
     async def _interrupt(self) -> None:
+        self._stop_judging()
+        await self._drop_turn()
+
+    async def _drop_turn(self) -> None:
         async with self.turn_lock:
             await self._stop_turn()
 
@@ -517,9 +516,7 @@ class ChatCall(LiveCall):
     # Slow tools
 
     def announce_later(self, name: str, job: asyncio.Task) -> None:
-        task = asyncio.create_task(self._announce(name, job))
-        self.announcements.add(task)
-        task.add_done_callback(self.announcements.discard)
+        self.deliver(self._announce(name, job))
 
     async def _announce(self, name: str, job: asyncio.Task) -> None:
         await asyncio.wait([job])
@@ -529,12 +526,31 @@ class ChatCall(LiveCall):
         result = f'it has failed: {error}' if error else str(job.result())[:4000]
         text = f'[Message of the application: {name} has finished its work: {result}\nTell the user about it briefly.]'
         deadline = time.monotonic() + ANNOUNCE_WAIT
-        while time.monotonic() < deadline and (
-            self.is_user_speaking or self.judging or self._is_playing() or not self.quiet.is_set()
+        while not self.is_closing and time.monotonic() < deadline and (
+            self.is_user_speaking or self.judging and not self.judging.done() or self._is_playing() or not self.quiet.is_set()
         ):
             await asyncio.sleep(.3)
+        turn = None
         async with self.turn_lock:
-            if self.ended:
+            if not self.is_closing:
+                await self._stop_turn()
+                await self._answer(self.brain.add_message(MessageRole.USER, text))
+                turn = self.turn
+        if turn:
+            await asyncio.wait([turn.task])
+            # After an interruption the model still remembers the result, but not after the call
+            if not (self.is_closing and turn.task.cancelled()):
                 return
-            await self._stop_turn()
-            await self._answer(self.brain.add_message(MessageRole.USER, text))
+        self._show_in_chat(name, None if error else job.result(), error)
+
+    def _show_in_chat(self, name: str, result: Any, error: BaseException | None) -> None:
+        """The call is over. Media are already in the chat, but agents only report to the model"""
+        if error:
+            self.chat.send_text(f'⚠️ {name} has failed: {str(error)[:500] or type(error).__name__}')
+            return
+        try:
+            report = str(json.loads(result)['report'])
+        except (KeyError, TypeError, ValueError):
+            return
+        if report:
+            self.chat.send_text(report)

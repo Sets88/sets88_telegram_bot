@@ -17,6 +17,7 @@ from lib.structs import AIProvider, LLMModel, MessageType
 from llm_module import AVAILABLE_LLM_MODELS, LLMRouter
 from test_llm_router import Turn, make_message, router  # noqa: F401
 from test_reply_context import make
+from lib.tool_context import ToolContext
 
 
 PDF = b'%PDF-1.4 content'
@@ -78,7 +79,7 @@ def test_pdf(chat):
         part, = file['content']
         assert part['type'] == 'input_file' and part['filename'] == 'a.pdf' and part['file_data'].startswith(PDF_PREFIX)
     chat.conversation.set_model(LLMModel(AIProvider.ANTHROPIC, 'claude', documents=True))
-    data = chat.conversation.converters[AIProvider.ANTHROPIC].get_request_parameters({'user_id': 1})
+    data = chat.conversation.converters[AIProvider.ANTHROPIC].get_request_parameters(ToolContext(user_id=1))
     source = data['messages'][0]['content'][1]['source']
     assert source['media_type'] == 'application/pdf' and not source['data'].startswith('data:')
 
@@ -95,7 +96,7 @@ def test_model_without_pdf(chat):
     assert PDF_PREFIX in str(chat.send(text='and now?'))
     for provider in AIProvider:
         chat.conversation.set_model(LLMModel(provider, 'blind'))
-        data = str(chat.conversation.converters[provider].get_request_parameters({'user_id': 1}))
+        data = str(chat.conversation.converters[provider].get_request_parameters(ToolContext(user_id=1)))
         assert PDF_PREFIX not in data and 'can not read it' in data
 
 
