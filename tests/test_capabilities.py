@@ -111,3 +111,19 @@ def test_only_allowed(chat, monkeypatch):
     monkeypatch.setattr(config, 'USER_PERMISSIONS', {'default': {}})
     asyncio.run(LLMRouter.show_chat_options(chat, chat.make_message(True)))
     assert not any('Capabilities' in x for x in chat.buttons)
+
+
+def test_models_for_calls(chat, monkeypatch):
+    chat.press('Voice in calls(or/eleven-flash-v2.5)')
+    chat.press('or/grok-voice-tts')
+    assert 'next call' in chat.text and user_settings.get_settings(1)['call_tts_model'] == 'or/grok-voice-tts'
+    chat.press('Back')
+    chat.press('Recognition in calls(or/scribe-v3)')
+    chat.press('or/gpt-4o-transcribe')
+    chat.press('Back')
+    assert any('Voice in calls(or/grok-voice-tts)' in x for x in chat.buttons)
+    assert any('Recognition in calls(or/gpt-4o-transcribe)' in x for x in chat.buttons)
+    assert user_settings.get_settings(1)['stt_model'] == 'whisper-1'
+    monkeypatch.setattr(config, 'USER_PERMISSIONS', {'default': {'can_use_tools': True}})
+    show(chat)
+    assert not any('in calls' in x for x in chat.buttons)

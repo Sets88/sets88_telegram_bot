@@ -134,6 +134,8 @@ class OpenAIConverter(RequestDataConverter):
             request_data['reasoning'] = {'effort': 'medium'}
             # Lets the model continue its reasoning after a tool call
             request_data['include'] = ['reasoning.encrypted_content']
+        elif conversation.config.effort and model.thinking:
+            request_data['reasoning'] = {'effort': conversation.config.effort}
 
         if any(x['type'] == 'web_search' for x in request_data.get('tools', [])):
             request_data['include'] = [*request_data.get('include', []), 'web_search_call.action.sources']

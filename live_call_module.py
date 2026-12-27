@@ -8,7 +8,8 @@ from aiohttp import web
 from telebot.types import Message, ReactionTypeEmoji, WebAppInfo
 
 import config
-from lib.live_call import CALL_TYPES, MAX_PAGE_MESSAGE, PHOTO_PREFIX, active_calls, is_call_available
+from lib.chat_call import ChatCall
+from lib.live_call import CALL_TYPES as LIVE_CALL_TYPES, MAX_PAGE_MESSAGE, PHOTO_PREFIX, active_calls, is_call_available
 from lib.reply_context import get_reply_context
 from lib.webapp_auth import is_user_allowed, validate_init_data
 from logger import logger
@@ -17,6 +18,9 @@ from telebot_nav import TeleBotNav, get_app_page
 
 PAGE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), 'webapp', 'call'))
 AUTH_TIMEOUT = 10
+
+# The first one is the default
+CALL_TYPES = {**LIVE_CALL_TYPES, ChatCall.model: ChatCall}
 
 PAGE_CSP = (
     "default-src 'self'; "
@@ -75,10 +79,13 @@ class LiveCallWebApp:
         )
 
     async def get_models(self, request: web.Request) -> web.Response:
+        # Voices of the calls with the model of the chat depend on the settings of the user
+        user = validate_init_data(request.headers.get('X-Telegram-Init-Data') or '')
+        user_id = user['id'] if user and is_user_allowed(user['id']) else None
         return web.json_response({
             'max_minutes': config.LIVE_CALL_MAX_MINUTES,
             'models': [
-                {'id': x.model, 'title': x.title, 'photos': x.accepts_photos, 'voices': x.voices} for x in CALL_TYPES.values()
+                {'id': x.model, 'title': x.title, 'photos': x.accepts_photos, 'voices': x.get_voices(user_id)} for x in CALL_TYPES.values()
             ]
         })
 

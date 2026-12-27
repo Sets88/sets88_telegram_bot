@@ -340,7 +340,7 @@ def test_page(monkeypatch):
         options = await (await client.get('/call/api/models')).json()
         models = options['models']
         assert options['max_minutes'] == 15
-        assert [x['id'] for x in models] == [GEMINI, GROK, GPT] and all(x['voices'] for x in models)
+        assert [x['id'] for x in models] == [GEMINI, GROK, GPT, 'chat'] and all(x['voices'] for x in models)
         assert (await client.get('/call/worklet.js')).status == 200
     run(monkeypatch, scenario)
 

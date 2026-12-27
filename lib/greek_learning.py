@@ -17,12 +17,12 @@ from enum import Enum
 from random import choice
 
 from logger import logger
+from lib import speech_models
 from lib.languages import LANGUAGES
 from lib.llm import claude_instance
 from lib.storage import write_bytes, write_json
 from lib.user_settings import get_settings
 from lib.utils import parse_json_answer
-import replicate_module
 from replicate.helpers import FileOutput
 import aiohttp
 
@@ -441,9 +441,9 @@ class GreekLearningManager:
     def _get_speech_model(self) -> str:
         """The model chosen in "Capabilities" of the bot"""
         preferred = get_settings(self.user_id)['tts_model']
-        available = replicate_module.get_speech_models(self.user_id)
-        # The app has a voice even for users who can not run Replicate models
-        return replicate_module.choose_model(preferred, available) or DEFAULT_SPEECH_MODEL
+        available = speech_models.get_speech_models(self.user_id)
+        # The app has the default voice even for users who can not run Replicate models
+        return preferred if preferred in available else DEFAULT_SPEECH_MODEL
 
     @staticmethod
     def _get_audio_key(text: str, language: str, model: str) -> str:
@@ -1412,7 +1412,7 @@ Respond ONLY with the JSON object, no additional text."""
 
     async def generate_speech(self, text: str, language: str = 'auto') -> Optional[Dict[str, Any]]:
         """
-        Generate speech audio from text using the Replicate model chosen by the user
+        Generate speech audio from text using the model chosen by the user
         - Single words (≤3 words): cached to disk, returns {'type': 'file', 'path': local_path}
         - Sentences (>3 words): cached URL in LRU memory, returns {'type': 'url', 'path': remote_url}
 
@@ -1444,38 +1444,42 @@ Respond ONLY with the JSON object, no additional text."""
             else:
                 # Check LRU cache for sentences
                 cached_url = _sentence_audio_cache.get(audio_key)
+                cache_path = self._get_audio_cache_path(audio_key)
+                if os.path.exists(cache_path):  # of a model which gives no links
+                    return {'type': 'file', 'path': cache_path}
                 if cached_url:
                     logger.info(f"Audio cache HIT (LRU) for sentence: {text[:50]}...")
                     return {'type': 'url', 'path': cached_url}
 
-            # Generate audio using Replicate
-            replicate_id = replicate_module.REPLICATE_MODELS[model_name]['replicate_id']
             is_greek = language == 'greek'
-            input_data, hint = replicate_module.make_study_speech_input(
+            input_data, hint = speech_models.make_study_speech_input(
                 model_name, text, 'Greek' if is_greek else self.language, 'el' if is_greek else self.language_code
             )
 
             logger.info(f"Generating speech for text: {text[:50]}... (model: {model_name}, language: {language}, is_word: {is_word})")
 
-            # Call replicate_execute synchronously (we'll wrap it in async context)
             result = None
             # MiniMax recognizes Greek and Cyrillic by itself, but a single Latin word does not tell what language it is in.
             # ElevenLabs reads everything as English without the code
             if hint and ('language_code' in hint or not is_greek and self.script == 'latin'):
                 try:
                     result = await asyncio.to_thread(
-                        replicate_module.replicate_execute,
-                        replicate_id,
+                        speech_models.execute,
+                        model_name,
                         {**input_data, **hint}
                     )
                 except Exception as exc:
                     logger.warning(f'Speech with the language hint {hint} failed: {exc}')
             if not result:
                 result = await asyncio.to_thread(
-                    replicate_module.replicate_execute,
-                    replicate_id,
+                    speech_models.execute,
+                    model_name,
                     input_data
                 )
+
+            if isinstance(result, speech_models.SpeechFile):
+                write_bytes(cache_path, result.read())
+                return {'type': 'file', 'path': cache_path}
 
             # Extract URL from result
             audio_url = None

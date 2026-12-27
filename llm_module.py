@@ -22,6 +22,7 @@ from lib.live_call import is_call_available
 from lib.permissions import is_llm_model_allowed, is_permitted, is_replicate_available
 from lib.reply_context import get_replied_photo_id, get_replied_source, get_reply_context
 from lib.speech import OPENAI_STT_MODEL, recognize_speech
+from lib.speech_models import accepts_audio, get_call_models, get_speech_models, get_transcription_models
 from lib.storage import write_json
 from lib.telegram_format import RICH_OUTPUT_HINT
 from lib.telegram_reply import ReplySender, stop_generation
@@ -38,8 +39,7 @@ from lib.agents import (
 )
 from lib.agents import OPENAI_IMAGE_MODELS
 from replicate_module import (
-    accepts_audio, choose_model, get_drawing_models, get_music_models, get_speech_models, get_transcription_models,
-    get_video_models
+    choose_model, get_drawing_models, get_music_models, get_video_models
 )
 from interests_module import show_interests
 from lib.interests import SubAgentInterestsTool, get_base_url as get_interests_url, is_connected as is_interests_connected
@@ -104,6 +104,8 @@ MEDIA_PREFERENCES: dict[str, tuple[str, Callable[[int], list[str]]]] = {
     'music_model': ('🎵 Music', get_music_models),
     'tts_model': ('🔊 Text to speech', get_speech_models),
     'stt_model': ('🎙 Speech to text', lambda user_id: [OPENAI_STT_MODEL, *get_transcription_models(user_id)]),
+    'call_tts_model': ('📞 Voice in calls', lambda user_id: get_call_models('is_speech') if is_call_available(user_id) else []),
+    'call_stt_model': ('📞 Recognition in calls', lambda user_id: get_call_models('is_transcription') if is_call_available(user_id) else []),
 }
 
 DEFAULT_ROLE = 'Assistant'
@@ -753,12 +755,11 @@ class LLMRouter:
             else:
                 handler = functools.partial(cls.toggle_capability, key)
             buttons[f'{title}{details} {"✅" if is_on else "❌"}'] = handler
-        if is_replicate_available(user_id):
-            for key in ('tts_model', 'stt_model'):
-                title, get_models = MEDIA_PREFERENCES[key]
-                if get_models(user_id):
-                    current = cls._get_media_model(key, botnav, message)
-                    buttons[f'{title}({current})'] = functools.partial(cls.show_media_models, key)
+        for key in ('tts_model', 'stt_model', 'call_tts_model', 'call_stt_model'):
+            title, get_models = MEDIA_PREFERENCES[key]
+            if get_models(user_id):
+                current = cls._get_media_model(key, botnav, message)
+                buttons[f'{title}({current})'] = functools.partial(cls.show_media_models, key)
         buttons['⬅️ Back'] = cls.show_chat_options
 
         await botnav.print_buttons(
@@ -900,8 +901,12 @@ class LLMRouter:
 
         notes = {
             'drawing_model': 'It also edits and upscales pictures. Pictures found on the internet are shown even when it is off.',
-            'tts_model': 'It also reads aloud in the Greek app.',
-            'stt_model': 'It also recognizes your voice messages.',
+            'tts_model': 'It also reads aloud in the Greek app. Models with or/ work through OpenRouter, the others through Replicate.',
+            'stt_model': 'It also recognizes your voice messages. Models with or/ work through OpenRouter, whisper-1 through OpenAI, '
+                'the others through Replicate.',
+            'call_tts_model': 'Reads aloud in calls with "Model of the chat". The first ones answer faster, '
+                'or/gemini-3.8-flash-tts and or/speech-2.8-turbo add 1-3 seconds of silence. The voice is chosen on the page of the call.',
+            'call_stt_model': 'Recognizes your speech in calls with "Model of the chat". or/scribe-v3 is one of the fastest.',
         }
         await botnav.print_buttons(
             message.chat.id,
@@ -909,7 +914,8 @@ class LLMRouter:
             message_to_rewrite=message,
             text='\n\n'.join(x for x in (
                 text, notes.get(key),
-                'The model used by default. To use another one once, just name it in your message:'
+                'It works from the next call:' if key.startswith('call_')
+                else 'The model used by default. To use another one once, just name it in your message:'
             ) if x),
             row_width=2,
         )
@@ -977,7 +983,7 @@ class LLMRouter:
                     f'🤖 Model({model_title})': cls.show_models_list,
                     f'👥 Role({role})': cls.show_roles_list,
                     '🛠 Capabilities': (
-                        cls.show_capabilities if cls._get_capabilities(botnav, message) or is_replicate_available(user_id) else None
+                        cls.show_capabilities if cls._get_capabilities(botnav, message) or is_replicate_available(user_id) or can_call else None
                     ),
                     f'🗣️ Speech Model({speech_model})': cls.show_speech_models_list,
                     '🔄 Reset conversation': cls.reset_conversation,

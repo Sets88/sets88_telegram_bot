@@ -82,6 +82,7 @@ class ConversationConfig:
     system_prompt: str | None = None
     one_off: bool = False
     thinking: bool = False
+    effort: str | None = None  # of the reasoning when thinking is off, None leaves it to the model
     tools: list['AgentTool'] | None = None
     memory: bool = False
     drawing_model: str | None = None
@@ -89,4 +90,6 @@ class ConversationConfig:
     music_model: str | None = None
     tts_model: str | None = None
     stt_model: str | None = None
+    call_tts_model: str | None = None
+    call_stt_model: str | None = None
     output_hint: str | None = None  # how to format the answer, depends on where it is shown

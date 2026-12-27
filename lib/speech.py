@@ -1,9 +1,9 @@
 """Speech recognition with the model chosen in "Capabilities" """
 from io import BytesIO
 
+from lib import speech_models
 from lib.llm import openai_instance
 from lib.user_settings import get_settings
-import replicate_module
 
 
 OPENAI_STT_MODEL = 'whisper-1'
@@ -23,6 +23,6 @@ def get_recording_format(data: bytes) -> str | None:
 async def recognize_speech(user_id: int, file: BytesIO, language: str | None = None) -> str:
     """`file` has to have a name with the right extension, `language` is a two-letter code"""
     model = get_settings(user_id)['stt_model']
-    if model in replicate_module.get_transcription_models(user_id):
-        return await replicate_module.transcribe(model, file, language)
+    if model in speech_models.get_transcription_models(user_id):
+        return await speech_models.transcribe(model, file, language)
     return (await openai_instance.whisper_transcribe(file, language)).strip()

@@ -12,7 +12,7 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 - **Capabilities**: one menu where every user switches Interests, reading of web pages, the app creator, images, video, music and memory, and chooses models for media
 - **Memory System**: AI remembers user preferences and information across conversations
 - **Video and Music Generation**: Google Veo 3.1, Seedance 2.6, Gemini Omni, Lyria 4, ElevenLabs Music and MiniMax songs, covers of your own audio
-- **Voice Processing**: Speech-to-text with Whisper or GPT-4o Transcribe, text-to-speech with MiniMax, Gemini 3.8 and ElevenLabs, the models are chosen in Capabilities
+- **Voice Processing**: Speech-to-text with Whisper, GPT-4o Transcribe, ElevenLabs Scribe or Gemini, text-to-speech with MiniMax, Gemini 3.8, ElevenLabs and Grok, the models are chosen in Capabilities. They work through Replicate, OpenAI or OpenRouter (names with `or/`), all of them are in `lib/speech_models.py`
 - **Greek Learning App**: exercises, cards, quizzes, a dungeon game and conversations by voice with corrections and pronunciation hints
 - **Image Analysis**: Upload and analyze images with AI
 - **Illustrated answers**: the model can put its drawings, charts, your photos and pictures from the internet (posters, covers) between paragraphs of a rich message
@@ -95,7 +95,7 @@ To enable the Web App Builder, configure the following in `config.json`:
     - Set `is_admin`, `can_use_tools`, `can_use_ollama_llm_models` per user
     - The `default` key provides fallback permissions for users without specific settings
     - Control access to specific features and models
-    - `can_use_live_calls` allows voice calls with Gemini Live, Grok Voice and GPT-Live through OpenRouter, about $0.05-0.08 per minute. The length of a call is limited by `LIVE_CALL_MAX_MINUTES`. The call uses the role, memory and tools of the chat, its text is shown in the chat, and messages and photos sent there during the call go to the live model. A reverse proxy in front of the bot has to pass WebSocket connections of `/call/api/ws`
+    - `can_use_live_calls` allows voice calls with Gemini Live, Grok Voice and GPT-Live through OpenRouter, about $0.05-0.08 per minute. The length of a call is limited by `LIVE_CALL_MAX_MINUTES`. The call uses the role, memory and tools of the chat, its text is shown in the chat, and messages and photos sent there during the call go to the live model. A reverse proxy in front of the bot has to pass WebSocket connections of `/call/api/ws`. "Model of the chat" in the list of a call is the model chosen in the chat: it uses its tools itself, the models for recognition and voice in calls are chosen in Capabilities, [Jev](https://openrouter.ai/typesafe/jev-1.16) decides whether the user has finished or interrupts, and the answer is read aloud, everything through OpenRouter. It answers in about 2-5 seconds, slower than live models. Models which listen to recordings get the voice itself, for them [Smart Turn](https://github.com/pipecat-ai/smart-turn) from `models/` finds the end of a phrase
     - Example: `"USER_PERMISSIONS": {"123456789": {"is_admin": true}, "default": {"is_admin": false}}`
 
 10. Install dependencies, and start the bot by running the command:

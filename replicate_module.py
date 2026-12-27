@@ -572,7 +572,7 @@ class InputError(ValueError):
 
 
 def accepts_audio(user_id: int) -> bool:
-    return bool(get_transcription_models(user_id)) or any(
+    return any(
         param['type'] == 'audio'
         for name in get_allowed_replicate_models(user_id)
         for param in REPLICATE_MODELS[name].get('available_params', {}).values()
@@ -635,39 +635,6 @@ def get_music_models(user_id: int) -> list[str]:
     return [x for x in get_allowed_replicate_models(user_id) if REPLICATE_MODELS[x].get('is_music')]
 
 
-def get_speech_models(user_id: int) -> list[str]:
-    """Models which read a text aloud"""
-    return [x for x in get_allowed_replicate_models(user_id) if REPLICATE_MODELS[x].get('is_speech')]
-
-
-def get_transcription_models(user_id: int) -> list[str]:
-    """Models which recognize speech"""
-    return [x for x in get_allowed_replicate_models(user_id) if REPLICATE_MODELS[x].get('is_transcription')]
-
-
-def make_study_speech_input(model_name: str, text: str, language: str, code: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Input for slow and clear speech, and the hint about the language, which the model may refuse"""
-    model = REPLICATE_MODELS[model_name]
-    hint = {}
-    if 'language_param' in model:
-        name, kind = model['language_param']
-        hint[name] = code if kind == 'code' else language
-    return build_full_params(model, {get_input_field(model): text, **model['study_params']}), hint
-
-
-async def transcribe(model_name: str, audio: BytesIO, language: str | None = None) -> str:
-    model = REPLICATE_MODELS[model_name]
-    input_data: dict[str, Any] = {get_input_field(model): audio}
-    if language:
-        input_data['language'] = language
-
-    def execute() -> str:
-        # The output is read here too, it may come in parts
-        return ''.join(replicate_execute(model['replicate_id'], input_data) or [])
-
-    return (await asyncio.to_thread(execute)).strip()
-
-
 def choose_model(preferred: str | None, available: list[str]) -> str | None:
     """The preferred model may be not allowed, an expensive one replaces it only when there is nothing else"""
     if preferred in available:
@@ -675,9 +642,8 @@ def choose_model(preferred: str | None, available: list[str]) -> str | None:
     return min(available, key=lambda x: REPLICATE_MODELS.get(x, {}).get('expensive', False), default=None)
 
 
-def describe_model(model_name: str) -> str:
+def describe_model(model_name: str, model: dict[str, Any]) -> str:
     """One line about the model for LLM"""
-    model = REPLICATE_MODELS[model_name]
     main_type = {'photo': 'image_id, ', 'audio': 'audio_id or a direct public link to mp3 or wav, '}.get(model['input_type'], '')
     params = [f'{get_input_field(model)} ({main_type}required)']
     for param_name, param in model.get('available_params', {}).items():
@@ -731,7 +697,7 @@ async def send_result(botnav: TeleBotNav, user_id: int, output_type: str, item: 
             file = await botnav.await_coro_sending_action(user_id, download_file(url), 'upload_document')
         else:
             file = BytesIO(await asyncio.to_thread(item.read))
-            file.name = 'result'
+            file.name = getattr(item, 'name', 'result')
 
         send = {'video': botnav.bot.send_video, 'audio': botnav.bot.send_audio}.get(output_type, botnav.bot.send_document)
         await botnav.await_coro_sending_action(user_id, send(user_id, file, timeout=300), 'upload_document')

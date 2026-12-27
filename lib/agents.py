@@ -18,11 +18,12 @@ from telebot.asyncio_helper import ApiTelegramException
 import config
 from replicate_module import (
     REPLICATE_MODELS, InputError, choose_model, describe_model, get_drawing_models, get_images_field, get_input_field,
-    get_music_models, get_speech_models, get_transcription_models, get_video_models, replicate_execute_and_send,
+    get_music_models, get_video_models, replicate_execute_and_send,
     send_result
 )
 from lib.audio import get_audio_format, is_audio_url, make_audio_file
 from lib.permissions import get_allowed_replicate_models
+from lib.speech_models import SPEECH_MODELS, execute_and_send, get_speech_models, get_transcription_models
 from logger import logger
 from lib.storage import write_text
 from lib.structs import AIProvider, ToolError, ToolParameter, ToolTargetError, MessageRole, MessageType
@@ -302,9 +303,13 @@ class ImageGenerationAgentTool(AgentTool):
         return json.dumps({'status': 'the image is already sent to the user', 'image_ids': image_ids})
 
 
+def get_media_model(model_name: str) -> dict[str, Any]:
+    return SPEECH_MODELS.get(model_name) or REPLICATE_MODELS[model_name]
+
+
 def get_media_capability(model_name: str) -> str | None:
     """The switch of the user which this model depends on, speech and transcription have none"""
-    model = REPLICATE_MODELS[model_name]
+    model = get_media_model(model_name)
     if model['output_type'] == 'video':
         return 'video'
     if model['output_type'] in ('photo', 'file'):
@@ -316,7 +321,8 @@ def get_media_capability(model_name: str) -> str | None:
 
 def get_media_models(user_id: int) -> list[str]:
     """Models which are allowed to the user and not switched off by them"""
-    names = {x: get_media_capability(x) for x in get_allowed_replicate_models(user_id)}
+    allowed = [*get_allowed_replicate_models(user_id), *get_speech_models(user_id), *get_transcription_models(user_id)]
+    names = {x: get_media_capability(x) for x in allowed}
     return [name for name, capability in names.items() if not capability or is_capability_on(user_id, capability)]
 
 
@@ -362,7 +368,7 @@ class ReplicateAgentTool(AgentTool):
                     f'For {purpose} use {model}, it is chosen in the settings. Take another {purpose} model only if the '
                     f'user has named it, or if {model} is not able to do what is asked, for example such a length.'
                 )
-        tool.description = '\n'.join([*lines, 'Models:', *(describe_model(x) for x in names)])
+        tool.description = '\n'.join([*lines, 'Models:', *(describe_model(x, get_media_model(x)) for x in names)])
         tool.schema = {
             'model': ToolParameter(
                 name='model', description='Name of the model', ptype=Literal[tuple(names)], required=True
@@ -422,7 +428,7 @@ class ReplicateAgentTool(AgentTool):
         if not isinstance(data, dict):
             raise ToolError('input has to be an object')
 
-        model = REPLICATE_MODELS[model_name]
+        model = get_media_model(model_name)
         main_field = get_input_field(model)
         fields = {
             main_field: {'type': 'str' if model['input_type'] == 'text' else model['input_type']},
@@ -450,14 +456,15 @@ class ReplicateAgentTool(AgentTool):
 
         input_data = self.prepare_input(conversation, model_name, params.get('input'))
         try:
-            result = await replicate_execute_and_send(params['botnav'], user_id, model_name, input_data)
+            run = execute_and_send if model_name in SPEECH_MODELS else replicate_execute_and_send
+            result = await run(params['botnav'], user_id, model_name, input_data)
         except InputError as exc:
             raise ToolError(str(exc))
         except Exception as exc:
             logger.exception(exc)
             raise ToolError(f'{model_name} failed: {str(exc)[:500]}')
 
-        output_type = REPLICATE_MODELS[model_name]['output_type']
+        output_type = get_media_model(model_name)['output_type']
         if output_type == 'text':
             return json.dumps({'status': 'the text is already sent to the user', 'text': result}, ensure_ascii=False)
         answer: dict[str, Any] = {'status': 'the result is already sent to the user'}
@@ -816,7 +823,7 @@ class CreateWebAppAgentTool(AgentTool):
 
     @property
     def description(self) -> str:
-        models = '\n'.join(describe_model(x) for x in self.replicate_models) or 'none, do not use this API'
+        models = '\n'.join(describe_model(x, REPLICATE_MODELS[x]) for x in self.replicate_models) or 'none, do not use this API'
         base = getattr(config, 'WEBAPP_BASE_URL', '').rstrip('/')
         return (
             'Creates or updates a web application from a single self-contained HTML file '

@@ -15,7 +15,7 @@ const GATE = {
 const ECHO = 0.12;            // the part of the played sound which may return to the microphone
 const NOISE_WINDOW = 75;      // chunks, the quietest one of them is the noise: speech always has pauses
 const PREROLL = 25;           // chunks sent when the gate opens, otherwise the first word would be cut
-const HOLD = 18;              // chunks sent after the last voiced one
+const HOLD = 18;              // chunks sent after the last voiced one, the server may ask for another number
 const ECHO_TAIL = 8;          // chunks after the end of playing
 
 class NoiseGate {
@@ -24,6 +24,7 @@ class NoiseGate {
         this.voiced = [];
         this.recent = [];
         this.hold = 0;
+        this.maxHold = HOLD;
         this.low = 0;
         this.outputs = new Array(ECHO_TAIL).fill(0);
     }
@@ -60,13 +61,13 @@ class NoiseGate {
             return [new Int16Array(chunk.length)];
         }
         if (this.hold > 0) {
-            this.hold = isVoiced ? HOLD : this.hold - 1;
+            this.hold = isVoiced ? this.maxHold : this.hold - 1;
             return [chunk];
         }
         this.recent.push(chunk);
         if (this.recent.length > PREROLL) this.recent.shift();
         if (isVoiced && this.voiced.slice(-mode.of).filter(Boolean).length >= mode.voiced) {
-            this.hold = HOLD;
+            this.hold = this.maxHold;
             const phrase = this.recent;
             this.recent = [];
             return phrase;
@@ -89,12 +90,17 @@ class CallProcessor extends AudioWorkletProcessor {
         this.blocked = false;     // don't listen while the model speaks
         this.played = 0;          // the sum of squares since the last chunk
         this.playedCount = 0;
+        this.paused = false;      // the user has started to speak, maybe the model has to stop
         this.clear();
 
         this.levels = { input: 0, output: 0 };
         this.frames = 0;
         this.port.onmessage = ({ data }) => {
-            if (data === 'clear') this.clear();
+            if (data === 'clear') {
+                this.paused = false;
+                this.clear();
+            } else if ('paused' in data) this.paused = data.paused;
+            else if ('hold' in data) this.gate.maxHold = data.hold;
             else if ('blocked' in data) this.blocked = data.blocked;
             else if ('ahead' in data) this.isAhead = data.ahead;
             else this.enqueue(new Int16Array(data));
@@ -153,6 +159,7 @@ class CallProcessor extends AudioWorkletProcessor {
     }
 
     play(output) {
+        if (this.paused) return;
         if (!this.playing) {
             if (!this.queued) return;
             this.waited += output.length / sampleRate;

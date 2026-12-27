@@ -142,6 +142,7 @@ class LiveCall:
     title: str
     accepts_photos = False
     sends_ahead = False  # sound comes faster than it is played
+    pause_chunks: int | None = None  # how long the page listens after the last sound, None is the default
     voices: dict[str, str]  # name -> description, the first one is the default
 
     def __init__(
@@ -171,6 +172,10 @@ class LiveCall:
         self.unhandled: Counter[str] = Counter()  # types of events, for the log
         self.replaced = asyncio.Event()
 
+    @classmethod
+    def get_voices(cls, user_id: int | None) -> dict[str, str]:
+        return cls.voices
+
     async def run(self) -> None:
         previous = active_calls.get(self.user_id)
         if previous:
@@ -179,16 +184,7 @@ class LiveCall:
 
         reason = ''
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
-                async with asyncio.timeout(CONNECT_TIMEOUT):
-                    self.upstream = await session.ws_connect(
-                        LIVE_URL, params={'model': self.model}, heartbeat=20, max_msg_size=0,
-                        headers={'Authorization': f'Bearer {config.OPENROUTER_API_KEY}'}
-                    )
-                try:
-                    reason = await self._talk()
-                finally:
-                    await asyncio.shield(self._hang_up())
+            reason = await self._connect()
         except aiohttp.WSServerHandshakeError as exc:
             logger.error(f'Live call with {self.model} is refused: {exc.status}')
             reason = CONNECT_ERRORS.get(exc.status, 'The voice model is not available, try again later')
@@ -209,6 +205,19 @@ class LiveCall:
                 await self._save_transcript()
             if not self.tasks:
                 await self.chat.close()
+
+    async def _connect(self) -> str:
+        """The whole call, returns why it has ended"""
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
+            async with asyncio.timeout(CONNECT_TIMEOUT):
+                self.upstream = await session.ws_connect(
+                    LIVE_URL, params={'model': self.model}, heartbeat=20, max_msg_size=0,
+                    headers={'Authorization': f'Bearer {config.OPENROUTER_API_KEY}'}
+                )
+            try:
+                return await self._talk()
+            finally:
+                await asyncio.shield(self._hang_up())
 
     async def _save_transcript(self) -> None:
         """The chat goes on from the place where the call has ended"""
@@ -256,7 +265,7 @@ class LiveCall:
     async def _send_audio(self, audio: str) -> None:
         raise NotImplementedError
 
-    async def _send_photo(self, photo: str) -> None:
+    async def _send_photo(self, photo: str, image_id: str) -> None:
         """The model doesn't answer to it until the user says something"""
         raise NotImplementedError
 
@@ -355,9 +364,20 @@ class LiveCall:
             if message.type == aiohttp.WSMsgType.BINARY:
                 # Audio before the start is an error
                 if self.started and message.data and len(message.data) % 2 == 0:
-                    await self._send_audio(base64.b64encode(message.data).decode())
-            elif message.type != aiohttp.WSMsgType.TEXT:  # texts are pings
+                    await self._on_sound(message.data)
+            elif message.type != aiohttp.WSMsgType.TEXT:
                 raise CallEnd('')
+            elif self.started and message.data != '{}':  # it is a ping
+                try:
+                    await self._on_page_command(str(json.loads(message.data)['type']))
+                except (KeyError, TypeError, ValueError):
+                    logger.warning('Live call has got a wrong message from the page')
+
+    async def _on_sound(self, sound: bytes) -> None:
+        await self._send_audio(base64.b64encode(sound).decode())
+
+    async def _on_page_command(self, command: str) -> None:
+        pass
 
     async def _listen_to_model(self) -> None:
         async for message in self.upstream:
@@ -375,15 +395,15 @@ class LiveCall:
     async def _on_started(self) -> None:
         self.started = True
         logger.info(f'Live call of {self.user_id} with {self.model} has started')
-        await self._notify('started', limit=config.LIVE_CALL_MAX_MINUTES * 60, ahead=self.sends_ahead)
+        await self._notify('started', limit=config.LIVE_CALL_MAX_MINUTES * 60, ahead=self.sends_ahead, pause=self.pause_chunks)
 
     async def add_photo(self, photo: str) -> bool:
         """`photo` is a data URL"""
         if not self.started or self.ended or not self.accepts_photos:
             return False
-        await self._send_photo(photo)
         # Tools of the helper take images by id
         image_id = self.conversation.cache_data(base64.b64decode(photo[len(PHOTO_PREFIX):]))
+        await self._send_photo(photo, image_id)
         self._add_transcript('user', f'[sent a photo, image_id: {image_id}]')
         self.is_phrase_over = True
         return True
@@ -549,7 +569,7 @@ class RealtimeCall(LiveCall):
     async def _send_audio(self, audio: str) -> None:
         await self._send('input_audio_buffer.append', audio=audio)
 
-    async def _send_photo(self, photo: str) -> None:
+    async def _send_photo(self, photo: str, image_id: str) -> None:
         await self._send_message({'type': 'input_image', 'image_url': photo})
 
     async def _send_text(self, text: str) -> None:

@@ -220,7 +220,12 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
 
     monkeypatch.setattr(greek_learning, 'claude_instance', SimpleNamespace(ask=ask))
     monkeypatch.setattr(greek_learning, '__file__', str(tmp_path / 'lib' / 'x.py'))
-    monkeypatch.setattr(greek_learning.replicate_module, 'replicate_execute', execute)
+    monkeypatch.setattr(greek_learning.speech_models.replicate_module, 'replicate_execute', execute)
+
+    def execute_openrouter(model, data):
+        speech.append(data)
+        return greek_learning.speech_models.SpeechFile(b'mp3')
+    monkeypatch.setattr(greek_learning.speech_models, '_execute_openrouter', execute_openrouter)
     monkeypatch.setattr(greek_learning_module, 'validate_init_data', lambda data: {'id': int(data)})
 
     async def no_download(self, url, path):
@@ -279,8 +284,8 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
             assert len(speech) == 1 and 'language_boost' not in speech[0]
 
             # The model is chosen in the bot, sounds of different models are not mixed up
-            monkeypatch.setattr(greek_learning.replicate_module, 'get_speech_models', lambda user_id: list(
-                greek_learning.replicate_module.REPLICATE_MODELS
+            monkeypatch.setattr(greek_learning.speech_models, 'get_speech_models', lambda user_id: list(
+                greek_learning.speech_models.SPEECH_MODELS
             ))
             user_settings.set_setting(1, 'tts_model', 'elevenlabs-v3')
             sentence = 'Το σπίτι είναι πολύ μεγάλο'
@@ -290,6 +295,12 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
             user_settings.set_setting(1, 'tts_model', 'gemini-3.8-flash-tts')
             await post('speak', text=sentence, language='greek')
             assert len(speech) == 3 and speech[2]['output_format'] == 'mp3'
+            # OpenRouter gives a file instead of a link
+            user_settings.set_setting(1, 'tts_model', 'or/grok-voice-tts')
+            for _ in range(2):
+                response = await client.post('/greek/api/speak', json={'text': sentence, 'language': 'greek'})
+                assert response.content_type == 'audio/mpeg' and await response.read() == b'mp3'
+            assert len(speech) == 4 and speech[3]['speed'] == .8
             user_settings.set_setting(1, 'tts_model', 'speech-2.8-turbo')
 
             await post('settings', language='ru')

@@ -12,13 +12,14 @@ import config
 import llm_module
 import replicate_module
 import webapp_server
-from lib import audio, public_files, speech, user_settings
-from lib.agents import CreateWebAppAgentTool, ImageGenerationAgentTool, ReplicateAgentTool
+from lib import audio, public_files, speech, speech_models, user_settings
+from lib.agents import CreateWebAppAgentTool, ImageGenerationAgentTool, ReplicateAgentTool, get_media_models
 from lib.llm import ConversationManager
 from lib.llm.anthropic_provider import AnthropicConverter
 from lib.llm.openai_provider import OpenAIConverter
 from lib.structs import ToolError
 from llm_module import LLMRouter
+from lib.speech_models import SPEECH_MODELS
 from replicate_module import REPLICATE_MODELS, build_full_params
 from test_llm_router import router  # noqa: F401
 from test_reply_context import make
@@ -88,17 +89,19 @@ def test_defaults_fit_their_own_limits():
                 ReplicateAgentTool().prepare_param(None, f'{name}.{param_name}', param, param['default'])
 
 
-def test_tool_lists_only_allowed_models(run):
+def test_tool_lists_only_allowed_models(run, monkeypatch):
     tool = ReplicateAgentTool()
     for user_id, hidden in ((1, set()), (2, {'veo-3.1', 'flux-3.1-image'})):
         params = {'user_id': user_id}
         assert tool.is_enabled(None, params)
         schema = AnthropicConverter(None).format_tool(tool.for_request(ConversationManager(), params))
         names = schema['input_schema']['properties']['model']['enum']
-        assert set(names) == set(REPLICATE_MODELS) - hidden
+        assert set(names) == (set(REPLICATE_MODELS) | set(SPEECH_MODELS)) - hidden
         assert all(f'- {x} -> ' in schema['description'] for x in names)
         assert not any(f'- {x} -> ' in schema['description'] for x in hidden)
         assert '- veo-3.1-fast -> ' in CreateWebAppAgentTool().for_request(None, params).description
+    assert set(get_media_models(3)) == set(speech_models.OPENROUTER_MODELS)
+    monkeypatch.setattr(speech_models.config, 'OPENROUTER_API_KEY', None)
     assert not tool.is_enabled(None, {'user_id': 3})
     assert tool.schema is None  # shared by requests of different users
     assert OpenAIConverter(None).format_tool(tool.for_request(ConversationManager(), {'user_id': 1}))['strict'] is False
@@ -398,14 +401,14 @@ def test_speech_hints(run):
     assert 'audio_file (audio_id' in description
 
 
-@pytest.mark.parametrize('name', [x for x, y in REPLICATE_MODELS.items() if y.get('is_speech')])
+@pytest.mark.parametrize('name', [x for x, y in SPEECH_MODELS.items() if y.get('is_speech')])
 def test_study_speech(name):
-    model = REPLICATE_MODELS[name]
-    data, hint = replicate_module.make_study_speech_input(name, 'σπίτι', 'Greek', 'el')
+    model = SPEECH_MODELS[name]
+    data, hint = speech_models.make_study_speech_input(name, 'σπίτι', 'Greek', 'el')
     assert data[replicate_module.get_input_field(model)] == 'σπίτι'
-    assert data.get('speed') == 0.8 or 'slowly' in data['style']
+    assert data.get('speed') == 0.8 or 'slowly' in data.get('style', data.get('instructions', '')) or name == 'or/eleven-v4-turbo'
     assert hint == {'minimax': {'language_boost': 'Greek'}, 'elevenlabs': {'language_code': 'el'}}.get(
-        model['replicate_id'].split('/')[0], {}
+        model['provider'] == 'replicate' and model['model_id'].split('/')[0], {}
     )
 
 
@@ -476,6 +479,69 @@ def test_voice_message(run, monkeypatch, tmp_path, user_id, model, expected):
     monkeypatch.setattr(replicate_module, 'replicate_execute', lambda name, data: iter(['repl', 'icate ']))
     message = make(voice=VOICE, text=None)
     assert asyncio.run(llm_module.SpeechHelper.extract_text_from_voice(VoiceNav(VoiceBot()), message)) == expected
+
+
+def test_openrouter_speech(run, monkeypatch):
+    requests, texts, sounds = [], [], []
+
+    def post(url, json, **kwargs):
+        requests.append((url.rsplit('/', 1)[-1], json))
+        return SimpleNamespace(status_code=status, content=b'sound', text='error', json=lambda: {'text': 'hello'})
+    monkeypatch.setattr(speech_models.httpx, 'post', post)
+    monkeypatch.setattr(speech_models, 'convert_to_mp3', lambda data: b'ID3' + data)
+    status = 200
+
+    class SpeechBot(Bot):
+        async def send_audio(self, user_id, file, **kwargs):
+            sounds.append((file.name, file.getvalue()))
+
+        async def send_message(self, user_id, text, **kwargs):
+            texts.append(text)
+
+    conversation = ConversationManager()
+
+    def use(model, user_id=3, **data):  # this user has no Replicate
+        params = {'botnav': Nav(SpeechBot()), 'user_id': user_id, 'model': model, 'input': data}
+        return json.loads(asyncio.run(ReplicateAgentTool().execute(conversation, params)))
+
+    [audio_id] = use('or/grok-voice-tts', text='hi')['audio_ids']
+    assert requests.pop() == ('speech', {
+        'model': 'x-ai/grok-voice-tts-1.0', 'input': 'hi', 'response_format': 'mp3', 'voice': 'eve'
+    })
+    assert conversation.get_cached_data(audio_id) == b'sound'
+    [audio_id] = use('or/gemini-3.8-flash-tts', text='hi', instructions='sadly')['audio_ids']
+    assert requests.pop()[1]['response_format'] == 'wav'
+    assert sounds == [('speech.mp3', b'sound'), ('speech.mp3', b'ID3sound')] and not run.calls
+
+    assert use('or/scribe-v3', audio_file=audio_id, language='el')['text'] == 'hello' and texts == ['hello']
+    kind, data = requests.pop()
+    assert kind == 'transcriptions' and data['input_audio']['format'] == 'mp3' and data['language'] == 'el'
+    with pytest.raises(ToolError, match='links'):
+        use('or/scribe-v3', audio_file='https://site.test/a.mp3')
+    with pytest.raises(ToolError, match='not available'):
+        use('gpt-4o-transcribe', audio_file=audio_id)
+    status = 500
+    with pytest.raises(ToolError, match='500'):
+        use('or/eleven-v4-turbo', text='hi')
+
+    file = replicate_module.BytesIO(b'sound')
+    file.name = 'voice.mp4'
+    status = 200
+    assert asyncio.run(speech_models.transcribe('or/scribe-v3', file)) == 'hello'
+    assert requests[-1][1]['input_audio'] == {'data': 'c291bmQ=', 'format': 'm4a'}
+
+
+def test_providers_of_speech(run, monkeypatch):
+    """Models of OpenRouter are not in the list of Replicate, and every provider has its own access"""
+    assert not any(x.startswith('or/') for x in REPLICATE_MODELS)
+    assert all(x.startswith('or/') == (y['provider'] == 'openrouter') for x, y in SPEECH_MODELS.items())
+    everything = speech_models.get_transcription_models(1)
+    assert {'gpt-4o-transcribe', 'or/scribe-v3'} < set(everything)
+    only_openrouter = [x for x in everything if x.startswith('or/')]
+    assert speech_models.get_transcription_models(3) == only_openrouter
+    monkeypatch.setattr(speech_models.config, 'OPENROUTER_API_KEY', None)
+    assert speech_models.get_transcription_models(1) == ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe']
+    assert not speech_models.get_speech_models(3)
 
 
 def test_link_expires(monkeypatch):

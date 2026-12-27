@@ -32,6 +32,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'music_model': 'lyria-4',
     'tts_model': 'speech-2.8-turbo',  # also reads aloud in the Greek app
     'stt_model': 'whisper-1',  # recognizes voice messages
+    # In calls with the model of the chat, speed is the most important there
+    'call_tts_model': 'or/eleven-flash-v2.5',
+    'call_stt_model': 'or/scribe-v3',
     'interests_token': '',  # gives access to the account of the user in Interests
     'interests_enabled': True,  # can be switched off without removing the token
     'greek_level': 'A2',

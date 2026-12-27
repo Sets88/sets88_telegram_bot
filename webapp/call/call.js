@@ -33,7 +33,7 @@ async function loadModels() {
     try { choice = JSON.parse(localStorage.getItem(CHOICE_KEY)) || {}; } catch { /* the defaults are used */ }
     el('noisy').checked = Boolean(choice.noisy);
     try {
-        const options = await (await fetch('api/models')).json();
+        const options = await (await fetch('api/models', { headers: { 'X-Telegram-Init-Data': tg?.initData || '' } })).json();
         models = options.models;
         el('limit').textContent = `Up to ${options.max_minutes} min per call. `;
         el('model').replaceChildren(...models.map(x => new Option(x.title + (x.photos ? ' · sees photos' : ''), x.id)));
@@ -76,7 +76,7 @@ async function startCall() {
             current.stream = stream;
             if (call !== current) stream.getTracks().forEach(x => x.stop());
         }, () => {});
-        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=4')]);
+        await Promise.all([microphone, context.audioWorklet.addModule('worklet.js?a=5')]);
         if (call !== current) return;
 
         const node = new AudioWorkletNode(context, 'call', { outputChannelCount: [1] });
@@ -119,6 +119,8 @@ function connect(current, node) {
         const event = JSON.parse(data);
         if (event.type === 'started') onStarted(current, event);
         else if (event.type === 'interrupted') node.port.postMessage('clear');
+        else if (event.type === 'hold') node.port.postMessage({ paused: true });
+        else if (event.type === 'resume') node.port.postMessage({ paused: false });
         else if (event.type === 'answer') {
             current.skipping = false;
             showState(current);
@@ -133,9 +135,10 @@ function connect(current, node) {
     };
 }
 
-function onStarted(current, { limit, ahead }) {
+function onStarted(current, { limit, ahead, pause }) {
     current.started = true;
     current.node.port.postMessage({ ahead });
+    if (pause) current.node.port.postMessage({ hold: pause });
     const start = Date.now();
     const tick = () => {
         el('timer').textContent = `${formatTime((Date.now() - start) / 1000)} / ${formatTime(limit)}`;
@@ -170,6 +173,7 @@ function interrupt() {
     current.node.port.postMessage('clear');
     // The rest of the answer is still coming, the model stops when it hears the user
     current.skipping = true;
+    if (current.socket?.readyState === WebSocket.OPEN) current.socket.send('{"type":"interrupt"}');
     clearTimeout(current.skipTimer);
     current.skipTimer = setTimeout(() => { current.skipping = false; }, 8000);
     setStatus('Go ahead');
