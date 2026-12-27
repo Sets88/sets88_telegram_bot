@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from types import SimpleNamespace
 
 import aiohttp
@@ -16,6 +17,7 @@ import config
 import llm_module
 import webapp_server
 from lib import live_call
+from lib.utils import mask_secrets
 from live_call_module import LiveCallWebApp, handle_chat_message
 from test_web_security import make_init_data
 
@@ -487,6 +489,42 @@ def test_log(monkeypatch, caplog):
         'has given no answer', 'without a request', 'is failed: {"error": "quota"}', 'the user has hung up', "'some.new.event': 1"
     ):
         assert text in caplog.text, text
+
+
+def test_secrets_are_masked(monkeypatch, caplog):
+    async def ask(call, request):
+        return 'The network Home has got 12345678' if 'Wi-Fi' in request else 'It is sunny'
+    monkeypatch.setattr(live_call.LiveCall, '_ask_llm', ask)
+    call = live_call.LiveCall.__new__(live_call.LiveCall)
+    with caplog.at_level(logging.INFO, logger='bot'):
+        assert '12345678' in asyncio.run(call._do_task('QR code for Wi-Fi Home, 12345678 is the password'))
+        asyncio.run(call._do_task('What is the weather?'))
+    assert '12345678' not in caplog.text and '*** Wi-Fi *** password ***' in caplog.text
+    assert 'What is the weather?' in caplog.text and 'It is sunny' in caplog.text
+
+
+@pytest.mark.parametrize('text,masked', [
+    ('PASSWORD_hunter2', '*** PASSWORD ***'), ('tokenabc123', '*** token ***'), ('homewifi2024', '*** wifi ***'),
+    ('ключ123', '*** ключ ***'), ('my pin: 1234', '*** pin ***'),
+])
+def test_secret_joined_to_the_word_is_masked(text, masked):
+    assert mask_secrets(text) == masked
+
+
+@pytest.mark.parametrize('text', [
+    'пароль от вайфая солнце', 'κωδικός: солнце', 'мой пин солнце', 'My PASSWORDS: солнце',
+    'пинкод солнце', 'pincode солнце', 'pin_code: солнце', 'db_pwd=солнце',
+    json.dumps({'value': 'пароль'}) + ' солнце', json.dumps(json.dumps({'value': 'пароль'})) + ' солнце'
+])
+def test_words_about_secrets(text):
+    assert 'солнце' not in mask_secrets(text) and mask_secrets('Shopping: a monkey') == 'Shopping: a monkey'
+
+
+def test_long_run_of_backslashes_is_fast():
+    started = time.monotonic()
+    text = '\\' * 100_000
+    assert mask_secrets(text) == text
+    assert time.monotonic() - started < 2  # it was 26 seconds
 
 
 def test_split_update():

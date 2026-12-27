@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import datetime
 from html import unescape
 from time import time
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Iterator
 from urllib.parse import unquote
 
 from lib.agent_loop import run_agent_loop
@@ -22,6 +22,7 @@ from lib.llm.openai_provider import (
 )
 from lib.storage import PROJECT_PATH, write_json
 from lib.structs import AIProvider, ConversationConfig, LLMModel, MessageRole, MessageType, UniversalMessage
+from lib.tool_catalog import CATALOG_TOOLS
 from logger import logger
 
 
@@ -41,6 +42,22 @@ DOCUMENT_IS_NOT_READ = (
 def _normalize_urls(text: str) -> str:
     """The same address looks different in HTML, JSON and plain text"""
     return unquote(unescape(text.replace('\\/', '/')))
+
+
+def _get_strings(value: Any) -> Iterator[str]:
+    """All strings of tool arguments. Some of them are JSON, tools decode it, so its strings are needed too"""
+    if isinstance(value, dict):
+        value = [*value.keys(), *value.values()]
+    if isinstance(value, list):
+        for item in value:
+            yield from _get_strings(item)
+    elif isinstance(value, str):
+        yield value
+        try:
+            decoded = json.loads(value, strict=False)
+        except (ValueError, RecursionError):
+            return
+        yield from _get_strings(decoded)
 
 
 class ConversationManager:
@@ -288,13 +305,15 @@ class ConversationManager:
         it has read, to send private data to somebody. A part of a known address is known too, there is nothing new in it
         """
         calls = {
-            x.tool_call_id: _normalize_urls(json.dumps(x.tool_call_params, ensure_ascii=False))
+            x.tool_call_id: '\n'.join(map(_normalize_urls, _get_strings(x.tool_call_params)))
             for x in self.messages if x.content_type == MessageType.TOOL_USE
         }
         # Text and what the model wrote itself to get it: a tool can repeat its arguments, for example in an error
         sources = [(_normalize_urls(x), '') for x in self.found_urls]
         for message in self.messages:
             if message.content_type == MessageType.TOOL_RESULT:
+                if message.content.startswith('ERROR: '):
+                    continue  # it is about the arguments, there is nothing found in it
                 sources.append((_normalize_urls(message.content), calls.get(message.tool_call_id, '')))
             elif message.content_type == MessageType.TEXT and message.role == MessageRole.USER:
                 sources.append((_normalize_urls(message.content), ''))
@@ -309,7 +328,7 @@ class ConversationManager:
         for tool in self.config.tools or []:
             if tool.type == 'function' and tool.name == tool_name:
                 return tool
-        return None
+        return CATALOG_TOOLS.get(tool_name)
 
     def get_tool_names(self) -> list[str]:
         return [tool.name for tool in self.config.tools or [] if tool.type == 'function']

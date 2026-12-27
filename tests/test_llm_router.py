@@ -88,6 +88,13 @@ def router(monkeypatch, tmp_path):
     return SimpleNamespace(nav=nav, prepare=prepare)
 
 
+def get_names(request):
+    """Tools which are sent, and the ones from the list of rare tools"""
+    names = {x['name'] for x in request['tools']}
+    details = next((x['description'] for x in request['tools'] if x['name'] == 'get_tool_details'), '')
+    return names, {x[2:].split(':')[0] for x in details.split('\n') if x.startswith('- ')}
+
+
 def test_chart_and_answer(router):
     call = ToolCall('1', 'show_chart', {'chart_type': 'bar', 'title': 'T', 'labels': ['a'], 'series': {'S': [1]}})
     _, requests = router.prepare([['Look:', call], ['It ', 'grows']])
@@ -96,8 +103,9 @@ def test_chart_and_answer(router):
     methods = [x[0] for x in router.nav.bot.sent if not x[0].endswith('draft')]
     assert methods == ['send_rich_message', 'send_widget', 'send_rich_message']
     assert router.nav.bot.texts() == ['Look:', 'It grows']
-    names = [x['name'] for x in requests[0]['tools']]
-    assert 'show_chart' in names and 'show_widget' in names and 'subagent' not in names
+    names, rare = get_names(requests[0])
+    assert {'show_chart', 'show_widget', 'create_qr_code'} <= rare and not names & rare and 'run_tool' in names
+    assert requests[0]['cache_control'] == {'type': 'ephemeral'}
     assert 'GitHub Flavored Markdown' in requests[0]['system']
 
 
@@ -110,7 +118,7 @@ def test_disabled_features_are_hidden_from_the_model(router):
 
     _, requests = router.prepare([['hello']])
     asyncio.run(scenario())
-    assert not {'show_chart', 'show_widget'} & {x['name'] for x in requests[0]['tools']}
+    assert not {'show_chart', 'show_widget'} & set.union(*get_names(requests[0]))
     assert 'GitHub' not in requests[0]['system']
     assert [x[0] for x in router.nav.bot.sent] == ['send_message']
     assert any('Charts ❌' in x for x in router.nav.buttons[-1][1])
@@ -127,8 +135,8 @@ def test_widgets_are_hidden_when_the_library_is_old(router):
     router.nav.bot = OldBot()
     _, requests = router.prepare([['hello']])
     asyncio.run(LLMRouter.chat_message_handler(router.nav, make_message('hi')))
-    names = {x['name'] for x in requests[0]['tools']}
-    assert 'show_widget' not in names and 'show_chart' in names
+    _, rare = get_names(requests[0])
+    assert 'show_widget' not in rare and 'show_chart' in rare
 
 
 def test_error_keeps_the_question_and_can_be_retried(router):

@@ -228,7 +228,13 @@ class OpenAIInstance:
 
 
 class OpenRouterConverter(OpenAIConverter):
-    pass
+    def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
+        request_data = super().get_request_parameters(extra_params)
+        settings = self.conversation_manager.config
+        if settings.model.name.lstrip('~').startswith('anthropic/') and not settings.one_off:
+            # Other models are cached by themselves
+            request_data['extra_body'] = {'cache_control': {'type': 'ephemeral'}}
+        return request_data
 
 
 class OpenRouterInstance(OpenAIInstance):

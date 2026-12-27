@@ -12,10 +12,12 @@ import json
 import time
 from collections import Counter
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
 from lib.structs import MessageRole, MessageType, ToolError, ToolTargetError
+from lib.tool_catalog import ToolDetailsAgentTool, check_arguments, parse_arguments, unwrap_call
+from lib.utils import has_secrets, mask_secrets
 from logger import logger
 
 if TYPE_CHECKING:
@@ -72,16 +74,6 @@ class ProviderTurn(abc.ABC):
         pass
 
 
-def parse_arguments(raw: str | None) -> tuple[dict[str, Any], str | None]:
-    try:
-        arguments = json.loads(raw) if raw else {}
-    except ValueError as exc:
-        return {}, f'arguments are not a valid JSON: {exc}'
-    if not isinstance(arguments, dict):
-        return {}, 'arguments must be a JSON object'
-    return arguments, None
-
-
 class ToolGuard:
     """Executes tools and doesn't let the model repeat calls which make no sense"""
     def __init__(self) -> None:
@@ -94,15 +86,18 @@ class ToolGuard:
     def exhausted(self) -> bool:
         return self.refused >= MAX_REFUSED_CALLS
 
-    def _refuse(self, call: ToolCall, text: str, is_error: bool) -> ToolResult:
+    def _refuse(self, call: ToolCall, text: str, is_error: bool, is_secret: bool = False) -> ToolResult:
         self.refused += 1
-        logger.warning(f'Tool call {call.name} refused: {text[:200]}')
+        logger.warning(f'Tool call {call.name} refused: {mask_secrets(text, is_secret)[:200]}')
         return ToolResult(text, is_error)
 
     async def run(self, conversation: 'ConversationManager', call: ToolCall, extra_params: dict[str, Any]) -> ToolResult:
+        original, call = call, unwrap(call)
         tool = conversation.get_tool(call.name)
-        key = (call.name, json.dumps(call.arguments, sort_keys=True, default=str))
+        # Broken arguments are all empty, only the errors differ
+        key = (call.name, json.dumps([call.arguments, call.error], sort_keys=True, default=str))
         previous = self.finished.get(key)
+        is_secret = _is_secret(tool, call)
 
         if self.failures[call.name] >= MAX_TOOL_FAILURES:
             return self._refuse(
@@ -112,15 +107,15 @@ class ToolGuard:
         if previous and not previous.is_error and not tool.repeatable:
             return self._refuse(
                 call, 'This exact call was already executed, do not repeat it, answer the user. '
-                f'Its result was: {previous.content}', False
+                f'Its result was: {previous.content}', False, is_secret
             )
         if previous and previous.is_error and self.attempts[key] >= 2:
             return self._refuse(
                 call, 'This exact call has already failed twice, do not repeat it. '
-                f'The error was: {previous.content}', True
+                f'The error was: {previous.content}', True, is_secret
             )
 
-        result = await self._execute(conversation, tool, call, extra_params)
+        result = await self._execute(conversation, tool, call, extra_params, is_checked=call is original)
         self.attempts[key] += 1
         self.finished[key] = result
         if not result.is_error:
@@ -129,7 +124,9 @@ class ToolGuard:
             self.failures[call.name] += 1
         return result
 
-    async def _execute(self, conversation, tool, call: ToolCall, extra_params: dict[str, Any]) -> ToolResult:
+    async def _execute(
+        self, conversation, tool, call: ToolCall, extra_params: dict[str, Any], is_checked: bool
+    ) -> ToolResult:
         if tool is None:
             names = ', '.join(conversation.get_tool_names())
             return ToolResult(f'Unknown tool {call.name}. Available tools: {names}', True)
@@ -138,8 +135,14 @@ class ToolGuard:
         if not tool.is_enabled(conversation, extra_params):
             # The model has seen it in the previous messages
             return ToolResult(f'{call.name} is switched off by the user or not available, do not call it again', True)
+        is_secret = _is_secret(tool, call)
+        problem = None if is_checked else check_arguments(tool, call.arguments, conversation, extra_params)
+        if problem:
+            logger.warning(f'Tool {call.name}: {mask_secrets(problem, is_secret)[:200]}')
+            return ToolResult(problem, True)
 
-        logger.info(f'Executing tool {call.name} with arguments {str(call.arguments)[:500]}')
+        arguments = 'hidden' if tool.private else mask_secrets(str(call.arguments))[:500]
+        logger.info(f'Executing tool {call.name} with arguments {arguments}')
         started = time.monotonic()
         try:
             # extra_params are the last: the model must not be able to override user_id
@@ -147,10 +150,11 @@ class ToolGuard:
                 tool.execute(conversation, call.arguments | extra_params), timeout=tool.timeout
             )
             content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
-            logger.info(f'Tool {call.name} finished in {time.monotonic() - started:.1f}s: {content[:300]!r}')
+            text = mask_secrets(content, is_secret)[:300]
+            logger.info(f'Tool {call.name} finished in {time.monotonic() - started:.1f}s: {text!r}')
             return ToolResult(content)
         except ToolError as exc:
-            logger.warning(f'Tool {call.name} failed: {exc}')
+            logger.warning(f'Tool {call.name} failed: {mask_secrets(str(exc), is_secret)}')
             return ToolResult(f'ERROR: {exc}', True, is_tool_broken=not isinstance(exc, ToolTargetError))
         except TimeoutError:
             logger.warning(f'Tool {call.name} timed out')
@@ -160,12 +164,23 @@ class ToolGuard:
             return ToolResult(f'ERROR: {call.name} failed because of an internal error ({type(exc).__name__})', True)
 
 
+def _is_secret(tool, call: ToolCall) -> bool:
+    """Then its result is secret too, even without words about passwords"""
+    return bool(tool and tool.private) or has_secrets(str(call.arguments))
+
+
+def unwrap(call: ToolCall) -> ToolCall:
+    """The conversation keeps the call as the model has made it, everything else works with the real tool"""
+    name, arguments, error = unwrap_call(call.name, call.arguments)
+    return call if name == call.name else replace(call, name=name, arguments=arguments, error=call.error or error)
+
+
 def split_calls(conversation: 'ConversationManager', calls: list[ToolCall]) -> list[list[ToolCall]]:
     """Calls of one group are executed at once. The order is kept: a change may be between two reads"""
     groups: list[list[ToolCall]] = []
     can_join = False
     for call in calls:
-        tool = conversation.get_tool(call.name)
+        tool = conversation.get_tool(unwrap(call).name)
         is_parallel = bool(tool and tool.parallel)
         if is_parallel and can_join and len(groups[-1]) < MAX_PARALLEL_CALLS:
             groups[-1].append(call)
@@ -236,7 +251,10 @@ async def run_agent_loop(
         used_tools = True
         results: list[tuple[ToolCall, ToolResult]] = []
         for group in split_calls(conversation, result.tool_calls):
-            await _notify(extra_params.get('status_callback'), group[0].name)
+            names = [unwrap(x).name for x in group]
+            # Reading of the details is not the work itself
+            name = next((x for x in names if x != ToolDetailsAgentTool.name), names[0])
+            await _notify(extra_params.get('status_callback'), name)
             group_results = await asyncio.gather(*(guard.run(conversation, x, extra_params) for x in group))
             results.extend(zip(group, group_results))
 

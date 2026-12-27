@@ -1,6 +1,9 @@
 """Real SDK clients talk to a local server which streams answers like the providers do"""
 import asyncio
 import json
+import logging
+from types import SimpleNamespace
+from typing import Literal
 
 import anthropic
 import ollama
@@ -11,6 +14,8 @@ from openai import AsyncOpenAI
 
 from lib import agent_loop, llm
 from lib.agents import AgentTool, AntropicWebSearchAgentTool, OpenAiWebSearchAgentTool, SubAgentTool
+from lib.llm.anthropic_provider import AnthropicConverter
+from lib.llm.openai_provider import OpenRouterConverter
 from lib.structs import AIProvider, LLMModel, MessageRole, MessageType, ToolError, ToolParameter, ToolTargetError
 
 
@@ -156,6 +161,88 @@ def run(provider, script, tools=(), conversation=None, scenario=None):
             chunks = [x async for x in conv.make_request({'user_id': 1})]
             return chunks, conv, server
     return asyncio.run(main())
+
+
+class RareTool(EchoTool):
+    name = 'rare'
+    description = 'the long description'
+    summary = 'one line'
+    schema = {
+        **EchoTool.schema,
+        'kind': ToolParameter(name='kind', description='kind', ptype=Literal['a', 'b'], required=False)
+    }
+
+
+def use(**kwargs):
+    return {'name': 'run_tool', 'input': kwargs}
+
+
+@pytest.mark.parametrize('provider', PROVIDERS)
+def test_rare_tool(provider):
+    tool = RareTool()
+    statuses = []
+
+    async def scenario(conversation):
+        async def status(name):
+            statuses.append(name)
+        return [x async for x in conversation.make_request({'user_id': 1, 'status_callback': status})]
+    chunks, conversation, server = run(provider, [
+        {'calls': [{'name': 'get_tool_details', 'input': {'names': ['rare']}}]},
+        {'calls': [use(name='rare', arguments={'text': 'a', 'user_id': 2})]},
+        {'text': ['done']}
+    ], [EchoTool(), tool], scenario=scenario)
+    assert chunks[-1] == 'done' and statuses == ['get_tool_details', 'rare']
+    # The model can't replace the user
+    assert [(x['text'], x['user_id']) for x in tool.calls] == [('a', 1)]
+    first = json.dumps(server.requests[0]['tools'])
+    assert 'one line' in first and 'the long description' not in first and first == json.dumps(server.requests[2]['tools'])
+    results = [x.content for x in conversation.messages if x.content_type == MessageType.TOOL_RESULT]
+    assert 'the long description' in results[0] and '"text"' in results[0] and results[1] == 'echo a'
+    # The conversation has the calls as they were made, the provider doesn't know the others
+    assert [x.tool_name for x in conversation.messages if x.content_type == MessageType.TOOL_USE] == ['get_tool_details', 'run_tool']
+
+
+@pytest.mark.parametrize('one_off', [False, True])
+def test_claude_is_asked_to_cache(one_off):
+    conversation = make_conversation(AIProvider.ANTHROPIC, [EchoTool()])
+    conversation.set_config_param('one_off', one_off)
+    assert ('cache_control' in AnthropicConverter(conversation).get_request_parameters({'user_id': 1})) != one_off
+    for name, is_claude in (('~anthropic/claude-haiku-latest', True), ('anthropic/claude', True), ('~google/gemini', False)):
+        conversation.set_model(LLMModel(AIProvider.OPENROUTER, name))
+        data = OpenRouterConverter(conversation).get_request_parameters({'user_id': 1})
+        assert ('extra_body' in data) == (is_claude and not one_off)
+
+
+def test_wrong_calls_of_rare_tools():
+    tool = RareTool()
+    conversation = make_conversation(AIProvider.ANTHROPIC, [EchoTool(), tool])
+
+    def execute(tool_name='run_tool', /, **arguments):
+        call = agent_loop.ToolCall('1', tool_name, arguments)
+        return asyncio.run(agent_loop.ToolGuard().run(conversation, call, {'user_id': 1}))
+
+    for arguments, error in (({}, 'text is required'), ({'text': 'a', 'kind': 'c'}, 'kind has to be one of: a, b')):
+        result = execute(name='rare', arguments=arguments)
+        assert result.is_error and error in result.content and 'the long description' in result.content
+    assert not tool.calls
+    for arguments in ({'arguments': '{"text": "a"}'}, {'text': 'a'}, {'arguments': {'text': 'a', 'kind': 'b'}}):
+        assert execute(name='rare', **arguments).content == 'echo a'
+    assert 'Unknown tool absent' in execute(name='absent', arguments={}).content
+    assert execute(arguments={}).is_error and execute(name='run_tool', arguments={}).is_error
+    assert 'available: rare' in execute('get_tool_details', names=['absent']).content
+
+    # The model has to know that the arguments were broken, not missing
+    guard = agent_loop.ToolGuard()
+    for broken in ('{"text": "a "b""}', '{"text": "a', '["a"]'):
+        call = agent_loop.ToolCall('1', 'run_tool', {'name': 'rare', 'arguments': broken})
+        result = asyncio.run(guard.run(conversation, call, {'user_id': 1}))
+        assert result.is_error and 'JSON' in result.content and 'required' not in result.content
+    assert not guard.refused
+
+    guard = agent_loop.ToolGuard()
+    call = agent_loop.ToolCall('1', 'run_tool', {'name': 'rare', 'arguments': {'text': 'x'}})
+    results = [asyncio.run(guard.run(conversation, call, {'user_id': 1})) for _ in range(2)]
+    assert 'already executed' in results[1].content
 
 
 @pytest.mark.parametrize('provider', PROVIDERS)
@@ -405,3 +492,31 @@ def test_one_question():
     assert server.requests[0]['output_config'] == {'effort': 'low'}
     assert server.requests[1]['output_config']['format'] == {'type': 'json_schema', 'schema': schema}
     assert server.requests[0]['fallbacks'] == 'default' and 'thinking' not in server.requests[0]
+
+
+@pytest.mark.parametrize('text,private,is_logged', [
+    ('Wi-Fi password is 12345678', False, False), ('12345678', True, False), ('12345678', False, True)
+])
+@pytest.mark.parametrize('failing', [False, True])
+def test_secrets_of_tools_are_not_logged(caplog, text, private, is_logged, failing):
+    class Tool(EchoTool):
+        async def execute(self, conversation, params):
+            if failing:
+                raise ToolError('bad value 12345678')
+            return 'saved 12345678'
+
+        def is_enabled(self, conversation, extra_params):
+            return True
+
+    tool = Tool()
+    tool.private = private
+    conversation = SimpleNamespace(get_tool=lambda name: tool, get_tool_names=lambda: ['echo'])
+    guard = agent_loop.ToolGuard()
+
+    async def scenario():
+        for _ in range(3):  # the repeated call is refused with the previous result
+            result = await guard.run(conversation, agent_loop.ToolCall('1', 'echo', {'text': text}), {})
+            assert '12345678' in result.content
+    with caplog.at_level(logging.INFO, logger='bot'):
+        asyncio.run(scenario())
+    assert guard.refused and ('12345678' in caplog.text) == is_logged

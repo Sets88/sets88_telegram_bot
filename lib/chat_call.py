@@ -18,8 +18,9 @@ import aiohttp
 from lib.agents import AgentTool
 from lib.live_call import SLOW_TASK, LiveCall, SendToChatTool, running_tasks
 from lib.llm import ConversationManager, MessageRole, MessageType
-from lib.speech_models import get_call_model
+from lib.speech_models import get_call_model, get_voices
 from lib.structs import UniversalMessage
+from lib.tool_catalog import ToolDetailsAgentTool
 from lib.user_settings import get_settings
 from lib.voice_api import RATE, VoiceApi, make_wav
 from logger import logger
@@ -81,7 +82,7 @@ class SlowTool(AgentTool):
     def __init__(self, tool: AgentTool, call: 'ChatCall') -> None:
         self.tool = tool
         self.call = call
-        for name in ('type', 'providers', 'name', 'description', 'schema', 'params', 'parallel', 'repeatable'):
+        for name in ('type', 'providers', 'name', 'description', 'schema', 'params', 'parallel', 'repeatable', 'private', 'summary'):
             setattr(self, name, getattr(tool, name))
         self.timeout = None
 
@@ -90,6 +91,12 @@ class SlowTool(AgentTool):
 
     def for_request(self, manager: ConversationManager, params: dict[str, Any]) -> AgentTool:
         return self.tool.for_request(manager, params)
+
+    def get_summary(self, manager: ConversationManager, params: dict[str, Any]) -> str:
+        return self.tool.get_summary(manager, params)
+
+    def describe_part(self, name: str, params: dict[str, Any]) -> str | None:
+        return self.tool.describe_part(name, params)
 
     async def execute(self, conversation: ConversationManager, params: dict[str, Any]) -> Any:
         job = asyncio.create_task(asyncio.wait_for(self.tool.execute(conversation, params), self.tool.timeout))
@@ -148,7 +155,8 @@ class ChatCall(LiveCall):
 
     @classmethod
     def get_voices(cls, user_id: int | None) -> dict[str, str]:
-        return get_call_model(get_settings(user_id)['call_tts_model'] if user_id else None, 'is_speech')['voices']
+        model = get_call_model(user_id, get_settings(user_id)['call_tts_model'], 'is_speech') if user_id else None
+        return get_voices(model) if model else {'default': ''}
 
     # The model
 
@@ -170,7 +178,10 @@ class ChatCall(LiveCall):
     async def _connect(self) -> str:
         settings = get_settings(self.user_id)
         async with aiohttp.ClientSession() as session:
-            self.api = VoiceApi(session, settings['call_tts_model'], settings['call_stt_model'])
+            self.api = VoiceApi(
+                session, get_call_model(self.user_id, settings['call_tts_model'], 'is_speech'),
+                get_call_model(self.user_id, settings['call_stt_model'], 'is_transcription'), self.language
+            )
             try:
                 return await self._talk()
             finally:
@@ -248,7 +259,7 @@ class ChatCall(LiveCall):
             if text is None and not self._can_listen(sound):
                 self.phrase.clear()
                 await self._release()
-                self.chat.send_text('⚠️ Could not recognize the speech, say it once again')
+                self.chat.send_text('⚠️ Could not recognize the speech. If it happens again, choose another recognition model in Capabilities')
                 return
 
             is_busy = self._is_busy()
@@ -274,8 +285,14 @@ class ChatCall(LiveCall):
         return self.brain.config.model.audio and len(sound) < MAX_SPOKEN * BYTES_PER_SECOND
 
     async def _recognize(self, sound: bytes) -> str | None:
+        started = time.monotonic()
         try:
-            return await self.api.recognize(sound)
+            text = await self.api.recognize(sound)
+            logger.info(
+                f'Chat call: {len(text)} characters are recognized in {len(sound) / BYTES_PER_SECOND:.1f}s of sound, '
+                f'it took {time.monotonic() - started:.1f}s'
+            )
+            return text
         except Exception as exc:
             logger.error(f'Chat call has not recognized the speech: {type(exc).__name__}: {exc}')
             return None
@@ -335,6 +352,8 @@ class ChatCall(LiveCall):
                         sounds.put_nowait((phrase, parts))
                         group.create_task(self._speak(phrase, parts, limit))
                 sounds.put_nowait(None)
+            if not turn.length and any(x.isalnum() for phrase, _ in turn.phrases for x in phrase):
+                self.chat.send_text('⚠️ Could not read the answer aloud. If it happens again, choose another voice model in Capabilities')
         except* Exception as errors:
             exc = errors.exceptions[0]
             logger.error(f'Answer of a chat call has failed: {type(exc).__name__}: {str(exc)[:500]}')
@@ -420,17 +439,21 @@ class ChatCall(LiveCall):
             self._on_phrase_end()
 
     async def _on_tool(self, name: str) -> None:
-        if self.turn:
+        # The model only reads a description, the user may still go on with the phrase
+        if self.turn and name != ToolDetailsAgentTool.name:
             self._show(self.turn)
             await self._notify('working', active=True)
 
     def _forget(self, turn: Turn) -> None:
         messages = self.brain.messages
         start = next((i for i, x in enumerate(messages) if x is turn.message), len(messages))
+        # Only descriptions of tools could be read before the turn is shown, they go away with the answer
+        tool_types = (MessageType.TOOL_USE, MessageType.TOOL_RESULT)
         messages[start:] = [
             x for x in messages[start:]
             # What is written in the chat stays, only speech will come again
-            if not (x is turn.message and turn.sound) and not (x.role == MessageRole.ASSISTANT and x.content_type == MessageType.TEXT)
+            if not (x is turn.message and turn.sound) and x.content_type not in tool_types
+            and not (x.role == MessageRole.ASSISTANT and x.content_type == MessageType.TEXT)
         ]
 
     async def _interrupt(self) -> None:

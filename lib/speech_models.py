@@ -6,10 +6,14 @@ list, names of the models of OpenRouter start with `or/`, like the names of its 
 import asyncio
 import base64
 import os
+import re
+import threading
+import time
 from io import BytesIO
 from typing import Any
 
 import httpx
+from replicate.exceptions import ModelError, ReplicateError
 from telebot.util import smart_split
 
 import config
@@ -17,11 +21,13 @@ import replicate_module
 from lib.audio import convert_to_mp3
 from lib.permissions import get_allowed_replicate_models
 from lib.structs import ToolError
+from logger import logger
 from telebot_nav import TeleBotNav
 
 
 OPENROUTER_URL = 'https://openrouter.ai/api/v1'
 OPENROUTER_TIMEOUT = 300
+REFUSED_LANGUAGE_LIFETIME = 3600  # seconds, then the language is tried again
 AUDIO_FORMATS = {'mp4': 'm4a', 'oga': 'ogg'}
 
 ELEVENLABS_VOICES = {
@@ -53,9 +59,23 @@ def _make_voice_model(
     }
 
 
+TRANSCRIPTION: dict[str, Any] = {
+    'is_transcription': True,
+    'input_type': 'audio',
+    'input_field': 'audio_file',
+    'output_type': 'text',
+    'available_params': {
+        'language': {
+            'type': 'str',
+            'description': 'Two-letter code of the language of the audio, like ru or el, makes the result more accurate'
+        }
+    }
+}
+
+
 def _make_recognition_model(model_id: str, description: str) -> dict[str, Any]:
     return {
-        **replicate_module.OPENAI_TRANSCRIPTION, 'provider': 'openrouter', 'model_id': model_id,
+        **TRANSCRIPTION, 'provider': 'openrouter', 'model_id': model_id,
         'description': f'{description}: a text of an audio file, links are not accepted'
     }
 
@@ -96,6 +116,12 @@ SPEECH_MODELS: dict[str, dict[str, Any]] = {
 }
 
 
+REFUSAL_WORDS = re.compile(r'language|unsupported|not supported', re.I)
+
+# (model, code of the language) -> until when it is not sent
+_refused_languages: dict[tuple[str, str], float] = {}
+
+
 class SpeechFile:
     """Looks like a file of Replicate, but there is no link to it"""
     name = 'speech.mp3'
@@ -126,15 +152,31 @@ def get_transcription_models(user_id: int) -> list[str]:
     return _get_available(user_id, 'is_transcription')
 
 
-def get_call_models(kind: str) -> list[str]:
-    """Calls need the sound in parts, only OpenRouter gives it"""
-    return [name for name, model in OPENROUTER_MODELS.items() if model.get(kind)]
+def get_call_models(user_id: int, kind: str) -> list[str]:
+    """Models of OpenRouter are the first: they give the sound in parts, so the answer starts much earlier"""
+    return sorted(_get_available(user_id, kind), key=lambda x: SPEECH_MODELS[x]['provider'] == 'replicate')
 
 
-def get_call_model(name: str | None, kind: str) -> dict[str, Any]:
-    """An unknown model is replaced with the fastest one"""
-    names = get_call_models(kind)
-    return OPENROUTER_MODELS[name if name in names else names[0]]
+def get_call_model(user_id: int, name: str, kind: str) -> str | None:
+    """A model which is not available is replaced with the first one"""
+    names = get_call_models(user_id, kind)
+    return name if name in names else next(iter(names), None)
+
+
+def can_talk(user_id: int) -> bool:
+    """There is everything for a call with a model which can't talk by itself"""
+    return all(get_call_models(user_id, x) for x in ('is_speech', 'is_transcription'))
+
+
+def get_voices(model_name: str) -> dict[str, str]:
+    """Name -> description, the first one is the default"""
+    model = SPEECH_MODELS[model_name]
+    if 'voices' in model:
+        return model['voices']
+    param = model['available_params'].get('voice')
+    if not param:
+        return {'default': ''}
+    return dict.fromkeys([param['default'], *param['options']], '')
 
 
 def accepts_audio(user_id: int) -> bool:
@@ -181,20 +223,66 @@ def _execute_openrouter(model: dict[str, Any], input_data: dict[str, Any]) -> Sp
     return [str(answer.get('text') or '')]
 
 
-def execute(model_name: str, input_data: dict[str, Any]) -> Any:
-    """Blocks. Speech is a link, a file of Replicate or SpeechFile, a recognized text may come in parts"""
+def execute(model_name: str, input_data: dict[str, Any], stop: threading.Event | None = None) -> Any:
+    """Blocks. Speech is a link, a file of Replicate or SpeechFile, a recognized text may come in parts. `stop` is only for Replicate"""
     model = SPEECH_MODELS[model_name]
     if model['provider'] == 'replicate':
-        return replicate_module.replicate_execute(model['model_id'], input_data)
+        return replicate_module.replicate_execute(model['model_id'], input_data, stop)
     return _execute_openrouter(model, input_data)
 
 
-async def transcribe(model_name: str, audio: BytesIO, language: str | None = None) -> str:
-    input_data: dict[str, Any] = {replicate_module.get_input_field(SPEECH_MODELS[model_name]): audio}
+def transcribe_blocking(
+    model_name: str, audio: BytesIO, language: str | None = None, stop: threading.Event | None = None
+) -> str:
+    model = SPEECH_MODELS[model_name]
+    input_data = {replicate_module.get_input_field(model): audio}
     if language:
-        input_data['language'] = language
+        input_data[model.get('language_field', 'language')] = language
+    input_data = replicate_module.build_full_params(model, input_data)
     # The output is read here too, it may come in parts
-    return (await asyncio.to_thread(lambda: ''.join(execute(model_name, input_data) or []))).strip()
+    return ''.join(execute(model_name, input_data, stop) or []).strip()
+
+
+async def transcribe(model_name: str, audio: BytesIO, language: str | None = None) -> str:
+    return await asyncio.to_thread(transcribe_blocking, model_name, audio, language)
+
+
+def _may_be_refusal(exc: Exception) -> bool:
+    """The input may be wrong. ModelError is also a temporary failure of the model"""
+    return isinstance(exc, ModelError) or _is_refusal(exc)
+
+
+def _is_refusal(exc: Exception) -> bool:
+    """The input is wrong for sure, unlike a failure of the service"""
+    if isinstance(exc, ModelError):
+        return bool(REFUSAL_WORDS.search(str(exc)))
+    return isinstance(exc, ReplicateError) and exc.status in (400, 422)
+
+
+def make_call_speech(
+    model_name: str, voice: str, text: str, language: str | None, stop: threading.Event | None = None
+) -> bytes:
+    """Only for Replicate. Blocks, returns a file in the format of the model"""
+    model = SPEECH_MODELS[model_name]
+    data = {replicate_module.get_input_field(model): text, **model.get('call_params', {})}
+    if 'voice' in model['available_params']:
+        data['voice'] = voice
+    # ElevenLabs thinks that the text is English without it, the others find out the language by themselves
+    key = (model_name, language.split('-')[0]) if language and 'language_code' in model['available_params'] else None
+    hint = {'language_code': key[1]} if key and _refused_languages.get(key, 0) < time.monotonic() else {}
+    try:
+        result = execute(model_name, replicate_module.build_full_params(model, {**data, **hint}), stop)
+    except Exception as exc:
+        if not hint or not _may_be_refusal(exc) or stop and stop.is_set():
+            raise
+        logger.warning(f'{model_name} has refused a phrase with the language {key[1]}: {exc}')
+        result = execute(model_name, replicate_module.build_full_params(model, data), stop)
+        # Only now it is clear that the language was the reason. After a random failure the next phrase is sent with it again
+        if _is_refusal(exc):
+            _refused_languages[key] = time.monotonic() + REFUSED_LANGUAGE_LIFETIME
+    if isinstance(result, str):
+        return httpx.get(result, timeout=60, follow_redirects=True).raise_for_status().content
+    return result.read()
 
 
 async def execute_and_send(botnav: TeleBotNav, user_id: int, model_name: str, input_data: dict[str, Any]) -> Any:

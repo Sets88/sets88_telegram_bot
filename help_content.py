@@ -5,6 +5,7 @@ HELP_CONTENT = """
 • Streaming, rich messages, charts and HTML widgets, each can be turned off
 • Reply to a message, its quoted part or a photo to ask about it
 • Send an audio file or reply to it to make a cover or a song from it
+• Ask for a QR code: a link, contact, Wi-Fi, text
 
 **🛠 Capabilities** - What the model can do and its settings
 • Interests, web pages, app creator, images, video, music and memory, each can be switched off, nothing is deleted

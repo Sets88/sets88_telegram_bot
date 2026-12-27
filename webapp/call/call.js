@@ -6,7 +6,7 @@ const CHOICE_KEY = 'callOptions';
 const el = id => document.getElementById(id);
 let call = null;
 let models = [];
-let choice = {}; // model and the voice of every model
+let choice = {}; // model, the voice of every model and the language
 
 function setStatus(text) {
     el('status').textContent = text;
@@ -19,13 +19,14 @@ function formatTime(seconds) {
 function saveChoice() {
     choice.model = el('model').value;
     choice[choice.model] = el('voice').value;
+    choice.language = el('language').value;
     try { localStorage.setItem(CHOICE_KEY, JSON.stringify(choice)); } catch { /* not important */ }
 }
 
 function showVoices() {
     const model = models.find(x => x.id === el('model').value);
     const voices = Object.entries(model.voices);
-    el('voice').replaceChildren(...voices.map(([name, about]) => new Option(`${name} · ${about}`, name)));
+    el('voice').replaceChildren(...voices.map(([name, about]) => new Option(about ? `${name} · ${about}` : name, name)));
     if (choice[model.id] in model.voices) el('voice').value = choice[model.id];
 }
 
@@ -38,6 +39,9 @@ async function loadModels() {
         el('limit').textContent = `Up to ${options.max_minutes} min per call. `;
         el('model').replaceChildren(...models.map(x => new Option(x.title + (x.photos ? ' · sees photos' : ''), x.id)));
         if (models.some(x => x.id === choice.model)) el('model').value = choice.model;
+        const languages = options.languages || {};
+        el('language').append(...Object.entries(languages).map(([code, name]) => new Option(name, code)));
+        if (choice.language in languages) el('language').value = choice.language;
         showVoices();
     } catch (error) {
         console.error(error);
@@ -105,7 +109,9 @@ function connect(current, node) {
     current.socket = socket;
     socket.binaryType = 'arraybuffer';
     socket.onopen = () => {
-        socket.send(JSON.stringify({ init_data: tg?.initData || '', model: el('model').value, voice: el('voice').value }));
+        socket.send(JSON.stringify({
+            init_data: tg?.initData || '', model: el('model').value, voice: el('voice').value, language: el('language').value
+        }));
         current.authorized = true;
         // The microphone may stop while the page is minimized
         current.ping = setInterval(() => socket.send('{}'), PING_INTERVAL);
@@ -221,6 +227,7 @@ el('noisy').addEventListener('change', () => {
 });
 el('model').addEventListener('change', () => { showVoices(); saveChoice(); });
 el('voice').addEventListener('change', saveChoice);
+el('language').addEventListener('change', saveChoice);
 window.addEventListener('pagehide', () => endCall('The call is over'));
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || !call) return;

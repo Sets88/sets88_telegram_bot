@@ -264,6 +264,12 @@ class InterestsWriteTool(AgentTool):
 
 class SubAgentInterestsTool(SubAgentTool):
     name = 'subagent_interests'
+    summary = (
+        'the personal tracker of the user: their games, movies, TV shows, books, saved links, notes, tasks and reminders. '
+        'Any question about their own ones goes here first, not to memory or web search, even if Interests is not mentioned: '
+        '"what am I watching now", "what should I play tonight", "have I read Dune", "what do I have to do this week". '
+        'It also adds, changes and removes them: "I finished this book", "remind me about the dentist".'
+    )
     description = (
         'Works with the account of the user in Interests, their personal tracker: games, movies and TV shows (with watched '
         'episodes), books, saved links, notes with deadlines and reminders, and mixed lists. This is where the user keeps what '

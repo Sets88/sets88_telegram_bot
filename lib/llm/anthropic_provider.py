@@ -115,6 +115,7 @@ class AnthropicConverter(RequestDataConverter):
             tool_data['type'] = tool.type
         tool_data.update(tool.params or {})
         return tool_data
+
     def get_request_parameters(self, extra_params: dict[str, Any]) -> dict[str, Any]:
         conversation = self.conversation_manager
         model = conversation.config.model
@@ -131,6 +132,10 @@ class AnthropicConverter(RequestDataConverter):
             "model": model.name,
             "system": conversation.get_system_prompt(),
         }
+
+        if not conversation.config.one_off:
+            # Others do it without being asked. Without a history there is nothing to read it for
+            request_data['cache_control'] = {'type': 'ephemeral'}
 
         if model.tool_calling:
             tools = self.get_tools(extra_params)

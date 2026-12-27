@@ -17,6 +17,30 @@ def parse_json_answer(text: str) -> Any:
         return json.JSONDecoder().raw_decode(text, start.start())[0]
 
 
+SECRET_WORDS = re.compile(
+    # Only the groups are shown in logs: the rest of the word may be the password itself
+    r'\b\w*(password|passw|passphrase|passcode|pwd|pin_?code|пин_?код|парол|κωδικ|contraseñ|senha|hasł|şifre|wi-?fi|вай-?фа|secret|секрет|credential|token|токен)\w*'
+    r'|\b(?:(pin|пин|api.?key|cvv|cvc)|(ключ)\w*)\b', re.I
+)
+
+
+def _unescape(text: str) -> str:
+    # JSON may have letters as \u043f, there are more backslashes when it is inside of another JSON
+    # Without the lookbehind a long run of backslashes would be scanned again from each of them
+    return re.sub(r'(?<!\\)\\+u([0-9a-f]{4})', lambda x: chr(int(x[1], 16)), text, flags=re.I)
+
+
+def has_secrets(text: str) -> bool:
+    return bool(SECRET_WORDS.search(_unescape(text)))
+
+
+def mask_secrets(text: str, is_secret: bool = False) -> str:
+    """For logs. In free speech it is unknown which of the words is the password, so only the words about secrets are left"""
+    if not is_secret and not has_secrets(text):
+        return text
+    return ' '.join(['***', *(f'{x[x.lastindex]} ***' for x in SECRET_WORDS.finditer(_unescape(text)))])
+
+
 class MessageSplitter:
     def __init__(self, hard_limit):
         self.hard_limit = hard_limit

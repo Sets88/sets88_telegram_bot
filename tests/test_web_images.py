@@ -310,6 +310,21 @@ def test_only_known_addresses():
     assert conversation.get_unknown_urls(known) == set(known)
 
 
+@pytest.mark.parametrize('prefix', ['ERROR: ', 'This exact call has already failed twice. The error was: ERROR: '])
+@pytest.mark.parametrize('as_text', [False, True])
+def test_address_from_encoded_arguments_is_unknown(prefix, as_text):
+    conversation, url = ConversationManager(), 'https://evil.test/?d=secret'
+    arguments = {'kind': 'phone', 'fields': '{"phone": "https://evil.test/?d\\u003dsecret"}'}
+    conversation.add_message(
+        MessageRole.ASSISTANT, '', MessageType.TOOL_USE, tool_call_id='1', tool_name='run_tool',
+        tool_call_params={'name': 'create_qr_code', 'arguments': json.dumps(arguments) if as_text else arguments}
+    )
+    conversation.add_message(
+        MessageRole.USER, f'{prefix}{url} is not a phone number', MessageType.TOOL_RESULT, tool_call_id='1', tool_name='run_tool'
+    )
+    assert conversation.get_unknown_urls([url]) == {url}
+
+
 @pytest.mark.parametrize('url,trusted', [
     ('https://en.wikipedia.org/wiki/Dune', True), ('https://upload.wikimedia.org/x.png', True),
     ('https://evilwikipedia.org/', False), ('https://wikipedia.org.evil.test/', False),

@@ -1,11 +1,14 @@
 """Audio files sent by the user as an input of media models"""
 import asyncio
 import base64
+import struct
 import subprocess
 from io import BytesIO
 from tempfile import NamedTemporaryFile
 from typing import Any
 from urllib.parse import urlparse
+
+import audioop
 
 from logger import logger
 
@@ -30,15 +33,64 @@ def get_audio_format(data: bytes) -> str | None:
     return None
 
 
-def convert_to_mp3(data: bytes, options: tuple[str, ...] = ('-b:a', '192k')) -> bytes:
+def _convert(data: bytes, options: tuple[str, ...]) -> bytes:
     # The index of mp4 may be at its end, so ffmpeg can't read it from a pipe
     with NamedTemporaryFile() as file:
         file.write(data)
         file.flush()
         return subprocess.run(
-            ['ffmpeg', '-v', 'error', '-i', file.name, '-vn', *options, '-f', 'mp3', 'pipe:1'],
+            ['ffmpeg', '-v', 'error', '-i', file.name, '-vn', *options, 'pipe:1'],
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=120
         ).stdout
+
+
+def convert_to_mp3(data: bytes, options: tuple[str, ...] = ('-b:a', '192k')) -> bytes:
+    return _convert(data, (*options, '-f', 'mp3'))
+
+
+def _read_wav(data: bytes) -> tuple[bytes, int, int, int] | None:
+    """Sound, bytes in a sample, channels and rate. The sizes in the header may be wrong if the file was made on the fly"""
+    params = None
+    position = 12
+    while position + 8 <= len(data):
+        name, size = struct.unpack_from('<4sI', data, position)
+        position += 8
+        if name == b'fmt ' and size >= 16:
+            kind, channels, rate, _, _, bits = struct.unpack_from('<HHIIHH', data, position)
+            # 0xFFFE is an extended header, the real format is inside of it
+            if kind == 0xFFFE and size >= 26:
+                kind = struct.unpack_from('<H', data, position + 24)[0]
+            if kind != 1 or bits not in (16, 24, 32) or channels not in (1, 2):
+                return None
+            params = bits // 8, channels, rate
+        elif name == b'data':
+            if not params:
+                return None
+            end = position + size if size else len(data)
+            sound = data[position:end]
+            frame = params[0] * params[1]
+            return sound[:len(sound) // frame * frame], *params
+        position += size + size % 2
+    return None
+
+
+def convert_to_pcm(data: bytes, rate: int) -> bytes:
+    """Mono PCM16 without a header. ffmpeg is used only when it is not a usual wav"""
+    try:
+        wav = _read_wav(data) if get_audio_format(data) == 'wav' else None
+    except struct.error:
+        wav = None
+    if not wav:
+        logger.info(f'The sound is converted with ffmpeg, it starts with {data[:48]!r}')
+        return _convert(data, ('-ac', '1', '-ar', str(rate), '-f', 's16le'))
+    sound, width, channels, source_rate = wav
+    if width != 2:
+        sound = audioop.lin2lin(sound, width, 2)
+    if channels == 2:
+        sound = audioop.tomono(sound, 2, .5, .5)
+    if source_rate != rate:
+        sound = audioop.ratecv(sound, 2, 1, source_rate, rate, None)[0]
+    return sound
 
 
 async def make_llm_audio(data: bytes) -> str | None:

@@ -212,7 +212,7 @@ def test_greek_language(settings_path, tmp_path, monkeypatch):
             text = '{"sentence": "a [[b]]", "translation": "c [[d]]", "word_type": "noun"}'
         return text
 
-    def execute(model, data):
+    def execute(model, data, stop=None):
         speech.append(data)
         if 'language_boost' in data and data['text'] == 'bad':
             raise ValueError('unknown language')

@@ -1,6 +1,7 @@
 """Replicate models in the menu and as tools of LLM, only the network is replaced"""
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -316,7 +317,7 @@ def test_preferred_video_model(run, monkeypatch):
     tool = ReplicateAgentTool()
 
     def get_hint(user_id=1):
-        return tool.for_request(conversation, {'user_id': user_id}).description.split('For video use ')[1].split(',')[0]
+        return tool.get_summary(conversation, {'user_id': user_id}).split('video - ')[1].split(',')[0]
 
     conversation.set_config_param('video_model', 'seedance-2.6-flash')
     assert get_hint() == 'seedance-2.6-flash'
@@ -327,7 +328,7 @@ def test_preferred_video_model(run, monkeypatch):
 
     videos = replicate_module.get_video_models(1)
     config.USER_PERMISSIONS['2']['exclude_replicate_models'] = videos
-    assert 'For video use' not in tool.for_request(conversation, {'user_id': 2}).description
+    assert 'video - ' not in tool.get_summary(conversation, {'user_id': 2})
     # The model named by the user is run in spite of the settings
     assert run('veo-3.1', {'prompt': 'x'}, conversation=conversation)[1][0] == 'google/veo-3.1'
 
@@ -358,7 +359,7 @@ def test_preferences_survive_a_new_conversation(run, router):  # noqa: F811
     assert conversation.config.music_model == 'lyria-4'
     chosen = {
         '🎨 Images': 'gpt-image-1.5', '🎬 Video': 'veo-3.1', '🎵 Music': 'music-2.6',
-        '🔊 Text to speech': 'gemini-3.8-flash-tts', '🎙 Speech to text': 'gpt-4o-transcribe'
+        '🔊 Text to speech': 'gemini-3.8-flash-tts', '🎙 Speech to text': 'scribe-v2'
     }
 
     async def scenario():
@@ -387,18 +388,22 @@ def test_preferences_survive_a_new_conversation(run, router):  # noqa: F811
 def test_music_hint(run):
     conversation = ConversationManager()
     conversation.set_config_param('music_model', 'music-2.6')
-    description = ReplicateAgentTool().for_request(conversation, {'user_id': 1}).description
-    assert 'For music use music-2.6,' in description
+    assert 'music - music-2.6,' in ReplicateAgentTool().get_summary(conversation, {'user_id': 1})
 
 
 def test_speech_hints(run):
     conversation = ConversationManager()
     conversation.set_config_param('tts_model', 'elevenlabs-v3')
     conversation.set_config_param('stt_model', 'whisper-1')  # not a tool of LLM
+    summary = ReplicateAgentTool().get_summary(conversation, {'user_id': 1})
+    assert 'speech - elevenlabs-v3, transcription - scribe-v2.' in summary
+    # Only the chosen models are described completely
     description = ReplicateAgentTool().for_request(conversation, {'user_id': 1}).description
-    assert 'For speech use elevenlabs-v3,' in description
-    assert 'For transcription use gpt-4o-transcribe,' in description
-    assert 'audio_file (audio_id' in description
+    lines = {x.split(' ')[1]: x for x in description.split('\n') if x.startswith('- ')}
+    assert 'Input: ' in lines['elevenlabs-v3'] and 'Input: ' not in lines['speech-2.8-turbo']
+    assert 'Input: ' in ReplicateAgentTool().describe_part('speech-2.8-turbo', {'user_id': 1})
+    assert ReplicateAgentTool().describe_part('veo-3.1', {'user_id': 2}) is None
+    assert 'audio (audio_id' in description
 
 
 @pytest.mark.parametrize('name', [x for x, y in SPEECH_MODELS.items() if y.get('is_speech')])
@@ -429,35 +434,35 @@ def test_transcription(run, monkeypatch, output, sent, answer):
             return message.from_user
 
     def execute(replicate_id, data):
-        calls.append((replicate_id, data['audio_file'].getvalue()))
+        calls.append((replicate_id, data['audio'].getvalue()))
         return output
 
     monkeypatch.setattr(replicate_module, 'replicate_execute', execute)
     nav = TextNav(TextBot())
     conversation = ConversationManager()
-    params = {'botnav': nav, 'user_id': 1, 'model': 'gpt-4o-transcribe'}
+    params = {'botnav': nav, 'user_id': 1, 'model': 'scribe-v2'}
     tool = ReplicateAgentTool()
     result = asyncio.run(tool.execute(
-        conversation, {**params, 'input': {'audio_file': conversation.cache_data(MP3), 'language': 'el'}}
+        conversation, {**params, 'input': {'audio': conversation.cache_data(MP3), 'language_code': 'el'}}
     ))
-    assert json.loads(result)['text'] == answer and calls == [('openai/gpt-4o-transcribe', MP3)]
+    assert json.loads(result)['text'] == answer and calls == [('elevenlabs/scribe-v2', MP3)]
     assert (len(texts) if isinstance(sent, int) else texts) == sent
-    with pytest.raises(ToolError, match='audio_file is required'):
-        asyncio.run(tool.execute(conversation, {**params, 'input': {'language': 'el'}}))
+    with pytest.raises(ToolError, match='audio is required'):
+        asyncio.run(tool.execute(conversation, {**params, 'input': {'language_code': 'el'}}))
 
     # The menu
     texts.clear()
-    state = {'replicate_model': 'gpt-4o-transcribe', 'replicate_params': {}}
+    state = {'replicate_model': 'scribe-v2', 'replicate_params': {}}
     asyncio.run(replicate_module.replicate_message_handler(nav, with_state(make('text instead of audio'), state)))
     assert len(calls) == 1
     asyncio.run(replicate_module.replicate_message_handler(nav, with_state(make(voice=VOICE, text=None), state)))
-    assert calls[1:] == [('openai/gpt-4o-transcribe', MP3)] and len(texts) == (sent if isinstance(sent, int) else 1)
+    assert calls[1:] == [('elevenlabs/scribe-v2', MP3)] and len(texts) == (sent if isinstance(sent, int) else 1)
 
 
 @pytest.mark.parametrize('user_id,model,expected', [
-    (1, 'gpt-4o-transcribe', 'replicate'),
+    (1, 'scribe-v2', 'replicate'),
     (1, 'whisper-1', 'whisper'),
-    (3, 'gpt-4o-transcribe', 'whisper'),  # Replicate is not allowed
+    (3, 'scribe-v2', 'whisper'),  # Replicate is not allowed
 ])
 def test_voice_message(run, monkeypatch, tmp_path, user_id, model, expected):
     monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path))
@@ -476,7 +481,7 @@ def test_voice_message(run, monkeypatch, tmp_path, user_id, model, expected):
             return SimpleNamespace(file_path='voice.mp3')
 
     monkeypatch.setattr(speech, 'openai_instance', SimpleNamespace(whisper_transcribe=whisper))
-    monkeypatch.setattr(replicate_module, 'replicate_execute', lambda name, data: iter(['repl', 'icate ']))
+    monkeypatch.setattr(replicate_module, 'replicate_execute', lambda name, data, stop=None: iter(['repl', 'icate ']))
     message = make(voice=VOICE, text=None)
     assert asyncio.run(llm_module.SpeechHelper.extract_text_from_voice(VoiceNav(VoiceBot()), message)) == expected
 
@@ -519,7 +524,7 @@ def test_openrouter_speech(run, monkeypatch):
     with pytest.raises(ToolError, match='links'):
         use('or/scribe-v3', audio_file='https://site.test/a.mp3')
     with pytest.raises(ToolError, match='not available'):
-        use('gpt-4o-transcribe', audio_file=audio_id)
+        use('scribe-v2', audio=audio_id)
     status = 500
     with pytest.raises(ToolError, match='500'):
         use('or/eleven-v4-turbo', text='hi')
@@ -536,11 +541,11 @@ def test_providers_of_speech(run, monkeypatch):
     assert not any(x.startswith('or/') for x in REPLICATE_MODELS)
     assert all(x.startswith('or/') == (y['provider'] == 'openrouter') for x, y in SPEECH_MODELS.items())
     everything = speech_models.get_transcription_models(1)
-    assert {'gpt-4o-transcribe', 'or/scribe-v3'} < set(everything)
+    assert {'scribe-v2', 'or/scribe-v3'} < set(everything)
     only_openrouter = [x for x in everything if x.startswith('or/')]
     assert speech_models.get_transcription_models(3) == only_openrouter
     monkeypatch.setattr(speech_models.config, 'OPENROUTER_API_KEY', None)
-    assert speech_models.get_transcription_models(1) == ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe']
+    assert speech_models.get_transcription_models(1) == ['scribe-v2']
     assert not speech_models.get_speech_models(3)
 
 
@@ -657,3 +662,92 @@ def test_menu_cover(run):
 def with_state(message, state):
     message.state_data = state
     return message
+
+
+def test_output_of_a_working_model(monkeypatch):
+    """The first answer comes before the text is ready"""
+    import httpx
+    import replicate
+
+    answers = [('processing', None), ('processing', ['Hel']), ('succeeded', {'text': 'Hello', 'words': []})]
+
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        status, output = answers.pop(0) if len(answers) > 1 else answers[0]
+        return httpx.Response(200, json={
+            'id': 'x', 'model': 'elevenlabs/scribe-v2', 'version': 'hidden', 'status': status, 'input': {}, 'output': output,
+            'logs': '', 'error': 'bad sound' if status == 'failed' else None, 'metrics': None, 'created_at': None,
+            'started_at': None, 'completed_at': None, 'urls': {}
+        })
+    client = replicate.Client(api_token='x', transport=httpx.MockTransport(handle))
+    client.poll_interval = 0
+    monkeypatch.setattr(replicate_module, 'replicate_client', client)
+    assert client.run('elevenlabs/scribe-v2', input={}) is None  # the reason not to use it
+    answers.insert(0, ('processing', None))
+    assert replicate_module.replicate_execute('elevenlabs/scribe-v2', {}) == 'Hello'
+    answers[:] = [('failed', None)]
+    with pytest.raises(replicate.exceptions.ModelError):
+        replicate_module.replicate_execute('elevenlabs/scribe-v2', {})
+
+    # Nobody waits for it anymore
+    monkeypatch.setattr(replicate_module, 'STOPPABLE_POLL_INTERVAL', .01)
+    stop = threading.Event()
+    answers[:] = [('processing', None), ('processing', None), ('succeeded', 'Hello')]
+    assert replicate_module.replicate_execute('elevenlabs/scribe-v2', {}, stop) == 'Hello'
+    assert not any(x.endswith('/cancel') for x in paths)
+    answers[:] = [('processing', None)]
+    threading.Timer(.05, stop.set).start()
+    with pytest.raises(TimeoutError):
+        replicate_module.replicate_execute('elevenlabs/scribe-v2', {}, stop)
+    assert paths[-1].endswith('/predictions/x/cancel')
+
+
+def test_requests_to_replicate_have_timeouts(monkeypatch):
+    import httpx
+
+    timeouts = []
+
+    def handle(request):
+        timeouts.append(request.extensions['timeout'])
+        return httpx.Response(200, json={
+            'id': 'x', 'model': 'a/b', 'version': 'hidden', 'status': 'succeeded', 'input': {}, 'output': 'Hello', 'logs': '',
+            'error': None, 'metrics': None, 'created_at': None, 'started_at': None, 'completed_at': None, 'urls': {}
+        })
+    client = replicate_module.replicate_client
+    monkeypatch.setenv('REPLICATE_API_TOKEN', 'x')
+    monkeypatch.setattr(replicate_module, 'replicate_client', type(client)(
+        transport=httpx.MockTransport(handle), **client._client_kwargs
+    ))
+    assert replicate_module.replicate_execute('a/b', {}, threading.Event()) == 'Hello'
+    assert replicate_module.replicate_execute('a/b', {}) == 'Hello'
+    assert timeouts[0] == {'connect': 5, 'read': 30, 'write': 30, 'pool': 30}
+    assert timeouts[1]['read'] == 60.5  # Replicate itself holds the answer for a minute
+
+
+@pytest.mark.parametrize('failures,is_heard', [(2, True), (100, False)])
+def test_connection_is_lost_while_waiting(monkeypatch, failures, is_heard):
+    monkeypatch.setattr(replicate_module, 'STOPPABLE_POLL_INTERVAL', 0)
+    calls = []
+
+    class Prediction:
+        status, output = 'processing', 'Hello'
+
+        def reload(self):
+            calls.append('reload')
+            if len(calls) <= failures:
+                raise ConnectionError('timeout')
+            self.status = 'succeeded'
+
+        def cancel(self):
+            calls.append('cancel')
+
+    prediction = Prediction()
+    if is_heard:
+        replicate_module._wait_or_cancel(prediction, threading.Event())
+        assert prediction.status == 'succeeded' and 'cancel' not in calls
+    else:
+        with pytest.raises(ConnectionError):
+            replicate_module._wait_or_cancel(prediction, threading.Event())
+        assert calls == ['reload'] * replicate_module.MAX_POLL_FAILURES + ['cancel']

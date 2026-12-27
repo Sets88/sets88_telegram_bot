@@ -23,6 +23,7 @@ from replicate_module import (
 )
 from lib.audio import get_audio_format, is_audio_url, make_audio_file
 from lib.permissions import get_allowed_replicate_models
+from lib.qr_code import QR_KINDS, make_content, render_qr_code
 from lib.speech_models import SPEECH_MODELS, execute_and_send, get_speech_models, get_transcription_models
 from logger import logger
 from lib.storage import write_text
@@ -70,6 +71,9 @@ class AgentTool(abc.ABC):
     # The same call can give a new result, so it is not a sign of a loop
     parallel: bool = False  # only reads something, so several calls can be executed at once
     repeatable: bool = False
+    private: bool = False  # arguments may have passwords, they are not written to the log
+    # For rarely used tools: one line which tells when to use it, the model asks for the rest, see lib/tool_catalog.py
+    summary: str | None = None
 
     def dump(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -96,6 +100,13 @@ class AgentTool(abc.ABC):
     def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
         """The tool as the model sees it, may depend on what is allowed to the user"""
         return self
+
+    def get_summary(self, manager: 'ConversationManager', params: dict[str, Any]) -> str:
+        return self.summary or ''
+
+    def describe_part(self, name: str, params: dict[str, Any]) -> str | None:
+        """Details which are too long for the description of the tool"""
+        return None
 
     @abc.abstractmethod
     async def execute(self, conversation: 'ConversationManager', params: dict[str, Any]) -> Any:
@@ -330,6 +341,10 @@ class ReplicateAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'run_media_model'
+    summary = (
+        'makes videos, music and songs, reads a text aloud, recognizes speech in audio, upscales and restores photos, '
+        'and draws with a certain model or parameters which image_generation does not have. It costs money: only when the user asks.'
+    )
     timeout = 1800  # a long video takes many minutes
     description = (
         'Runs a media model: video, music, speech, transcription of audio, upscaling, restoration of photos, or an image with parameters '
@@ -346,39 +361,60 @@ class ReplicateAgentTool(AgentTool):
     def is_enabled(self, manager: 'ConversationManager', params: dict[str, Any]) -> bool:
         return bool(params.get('user_id') and get_media_models(params['user_id']))
 
-    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
-        names = get_media_models(params['user_id'])
-        tool = copy.copy(self)
-        lines = [self.description]
+    def get_preferred_models(self, manager: 'ConversationManager', user_id: int) -> dict[str, str]:
+        """Purpose -> the model chosen in the settings"""
+        names = get_media_models(user_id)
+        preferred = {
+            purpose: choose_model(model, [x for x in available if x in names])
+            for purpose, model, available in (
+                ('video', manager.config.video_model, get_video_models(user_id)),
+                ('music', manager.config.music_model, get_music_models(user_id)),
+                ('speech', manager.config.tts_model, get_speech_models(user_id)),
+                ('transcription', manager.config.stt_model, get_transcription_models(user_id))
+            )
+        }
+        return {purpose: model for purpose, model in preferred.items() if model}
+
+    def get_summary(self, manager: 'ConversationManager', params: dict[str, Any]) -> str:
+        # The settings are here and not in the details: those stay in the conversation and become old
+        lines = [self.summary]
+        preferred = self.get_preferred_models(manager, params['user_id'])
+        if preferred:
+            lines.append(
+                f'Models chosen in the settings: {", ".join(f"{x} - {y}" for x, y in preferred.items())}. Take another one only '
+                'if the user has named it, or if the chosen one is not able to do what is asked, for example such a length.'
+            )
         switched_off = [x for x in ('images', 'video', 'music') if not is_capability_on(params['user_id'], x)]
         if switched_off:
             lines.append(
                 f'The user has switched off: {", ".join(switched_off)}. If they ask for it, say that it can be switched on '
                 'in the options, Capabilities.'
             )
-        for purpose, preferred, available in (
-            ('video', manager.config.video_model, get_video_models(params['user_id'])),
-            ('music', manager.config.music_model, get_music_models(params['user_id'])),
-            ('speech', manager.config.tts_model, get_speech_models(params['user_id'])),
-            ('transcription', manager.config.stt_model, get_transcription_models(params['user_id'])),
-        ):
-            model = choose_model(preferred, [x for x in available if x in names])
-            if model:
-                lines.append(
-                    f'For {purpose} use {model}, it is chosen in the settings. Take another {purpose} model only if the '
-                    f'user has named it, or if {model} is not able to do what is asked, for example such a length.'
-                )
-        tool.description = '\n'.join([*lines, 'Models:', *(describe_model(x, get_media_model(x)) for x in names)])
+        return ' '.join(lines)
+
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        names = get_media_models(params['user_id'])
+        preferred = self.get_preferred_models(manager, params['user_id']).values()
+        tool = copy.copy(self)
+        tool.description = '\n'.join([
+            self.description,
+            'Use the models chosen in the settings, they are named in the list of tools. '
+            'If a model has no Input here, ask get_tool_details for it by the name of the model before you run it. Models:',
+            *(describe_model(x, get_media_model(x), is_short=x not in preferred) for x in names)
+        ])
         tool.schema = {
             'model': ToolParameter(
                 name='model', description='Name of the model', ptype=Literal[tuple(names)], required=True
             ),
             'input': ToolParameter(
-                name='input', description='Input of the model, its fields are listed in the description of the tool',
+                name='input', description='Input of the model, its fields are listed in the description',
                 ptype=dict, required=True
             )
         }
         return tool
+
+    def describe_part(self, name: str, params: dict[str, Any]) -> str | None:
+        return describe_model(name, get_media_model(name)) if name in get_media_models(params['user_id']) else None
 
     def prepare_param(self, conversation: 'ConversationManager', name: str, param: dict[str, Any], value: Any) -> Any:
         ptype = param['type']
@@ -438,9 +474,9 @@ class ReplicateAgentTool(AgentTool):
 
         unknown = [x for x in data if x not in fields]
         if unknown:
-            raise ToolError(f'{model_name} has no input {", ".join(unknown)}, available: {", ".join(fields)}')
+            raise ToolError(f'{model_name} has no input {", ".join(unknown)}. {describe_model(model_name, model)}')
         if main_field not in data:
-            raise ToolError(f'{main_field} is required in the input')
+            raise ToolError(f'{main_field} is required in the input. {describe_model(model_name, model)}')
         return {key: self.prepare_param(conversation, key, fields[key], value) for key, value in data.items()}
 
     async def execute(
@@ -632,6 +668,10 @@ class ShowChartAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'show_chart'
+    summary = (
+        'a chart right in the chat. Use it by yourself when numbers are easier to understand visually: trends, '
+        'comparisons, shares. Only for real data.'
+    )
     description = (
         'Shows the user a chart right in the chat. Use it when numbers are easier to understand visually: '
         'trends, comparisons, shares. Only use real data from the conversation or from other tools, never invent it. '
@@ -694,10 +734,60 @@ class ShowChartAgentTool(AgentTool):
         return 'The chart is shown to the user as a picture'
 
 
+class CreateQrCodeAgentTool(AgentTool):
+    type = 'function'
+    providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
+    name = 'create_qr_code'
+    summary = (
+        'QR codes: link, contact, Wi-Fi, phone, SMS, email, place, event, any text. '
+        'Pictures of image_generation do not work as codes.'
+    )
+    private = True
+    description = (
+        'Makes a QR code and sends it to the user as a picture: a link, a contact, access to Wi-Fi, a text and so on. '
+        'Always use it for QR codes, image generation draws codes which do not work. One call makes one code. '
+        'Take the data from the user, never invent it, ask if something required is missing.'
+    )
+    schema = {
+        'kind': ToolParameter(name='kind', description='What is inside the code', ptype=Literal[tuple(QR_KINDS)], required=True),
+        'fields': ToolParameter(
+            name='fields',
+            description='JSON string: object with the fields of this kind, ? marks optional ones. Values are plain, without '
+                'any escaping for QR codes. Example for wifi: {"ssid": "Home", "password": "12345678"}. Fields:\n'
+                + '\n'.join(f'{kind}: {fields}' for kind, (_, fields) in QR_KINDS.items()),
+            ptype=str, required=True
+        )
+    }
+
+    def for_request(self, manager: 'ConversationManager', params: dict[str, Any]) -> 'AgentTool':
+        if params.get('inline_images') is None:
+            return self
+        tool = copy.copy(self)
+        tool.schema = {**self.schema, 'in_text': IN_TEXT_PARAM}
+        return tool
+
+    async def execute(
+        self,
+        conversation: 'ConversationManager',
+        params: dict[str, Any],
+    ) -> str:
+        content, caption = make_content(params.get('kind', ''), params.get('fields'))
+        image = await asyncio.to_thread(render_qr_code, content)
+        image_id = conversation.cache_data(image)
+        if is_for_text(params):
+            return keep_for_text(conversation, params, [image_id])
+        await params['botnav'].bot.send_photo(params['user_id'], image, caption=caption)
+        return json.dumps({'status': 'The QR code is sent to the user', 'image_ids': [image_id]})
+
+
 class ShowWidgetAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
     name = 'show_widget'
+    summary = (
+        'a small interactive HTML widget right in the chat: diagram, timeline, comparison, step by step explanation, '
+        'simulation. Use it by yourself when it explains better than a text.'
+    )
     description = (
         'Shows the user a small interactive HTML widget right in the chat: diagram, timeline, comparison card, '
         'step by step explanation, simple simulation. For ordinary charts use show_chart if it is available. '
@@ -1132,6 +1222,10 @@ class SubAgentTool(AgentTool):
 
 class SubAgentWebAppTool(SubAgentTool):
     name = 'subagent_webapp'
+    summary = (
+        'creates, changes and fixes web apps, games and tools which live inside this bot. '
+        'Use it when the user asks for any app, do not search the internet for apps.'
+    )
     timeout = None  # local models can write an app for a long time
     description = (
         'BUILT-IN web app builder: Create or edit web mini-apps/games/tools hosted inside this bot. '

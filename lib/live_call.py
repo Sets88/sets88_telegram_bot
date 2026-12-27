@@ -21,9 +21,11 @@ from lib.agents import AgentTool, MemoryAgentTool, get_media_capability, get_med
 from lib.llm import AIProvider, ConversationManager, MessageRole, MessageType
 from lib.live_call_chat import CallChat
 from lib.permissions import is_permitted
+from lib.speech_models import can_talk
 from lib.structs import ToolError, ToolParameter
 from lib.user_helpers import get_user_display_name
 from lib.user_settings import get_settings
+from lib.utils import has_secrets, mask_secrets
 from logger import logger
 
 
@@ -69,6 +71,7 @@ ABILITIES = {
     'image_generation': 'draw and edit pictures',
     'run_media_model': 'work with media: {}',
     'show_chart': 'show charts',
+    'create_qr_code': 'make QR codes',
     'show_widget': 'show interactive widgets',
     'subagent_webapp': 'create and change web apps',
     'subagent_interests': 'look into and change the Interests app of the user: games, movies, books, links, '
@@ -98,7 +101,8 @@ running_tasks: set[asyncio.Task] = set()
 
 
 def is_call_available(user_id: int) -> bool:
-    return bool(config.OPENROUTER_API_KEY) and is_permitted(user_id, 'can_use_live_calls')
+    """Live models work only through OpenRouter, the model of the chat can talk through Replicate too"""
+    return is_permitted(user_id, 'can_use_live_calls') and (bool(config.OPENROUTER_API_KEY) or can_talk(user_id))
 
 
 def split_update(text: str) -> list[str]:
@@ -474,14 +478,14 @@ class LiveCall:
                 await self.chat.close()
 
     async def _do_task(self, request: str) -> str:
-        logger.info(f'Task of a live call: {request[:500] or "from the transcript"}')
+        logger.info(f'Task of a live call: {mask_secrets(request)[:500] or "from the transcript"}')
         try:
             async with asyncio.timeout(TASK_TIMEOUT):
                 answer = (await self._ask_llm(request)).strip()
             if not answer:
                 logger.error('The helper of a live call has given no answer')
             else:
-                logger.info(f'Answer to the task of a live call: {answer[:500]}')
+                logger.info(f'Answer to the task of a live call: {mask_secrets(answer, has_secrets(request))[:500]}')
             return answer or FAILED_ANSWER
         except Exception as exc:
             logger.exception(exc)
@@ -560,9 +564,9 @@ class RealtimeCall(LiveCall):
         try:
             result = await MemoryAgentTool().execute(self.conversation, json.loads(arguments))
             result += ' as a fact in the memory. If the user wanted a reminder, a task or a note, it is not created yet: call ask_helper'
-            logger.info(f'Live call has saved to the memory: {arguments[:500]}')
+            logger.info(f'Live call has saved to the memory: {mask_secrets(arguments)[:500]}')
         except (ToolError, TypeError, ValueError) as exc:
-            logger.warning(f'Live call has not saved to the memory: {exc}, arguments: {arguments[:500]}')
+            logger.warning(f'Live call has not saved to the memory: {exc}, arguments: {mask_secrets(arguments)[:500]}')
             result = f'ERROR: it is not saved: {exc}'
         await self._send_result(call_id, result)
 
@@ -617,7 +621,7 @@ class RealtimeCall(LiveCall):
             try:
                 request = str(json.loads(event['arguments'])['request'])
             except (KeyError, TypeError, ValueError):
-                logger.warning(f'Live call has asked the helper without a request: {str(event)[:500]}')
+                logger.warning(f'Live call has asked the helper without a request: {mask_secrets(str(event))[:500]}')
                 request = ''
             self._start_task(event['call_id'], request)
         elif event_type == 'session.updated':

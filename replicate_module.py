@@ -1,6 +1,7 @@
 import os
 import asyncio
 import functools
+import threading
 from io import BytesIO
 from copy import copy, deepcopy
 from typing import Any
@@ -10,9 +11,10 @@ from telebot.asyncio_helper import ApiTelegramException
 from telebot.types import Message
 from telebot.util import smart_split
 import replicate
-from replicate.helpers import FileOutput
+from replicate.helpers import FileOutput, transform_output
 from replicate.exceptions import ModelError
 import aiohttp
+import httpx
 
 from lib import public_files
 from lib.audio import AudioError, get_audio, get_audio_format, is_audio_url, load_audio, make_audio_file
@@ -26,6 +28,21 @@ if config.REPLICATE_API_KEY:
     os.environ['REPLICATE_API_TOKEN'] = config.REPLICATE_API_KEY
 
 
+STOPPABLE_POLL_INTERVAL = .2  # seconds, the user of a call is waiting
+MAX_POLL_FAILURES = 10  # in a row
+REQUEST_TIMEOUT = httpx.Timeout(30, connect=5)
+
+
+def _limit_request(request: httpx.Request) -> None:
+    """The library switches timeouts off when a prediction is created without waiting, a lost connection would hang forever"""
+    timeout = request.extensions.get('timeout') or {}
+    limits = REQUEST_TIMEOUT.as_dict()
+    request.extensions['timeout'] = {key: limits[key] if timeout.get(key) is None else timeout[key] for key in limits}
+
+
+# Only for blocking calls: the hook doesn't fit the async client
+replicate_client = replicate.Client(event_hooks={'request': [_limit_request]})
+
 GEMINI_VOICES = [
     'Achernar', 'Achird', 'Algenib', 'Algieba', 'Alnilam', 'Aoede', 'Autonoe', 'Callirrhoe', 'Charon', 'Despina',
     'Enceladus', 'Erinome', 'Fenrir', 'Gacrux', 'Iapetus', 'Kore', 'Laomedeia', 'Leda', 'Orus', 'Pulcherrima', 'Puck',
@@ -33,7 +50,8 @@ GEMINI_VOICES = [
 ]
 
 # Speech models differ only in names and prices inside of a family. `study_params` make the speech slow and clear for
-# learners, `language_param` is a field for the language: its name or its code
+# learners, `language_param` is a field for the language: its name or its code, `call_params` give the sound for calls
+# without compression, so it doesn't need ffmpeg
 MINIMAX_SPEECH: dict[str, Any] = {
     'is_speech': True,
     'input_type': 'text',
@@ -41,6 +59,7 @@ MINIMAX_SPEECH: dict[str, Any] = {
     'output_type': 'audio',
     'study_params': {'speed': 0.8, 'emotion': 'neutral'},
     'language_param': ('language_boost', 'name'),
+    'call_params': {'audio_format': 'wav', 'sample_rate': 24000},
     'available_params': {
         'speed': {
             'type': 'float',
@@ -63,6 +82,7 @@ GEMINI_SPEECH: dict[str, Any] = {
     'input_field': 'text',
     'output_type': 'audio',
     'study_params': {'style': 'speaking slowly and clearly'},
+    'call_params': {'output_format': 'wav'},
     'fixed_params': {'output_format': 'mp3'},
     'available_params': {
         'style': {
@@ -113,20 +133,6 @@ ELEVENLABS_SPEECH: dict[str, Any] = {
         }
     }
 }
-
-OPENAI_TRANSCRIPTION: dict[str, Any] = {
-    'is_transcription': True,
-    'input_type': 'audio',
-    'input_field': 'audio_file',
-    'output_type': 'text',
-    'available_params': {
-        'language': {
-            'type': 'str',
-            'description': 'Two-letter code of the language of the audio, like ru or el, makes the result more accurate'
-        }
-    }
-}
-
 
 # One registry for the menu, tools of the LLM and web apps. Models without `input_field` get the text as `prompt`
 # and the photo as `image`, `fixed_params` are not shown to anyone, `rules` are checked before the paid run:
@@ -554,15 +560,22 @@ REPLICATE_MODELS = {
         'replicate_id': 'elevenlabs/flash-v2.5',
         **ELEVENLABS_SPEECH
     },
-    'gpt-4o-transcribe': {
-        'description': 'OpenAI speech recognition: a text of an audio file, the most accurate',
-        'replicate_id': 'openai/gpt-4o-transcribe',
-        **OPENAI_TRANSCRIPTION
-    },
-    'gpt-4o-mini-transcribe': {
-        'description': 'OpenAI speech recognition: a text of an audio file, cheaper',
-        'replicate_id': 'openai/gpt-4o-mini-transcribe',
-        **OPENAI_TRANSCRIPTION
+    # Models of OpenAI are not here: their key on Replicate is invalid, every recognition fails
+    'scribe-v2': {
+        'description': 'ElevenLabs speech recognition: a text of an audio file, 90+ languages',
+        'replicate_id': 'elevenlabs/scribe-v2',
+        'is_transcription': True,
+        'input_type': 'audio',
+        'input_field': 'audio',
+        'output_type': 'text',
+        'language_field': 'language_code',
+        'fixed_params': {'tag_audio_events': False},
+        'available_params': {
+            'language_code': {
+                'type': 'str',
+                'description': 'Two-letter code of the language of the audio, like ru or el, it is detected when omitted'
+            }
+        }
     }
 }
 
@@ -642,8 +655,12 @@ def choose_model(preferred: str | None, available: list[str]) -> str | None:
     return min(available, key=lambda x: REPLICATE_MODELS.get(x, {}).get('expensive', False), default=None)
 
 
-def describe_model(model_name: str, model: dict[str, Any]) -> str:
-    """One line about the model for LLM"""
+def describe_model(model_name: str, model: dict[str, Any], is_short: bool = False) -> str:
+    """One line about the model for LLM, the short one is without its input"""
+    output = 'image file' if model['output_type'] == 'file' else model['output_type']
+    text = f'- {model_name} -> {output}. {model["description"]}'
+    if is_short:
+        return text
     main_type = {'photo': 'image_id, ', 'audio': 'audio_id or a direct public link to mp3 or wav, '}.get(model['input_type'], '')
     params = [f'{get_input_field(model)} ({main_type}required)']
     for param_name, param in model.get('available_params', {}).items():
@@ -659,8 +676,7 @@ def describe_model(model_name: str, model: dict[str, Any]) -> str:
         if 'default' in param:
             details += f', default {param["default"]}'
         params.append(f'{param_name} ({details}; {param.get("description", "")})')
-    output = 'image file' if model['output_type'] == 'file' else model['output_type']
-    return f'- {model_name} -> {output}. {model["description"]}. Input: {", ".join(params)}'
+    return f'{text}. Input: {", ".join(params)}'
 
 
 def get_model_params(telebot_nav: TeleBotNav, user_id: int, model_name: str) -> dict[str, Any]:
@@ -669,13 +685,51 @@ def get_model_params(telebot_nav: TeleBotNav, user_id: int, model_name: str) -> 
     return REPLICATE_MODELS[model_name]
 
 
-def replicate_execute(replicate_id: str, input_data: dict):
+def _cancel(prediction: Any) -> None:
+    try:
+        prediction.cancel()
+    except Exception as exc:
+        logger.warning(f'Failed to cancel a prediction: {type(exc).__name__}: {exc}')
+
+
+def _wait_or_cancel(prediction: Any, stop: threading.Event) -> None:
+    failures = 0
+    while prediction.status in ('starting', 'processing'):
+        if stop.wait(STOPPABLE_POLL_INTERVAL):
+            _cancel(prediction)
+            raise TimeoutError('the prediction is not needed anymore')
+        try:
+            prediction.reload()
+            failures = 0
+        except Exception as exc:
+            # The prediction goes on and is paid for, whatever happens to the connection
+            failures += 1
+            logger.warning(f'Failed to check a prediction: {type(exc).__name__}: {exc}')
+            if failures >= MAX_POLL_FAILURES:
+                _cancel(prediction)
+                raise
+
+
+def replicate_execute(replicate_id: str, input_data: dict, stop: threading.Event | None = None):
+    """Blocks. The prediction is cancelled when `stop` is set, versions of models (with a colon) don't support it"""
     logger.info(input_data)
-    output = replicate.run(
-        replicate_id,
-        input=input_data
-    )
-    return output
+    if ':' in replicate_id:
+        return replicate.run(replicate_id, input=input_data)
+    # replicate.run returns the output of a model which is still working
+    client = replicate_client
+    prediction = client.models.predictions.create(replicate_id, input=input_data, wait=stop is None)
+    if stop:
+        # It is created without waiting: there is nothing to cancel until its id is known
+        _wait_or_cancel(prediction, stop)
+    else:
+        prediction.wait()
+    if prediction.status == 'failed':
+        raise ModelError(prediction)
+    if prediction.status != 'succeeded':
+        raise RuntimeError(f'{replicate_id}: the prediction is {prediction.status}')
+    output = transform_output(prediction.output, client)
+    # Recognition gives also the time of every word
+    return output['text'] if isinstance(output, dict) and 'text' in output else output
 
 
 async def send_result(botnav: TeleBotNav, user_id: int, output_type: str, item: Any) -> None:

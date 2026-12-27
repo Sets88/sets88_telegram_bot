@@ -1,12 +1,16 @@
 """Calls with the usual models: speech services and the model are fake, the page and the server are real"""
 import asyncio
+import struct
+import threading
+from types import SimpleNamespace
 
 import pytest
+from replicate.exceptions import ModelError, ReplicateError
 
 import llm_module
-from lib import chat_call, live_call, user_settings
+from lib import audio, chat_call, live_call, speech_models, user_settings, voice_api
 from lib.chat_call import clean_speech, cut_phrase
-from lib.speech_models import get_call_models
+from lib.speech_models import get_call_model, get_call_models, get_voices
 from lib.structs import AIProvider, LLMModel, MessageRole, MessageType
 from lib.voice_api import VoiceApi
 from live_call_module import handle_chat_message
@@ -29,11 +33,13 @@ class Services:
         self.asked = []
         self.spoken = []
         self.wait_model = None
+        self.is_mute = False
         services = self
 
         class Api:
-            def __init__(self, session, voice_model, recognition_model):
+            def __init__(self, session, voice_model, recognition_model, language):
                 services.models = voice_model, recognition_model
+                services.language = language
 
             async def recognize(self, pcm):
                 services.recognized.append(pcm)
@@ -48,6 +54,8 @@ class Services:
             async def speak(self, voice, text):
                 services.voice = voice
                 services.spoken.append(text)
+                if services.is_mute:
+                    raise chat_call.aiohttp.ClientError()
                 yield SECOND[:1000]
                 yield SECOND[1000:]
 
@@ -270,6 +278,189 @@ def test_errors(monkeypatch):
     run(monkeypatch, scenario)
 
 
+def test_silent_answer(monkeypatch):
+    services = Services(monkeypatch)
+    services.is_mute = True
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        await until(lambda: any('choose another voice model' in x for x in provider.nav.bot.sent))
+        assert not call.ended
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def allow_replicate(monkeypatch):
+    monkeypatch.setattr(speech_models, 'get_allowed_replicate_models', lambda x: list(speech_models.replicate_module.REPLICATE_MODELS))
+
+
+def test_models_of_replicate(monkeypatch):
+    allow_replicate(monkeypatch)
+    asked = []
+
+    def replicate_execute(model_id, data, stop):
+        asked.append((model_id, data))
+        return speech_models.SpeechFile(b'mp3') if 'audio' not in data else '(noise) Hello'
+    monkeypatch.setattr(speech_models.replicate_module, 'replicate_execute', replicate_execute)
+    monkeypatch.setattr(voice_api, 'convert_to_pcm', lambda data, rate: data[:2] * rate * 2)
+
+    async def scenario():
+        api = VoiceApi(None, 'elevenlabs-flash-v2.5', 'scribe-v2', 'pt-br')
+        assert await api.recognize(VOICE) == 'Hello'
+        file = asked[0][1]['audio']
+        assert asked[0][1]['tag_audio_events'] is False and file.name.endswith('.wav') and file.getvalue()[:4] == b'RIFF'
+        assert [len(x) async for x in api.speak('Aria', 'Hi')] == [48000, 48000]
+        assert asked[1][0] == 'elevenlabs/flash-v2.5'
+        assert asked[1][1] == {'prompt': 'Hi', 'voice': 'Aria', 'language_code': 'pt', 'speed': 1.0}
+        api = VoiceApi(None, 'speech-2.8-turbo', 'scribe-v2', 'ru')
+        assert [x async for x in api.speak('default', 'Hi')]
+        assert asked[2][1] == {'text': 'Hi', 'speed': 1.0, 'audio_format': 'wav', 'sample_rate': 24000}
+        api = VoiceApi(None, 'gemini-3.8-flash-tts', 'scribe-v2', 'ru')
+        assert [x async for x in api.speak('Puck', 'Hi')]
+        assert asked[3][1]['output_format'] == 'wav' and asked[3][1]['voice'] == 'Puck'
+    asyncio.run(scenario())
+
+
+def test_refused_language(monkeypatch):
+    allow_replicate(monkeypatch)
+    asked, errors = [], []
+
+    def replicate_execute(model_id, data, stop):
+        asked.append(data['language_code'])
+        if errors and data['language_code'] == 'be':
+            raise errors[0]
+        return speech_models.SpeechFile(b'mp3')
+    monkeypatch.setattr(speech_models.replicate_module, 'replicate_execute', replicate_execute)
+    monkeypatch.setattr(speech_models, '_refused_languages', {})
+
+    def speak(language='be', model='elevenlabs-flash-v2.5'):
+        asked.clear()
+        speech_models.make_call_speech(model, 'Aria', 'Hi', language)
+        return list(asked)
+
+    # A failure of the service says nothing about the language
+    for error in (ReplicateError(status=500), TimeoutError()):
+        errors[:] = [error]
+        with pytest.raises(type(error)):
+            speak()
+        assert asked == ['be']
+    # The model has failed: the phrase is still heard, but the language is not blocked
+    errors[:] = [ModelError(SimpleNamespace(error='Prediction failed, try again later'))]
+    assert speak() == ['be', 'en'] and speak() == ['be', 'en']
+    errors[:] = [ModelError(SimpleNamespace(error='Unsupported language: be'))]
+    assert speak() == ['be', 'en'] and speak() == ['en']
+    speech_models._refused_languages.clear()
+    errors[:] = [ReplicateError(status=422)]
+    assert speak() == ['be', 'en'] and speak() == ['en']
+    assert speak('ru') == ['ru'] and speak(model='elevenlabs-v3') == ['be', 'en']
+    monkeypatch.setattr(speech_models, '_refused_languages', dict.fromkeys(speech_models._refused_languages, 0))
+    errors.clear()
+    assert speak() == ['be']
+
+
+@pytest.mark.parametrize('is_interrupted', [False, True])
+def test_replicate_is_stopped(monkeypatch, is_interrupted):
+    monkeypatch.setattr(voice_api, 'REPLICATE_TIMEOUT', 5 if is_interrupted else .05)
+    stopped = threading.Event()
+
+    def work(text, stop):
+        if stop.wait(5):
+            stopped.set()
+
+    async def scenario():
+        task = asyncio.create_task(voice_api.run_replicate(work, 'Hi'))
+        await asyncio.sleep(.02)
+        if is_interrupted:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if is_interrupted else TimeoutError):
+            await task
+        assert await asyncio.to_thread(stopped.wait, 2)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('chosen,expected', [('el', 'el'), ('', None), ('xx', None), (['el'], None)])
+def test_language_of_the_call(monkeypatch, chosen, expected):
+    services = Services(monkeypatch)
+
+    async def scenario(client, provider):
+        assert (await (await client.get('/call/api/models')).json())['languages']['el'] == 'Greek'
+        page = await client.ws_connect('/call/api/ws')
+        await page.send_json({'init_data': make_init_data(1), 'model': 'chat', 'language': chosen})
+        await until(lambda: services.asked)
+        assert services.language == expected
+        assert ('"el"' in services.asked[0][-1][2]) == (expected == 'el')
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_phrase_goes_on_after_details_of_a_tool(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['Draw a chart', 'Draw a chart only for 2025']
+    waiting = asyncio.Event()
+
+    async def read_details(brain, params):
+        await params['status_callback']('get_tool_details')
+        for role, kind in ((MessageRole.ASSISTANT, MessageType.TOOL_USE), (MessageRole.USER, MessageType.TOOL_RESULT)):
+            brain.add_message(role, 'details', kind, tool_call_id='1', tool_name='get_tool_details')
+        waiting.set()
+        await asyncio.Event().wait()
+    services.answers = ['Hello!', read_details]
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        await say(page)
+        await waiting.wait()
+        assert not call.turn.is_shown
+        await say(page)
+        await until(lambda: len(services.asked) == 3)
+        assert services.recognized[1] == VOICE * 2
+        assert not any(x[2] in ('details', 'Draw a chart') for x in services.asked[2])
+        assert services.asked[2][-1][2] == 'Draw a chart only for 2025'
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_wav_does_not_need_ffmpeg(monkeypatch):
+    used = []
+    monkeypatch.setattr(audio, '_convert', lambda data, options: used.append(options) or b'converted')
+    wav = voice_api.make_wav(VOICE)
+    assert audio.convert_to_pcm(wav, 24000) == VOICE and not used
+    # The sizes are unknown when the file is made on the fly
+    for size in (bytes(4), b'\xff' * 4):
+        assert audio.convert_to_pcm(wav[:4] + size + wav[8:40] + size + wav[44:], 24000) == VOICE
+    assert audio.convert_to_pcm(wav[:36] + b'LIST\x03\0\0\0abc\0' + wav[36:], 24000) == VOICE
+
+    def make(channels, width, rate, sound):
+        return b'RIFF\0\0\0\0WAVEfmt ' + struct.pack(
+            '<IHHIIHH', 16, 1, channels, rate, rate * width * channels, width * channels, width * 8
+        ) + b'data' + struct.pack('<I', len(sound)) + sound
+    assert audio.convert_to_pcm(make(2, 2, 24000, b'\x10\x02' * 200), 24000) == b'\x10\x02' * 100
+    assert audio.convert_to_pcm(make(1, 3, 24000, b'\0\x10\x02' * 100), 24000) == b'\x10\x02' * 100
+    assert abs(len(audio.convert_to_pcm(make(1, 2, 32000, b'\x10\x02' * 3200), 24000)) - 4800) <= 4
+    assert not used
+    assert audio.convert_to_pcm(b'ID3 mp3', 24000) == audio.convert_to_pcm(b'RIFF1234WAVEfmt ', 24000) == b'converted'
+
+
+def test_calls_without_openrouter(monkeypatch):
+    services = Services(monkeypatch)
+    monkeypatch.setattr(live_call.config, 'OPENROUTER_API_KEY', '')
+
+    async def scenario(client, provider):
+        assert not live_call.is_call_available(1)
+        headers = {'X-Telegram-Init-Data': make_init_data(1)}
+        assert (await client.get('/call/api/models', headers=headers)).status == 200
+        allow_replicate(monkeypatch)
+        assert live_call.is_call_available(1)
+        options = await (await client.get('/call/api/models', headers=headers)).json()
+        assert [x['id'] for x in options['models']] == ['chat'] and options['models'][0]['voices'] == {'default': ''}
+        page, _ = await start(client)
+        assert services.models == ('speech-2.8-turbo', 'scribe-v2')
+        await hang_up(page)
+    run(monkeypatch, scenario)
+    assert asyncio.run(VoiceApi(None, '', '').judge('Hi', '')) == {}
+
+
 def test_text_photo_and_slow_tool(monkeypatch):
     services = Services(monkeypatch)
     monkeypatch.setattr(chat_call, 'SLOW_TASK', .05)
@@ -315,19 +506,23 @@ def test_settings_of_the_voice(monkeypatch, tmp_path):
         user_settings.set_setting(1, 'call_tts_model', 'or/grok-voice-tts')
         user_settings.set_setting(1, 'call_stt_model', 'or/gemini-3.5-transcribe')
         assert 'rex' in await get_voices(client, {'X-Telegram-Init-Data': make_init_data(1)})
-        assert 'sarah' in await get_voices(client)
+        assert await get_voices(client) == {'default': ''}  # a stranger can't call anyway
         page, call = await start(client)
         assert services.models == ('or/grok-voice-tts', 'or/gemini-3.5-transcribe') and services.voice == 'eve'
         await hang_up(page)
     run(monkeypatch, scenario)
 
 
-def test_unknown_models_are_replaced():
-    api = VoiceApi(None, 'removed', 'removed')
-    assert api.voice_model == 'elevenlabs/eleven-flash-v2.5' and api.recognition_model == 'elevenlabs/scribe-v3'
+def test_lists_of_models(monkeypatch):
     defaults = user_settings.DEFAULT_SETTINGS
-    assert defaults['call_tts_model'] == get_call_models('is_speech')[0]
-    assert defaults['call_stt_model'] == get_call_models('is_transcription')[0]
+    for kind, key in (('is_speech', 'call_tts_model'), ('is_transcription', 'call_stt_model')):
+        assert get_call_model(1, 'removed', kind) == defaults[key]
+        assert all(x.startswith('or/') for x in get_call_models(1, kind))
+    allow_replicate(monkeypatch)
+    names = get_call_models(1, 'is_speech')
+    assert names[0] == defaults['call_tts_model'] and 'elevenlabs-v3' in names
+    assert get_call_model(1, 'elevenlabs-v3', 'is_speech') == 'elevenlabs-v3'
+    assert all(get_voices(x) for x in names) and next(iter(get_voices('gemini-3.8-flash-tts'))) == 'Kore'
 
 
 def test_phrases():

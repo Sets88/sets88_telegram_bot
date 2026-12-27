@@ -35,7 +35,7 @@ from lib.chat_roles import get_chat_roles
 from lib.agents import (
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool, AgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool, LoadImagesAgentTool
+    ReplicateAgentTool, ShowChartAgentTool, CreateQrCodeAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool, LoadImagesAgentTool
 )
 from lib.agents import OPENAI_IMAGE_MODELS
 from replicate_module import (
@@ -80,7 +80,7 @@ CHAT_ROLES = get_chat_roles(AVAILABLE_LLM_MODELS, config.DEFAULT_LLM_MODEL)
 DEFAULT_TOOLS: list[Type[AgentTool]] = [
     OpenAiWebSearchAgentTool, AntropicWebSearchAgentTool,
     MemoryAgentTool, FetchUrlAgentTool, ImageGenerationAgentTool, GetCurrentTimeAgentTool,
-    ReplicateAgentTool, ShowChartAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool,
+    ReplicateAgentTool, ShowChartAgentTool, CreateQrCodeAgentTool, ShowWidgetAgentTool, SubAgentWebAppTool,
     SubAgentInterestsTool, LoadImagesAgentTool
 ]
 
@@ -104,8 +104,8 @@ MEDIA_PREFERENCES: dict[str, tuple[str, Callable[[int], list[str]]]] = {
     'music_model': ('🎵 Music', get_music_models),
     'tts_model': ('🔊 Text to speech', get_speech_models),
     'stt_model': ('🎙 Speech to text', lambda user_id: [OPENAI_STT_MODEL, *get_transcription_models(user_id)]),
-    'call_tts_model': ('📞 Voice in calls', lambda user_id: get_call_models('is_speech') if is_call_available(user_id) else []),
-    'call_stt_model': ('📞 Recognition in calls', lambda user_id: get_call_models('is_transcription') if is_call_available(user_id) else []),
+    'call_tts_model': ('📞 Voice in calls', lambda user_id: get_call_models(user_id, 'is_speech') if is_call_available(user_id) else []),
+    'call_stt_model': ('📞 Recognition in calls', lambda user_id: get_call_models(user_id, 'is_transcription') if is_call_available(user_id) else []),
 }
 
 DEFAULT_ROLE = 'Assistant'
@@ -905,8 +905,10 @@ class LLMRouter:
             'stt_model': 'It also recognizes your voice messages. Models with or/ work through OpenRouter, whisper-1 through OpenAI, '
                 'the others through Replicate.',
             'call_tts_model': 'Reads aloud in calls with "Model of the chat". The first ones answer faster, '
-                'or/gemini-3.8-flash-tts and or/speech-2.8-turbo add 1-3 seconds of silence. The voice is chosen on the page of the call.',
-            'call_stt_model': 'Recognizes your speech in calls with "Model of the chat". or/scribe-v3 is one of the fastest.',
+                'or/gemini-3.8-flash-tts and or/speech-2.8-turbo add 1-3 seconds of silence. '
+                'Models without or/ work through Replicate, they are slower, but don\'t need OpenRouter. The voice is chosen on the page of the call.',
+            'call_stt_model': 'Recognizes your speech in calls with "Model of the chat". or/scribe-v3 is one of the fastest. '
+                'Models without or/ work through Replicate, they are slower, but don\'t need OpenRouter.',
         }
         await botnav.print_buttons(
             message.chat.id,

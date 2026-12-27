@@ -16,3 +16,4 @@ matplotlib
 python-docx
 openpyxl
 pillow
+segno

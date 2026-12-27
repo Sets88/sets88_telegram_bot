@@ -66,7 +66,8 @@ def test_switch(chat, title, tool):
 
 def test_kinds_of_media(chat):
     def describe():
-        return ReplicateAgentTool().for_request(llm_module.conversations[1], {'user_id': 1})
+        tool, conversation, params = ReplicateAgentTool(), llm_module.conversations[1], {'user_id': 1}
+        return tool.get_summary(conversation, params) + tool.for_request(conversation, params).description
 
     everything = set(get_media_models(1))
     for title, gone in (
@@ -74,12 +75,12 @@ def test_kinds_of_media(chat):
     ):
         switch(chat, title)
         left = set(get_media_models(1))
-        assert not gone & left and 'speech-2.8-turbo' in left and 'gpt-4o-transcribe' in left
-        text = describe().description
-        assert f'switched off: {title.lower()}' in text and not any(f'- {x} -> ' in text or f'use {x},' in text for x in gone)
+        assert not gone & left and 'speech-2.8-turbo' in left and 'scribe-v2' in left
+        text = describe()
+        assert f'switched off: {title.lower()}' in text and not any(f'- {x} -> ' in text or f' - {x}' in text for x in gone)
         switch(chat, title)
         assert set(get_media_models(1)) == everything
-    assert 'switched off' not in describe().description
+    assert 'switched off' not in describe()
 
 
 def test_switched_off_tool_is_not_executed(chat):

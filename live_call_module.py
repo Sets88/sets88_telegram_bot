@@ -9,7 +9,8 @@ from telebot.types import Message, ReactionTypeEmoji, WebAppInfo
 
 import config
 from lib.chat_call import ChatCall
-from lib.live_call import CALL_TYPES as LIVE_CALL_TYPES, MAX_PAGE_MESSAGE, PHOTO_PREFIX, active_calls, is_call_available
+from lib.live_call import CALL_TYPES as LIVE_CALL_TYPES, MAX_PAGE_MESSAGE, PHOTO_PREFIX, LiveCall, active_calls, is_call_available
+from lib.languages import LANGUAGES
 from lib.reply_context import get_reply_context
 from lib.webapp_auth import is_user_allowed, validate_init_data
 from logger import logger
@@ -21,6 +22,11 @@ AUTH_TIMEOUT = 10
 
 # The first one is the default
 CALL_TYPES = {**LIVE_CALL_TYPES, ChatCall.model: ChatCall}
+
+
+def get_call_types() -> dict[str, type[LiveCall]]:
+    return CALL_TYPES if config.OPENROUTER_API_KEY else {ChatCall.model: ChatCall}
+
 
 PAGE_CSP = (
     "default-src 'self'; "
@@ -84,8 +90,9 @@ class LiveCallWebApp:
         user_id = user['id'] if user and is_user_allowed(user['id']) else None
         return web.json_response({
             'max_minutes': config.LIVE_CALL_MAX_MINUTES,
+            'languages': {code: name for code, (name, _) in LANGUAGES.items()},
             'models': [
-                {'id': x.model, 'title': x.title, 'photos': x.accepts_photos, 'voices': x.get_voices(user_id)} for x in CALL_TYPES.values()
+                {'id': x.model, 'title': x.title, 'photos': x.accepts_photos, 'voices': x.get_voices(user_id)} for x in get_call_types().values()
             ]
         })
 
@@ -95,8 +102,12 @@ class LiveCallWebApp:
         try:
             user, options = await self._authenticate(page)
             if user:
-                call_type = CALL_TYPES.get(str(options.get('model'))) or next(iter(CALL_TYPES.values()))
-                await call_type(self.botnav, user['id'], page, user.get('language_code'), str(options.get('voice'))).run()
+                call_types = get_call_types()
+                call_type = call_types.get(str(options.get('model'))) or next(iter(call_types.values()))
+                language = options.get('language')
+                if not isinstance(language, str) or language not in LANGUAGES:
+                    language = user.get('language_code')  # of the interface
+                await call_type(self.botnav, user['id'], page, language, str(options.get('voice'))).run()
         except Exception as exc:
             logger.exception(exc)
         await page.close()
