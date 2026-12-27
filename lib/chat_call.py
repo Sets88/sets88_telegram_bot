@@ -1,8 +1,7 @@
 """A call with the usual model of the chat, which can't talk by itself: its answers are read aloud phrase by phrase
 
-The page sends silence as zeros, so a pause is known at once. Then it has to be found out whether the user has finished:
-- the phrase is recognized and Jev reads the text
-- models which can listen get the sound itself, for them Smart Turn may decide earlier, without the text
+The page sends silence as zeros, so a pause is known at once. Then the phrase is recognized, and Jev reads the text to find
+out whether the user has finished. Models which can listen get the sound itself, they hear the intonation.
 If the user goes on before the answer is heard, the answer is dropped and the phrase continues.
 """
 import asyncio
@@ -21,22 +20,19 @@ from lib.live_call import SLOW_TASK, LiveCall, SendToChatTool, running_tasks
 from lib.llm import ConversationManager, MessageRole, MessageType
 from lib.speech_models import get_call_model
 from lib.structs import UniversalMessage
-from lib.turn_detector import get_turn_end_probability
 from lib.user_settings import get_settings
 from lib.voice_api import RATE, VoiceApi, make_wav
 from logger import logger
 
 
 BYTES_PER_SECOND = RATE * 2
-PAUSE_CHUNKS = 6  # 240 ms of silence is a pause for the page. Smart Turn works worse after a longer one
+PAUSE_CHUNKS = 6  # 240 ms of silence is a pause for the page
 
 IS_COMPLETE = .6
 IS_INTERRUPTION = .5
-IS_TURN_END = .8
 MAX_PAUSE = 2.5  # seconds, then the user is answered even if the phrase looks unfinished
 MAX_SPOKEN = 60  # seconds, longer phrases are sent to the model as a text
 MAX_PHRASE = 180
-GREEK = re.compile(r'[\u0370-\u03ff]')  # Smart Turn doesn't know Greek and often takes a pause for the end
 
 MAX_SPEAKING = 2  # requests to the voice model at once
 MIN_FIRST_PHRASE = 25  # characters, a long first sentence is cut to start speaking earlier
@@ -115,7 +111,7 @@ class Turn:
     """An answer of the model and what it answers to"""
     message: UniversalMessage
     sound: bytes = b''
-    heard: asyncio.Task | None = None  # recognition of the sound
+    text: str | None = None  # recognized in the sound, None if the recognition has failed
     is_shown: bool = False  # the user has heard something, or the tools are at work: it can't be dropped silently
     phrases: list[tuple[str, float]] = field(default_factory=list)  # and where it starts, in seconds
     length: float = 0.0  # seconds of the sound sent to the page
@@ -148,7 +144,6 @@ class ChatCall(LiveCall):
         self.turn_lock = asyncio.Lock()
         self.play_end = 0.0  # when the page finishes playing everything it has got
         self.held: float | None = None  # seconds left to play, the page waits while it is found out what the user wants
-        self.last_heard = ''
         self.announcements: set[asyncio.Task] = set()
 
     @classmethod
@@ -244,16 +239,8 @@ class ChatCall(LiveCall):
     async def _judge(self) -> None:
         """The user has made a pause. Speech cancels it at any moment, then the phrase goes on"""
         sound = bytes(self.phrase)
-        heard = asyncio.create_task(self._recognize(sound))
         try:
-            if not self._is_busy() and self._can_listen(sound) and not GREEK.search(self.last_heard):
-                probability = await get_turn_end_probability(sound)
-                if probability is not None and probability > IS_TURN_END:
-                    logger.info(f'Chat call: Smart Turn {probability:.2f}')
-                    await self._answer_to_speech(sound, heard)
-                    return
-
-            text = await asyncio.shield(heard)
+            text = await self._recognize(sound)
             if text == '':  # None means that the recognition has failed
                 self.phrase.clear()
                 await self._release()
@@ -277,7 +264,7 @@ class ChatCall(LiveCall):
                 await asyncio.shield(asyncio.create_task(self._interrupt()))
             if verdict.get('is_complete', 0) < IS_COMPLETE:
                 await asyncio.sleep(max(MAX_PAUSE - pause, 0))
-            await self._answer_to_speech(sound, heard)
+            await self._answer_to_speech(sound, text)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -293,7 +280,7 @@ class ChatCall(LiveCall):
             logger.error(f'Chat call has not recognized the speech: {type(exc).__name__}: {exc}')
             return None
 
-    async def _answer_to_speech(self, sound: bytes, heard: asyncio.Task) -> None:
+    async def _answer_to_speech(self, sound: bytes, text: str | None) -> None:
         # From here speech stops the answer, not the judge
         self.judging = None
         async with self.turn_lock:
@@ -305,8 +292,8 @@ class ChatCall(LiveCall):
                 content = 'data:audio/wav;base64,' + base64.b64encode(make_wav(sound)).decode()
                 message = self.brain.add_message(MessageRole.USER, content, MessageType.AUDIO)
             else:
-                message = self.brain.add_message(MessageRole.USER, heard.result())
-            await self._answer(message, sound, heard)
+                message = self.brain.add_message(MessageRole.USER, text)
+            await self._answer(message, sound, text)
 
     # What the model says
 
@@ -328,8 +315,8 @@ class ChatCall(LiveCall):
             self.held = None
             await self._notify('resume')
 
-    async def _answer(self, message: UniversalMessage, sound: bytes = b'', heard: asyncio.Task | None = None) -> None:
-        self.turn = turn = Turn(message, sound, heard, started=self.pause_start if sound else time.monotonic())
+    async def _answer(self, message: UniversalMessage, sound: bytes = b'', text: str | None = None) -> None:
+        self.turn = turn = Turn(message, sound, text, started=self.pause_start if sound else time.monotonic())
         self.quiet.clear()
         await self._notify('answer')
         turn.task = asyncio.create_task(self._run_turn(turn))
@@ -404,8 +391,7 @@ class ChatCall(LiveCall):
         """Phrases are made at the same time, but they are sent in the right order"""
         while item := await sounds.get():
             phrase, parts = item
-            if not await self._show(turn):
-                return
+            self._show(turn)
             turn.phrases.append((phrase, turn.length))
             self._on_transcript('assistant', f'{phrase} ')
             turn.record = self.transcript[-1]
@@ -421,30 +407,21 @@ class ChatCall(LiveCall):
                 if not self.page.closed:
                     await self.page.send_bytes(part)
 
-    async def _show(self, turn: Turn) -> bool:
-        """The turn becomes a part of the call. False if it was not speech"""
+    def _show(self, turn: Turn) -> None:
+        """The turn becomes a part of the call"""
         if turn.is_shown:
-            return True
-        if turn.heard:
-            text = await asyncio.shield(turn.heard)
-            if turn.is_shown:  # a tool and a phrase have waited together
-                return True
-            if text == '':
-                logger.info('Chat call: the answer to a noise is dropped')
-                self._forget(turn)
-                turn.task.cancel()
-                return False
-            if text:
-                self.last_heard = text
-                # The recording would be sent again with every next phrase
-                turn.message.content, turn.message.content_type = text, MessageType.TEXT
-            self._on_transcript('user', text or '[not recognized]')
-            self._on_phrase_end()
+            return
         turn.is_shown = True
-        return True
+        if turn.sound:
+            if turn.text:
+                # The recording would be sent again with every next phrase
+                turn.message.content, turn.message.content_type = turn.text, MessageType.TEXT
+            self._on_transcript('user', turn.text or '[not recognized]')
+            self._on_phrase_end()
 
     async def _on_tool(self, name: str) -> None:
-        if self.turn and await self._show(self.turn):
+        if self.turn:
+            self._show(self.turn)
             await self._notify('working', active=True)
 
     def _forget(self, turn: Turn) -> None:

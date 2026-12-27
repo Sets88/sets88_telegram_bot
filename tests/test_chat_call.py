@@ -1,7 +1,6 @@
 """Calls with the usual models: speech services and the model are fake, the page and the server are real"""
 import asyncio
 
-import numpy as np
 import pytest
 
 import llm_module
@@ -9,7 +8,6 @@ from lib import chat_call, live_call, user_settings
 from lib.chat_call import clean_speech, cut_phrase
 from lib.speech_models import get_call_models
 from lib.structs import AIProvider, LLMModel, MessageRole, MessageType
-from lib.turn_detector import MODEL_PATH, get_features, resample
 from lib.voice_api import VoiceApi
 from live_call_module import handle_chat_message
 from test_live_call import connect, make_message, run, until
@@ -30,7 +28,6 @@ class Services:
         self.answers = []
         self.asked = []
         self.spoken = []
-        self.turn_end = None
         self.wait_model = None
         services = self
 
@@ -69,11 +66,7 @@ class Services:
                 else:
                     yield word + ' '
 
-        async def get_probability(pcm):
-            return services.turn_end
-
         monkeypatch.setattr(chat_call, 'VoiceApi', Api)
-        monkeypatch.setattr(chat_call, 'get_turn_end_probability', get_probability)
         monkeypatch.setattr(chat_call.ConversationManager, 'make_request', make_request)
         monkeypatch.setattr(chat_call, 'MAX_PAUSE', .3)
         model = LLMModel(AIProvider.OPENROUTER, 'test', 'Test model', audio=audio)
@@ -234,42 +227,23 @@ def test_interruptions(monkeypatch):
     run(monkeypatch, scenario)
 
 
-@pytest.mark.parametrize('turn_end,verdict,language', [(.95, .1, 'en'), (.95, .9, 'el'), (.2, .9, 'en'), (None, .9, 'en')])
-def test_model_which_listens(monkeypatch, turn_end, verdict, language):
-    """It gets the sound, the next requests have the text instead of it. Greek is judged only by the text"""
+@pytest.mark.parametrize('is_recognized', [True, False])
+def test_model_which_listens(monkeypatch, is_recognized):
+    """It gets the sound, the next requests have the text instead of it. A failed recognition doesn't stop the call"""
     services = Services(monkeypatch, audio=True)
-    services.turn_end = turn_end
-    services.texts = ['Question']
-    judged = []
-    services.verdicts = type('Verdicts', (), {'get': lambda self, text, default: judged.append(text) or {'is_complete': verdict}})()
+    services.texts = ['', 'Question' if is_recognized else chat_call.aiohttp.ClientError()]
 
     async def scenario(client, provider):
         page, call = await start(client)
         call.play_end = 0
-        call.last_heard = 'Καλημέρα' if language == 'el' else 'Hi'
+        await say(page)  # a noise
+        await until(lambda: services.recognized and not call.phrase)
+        assert len(services.asked) == 1
         await say(page)
         await until(lambda: len(services.asked) == 2 and call.turn.task.done())
         assert services.asked[1][-1][1] == 'audio' and services.asked[1][-1][2].startswith('data:audio/wav;base64,')
-        assert bool(judged) == (language == 'el' or turn_end != .95)
-        assert [x.content for x in call.brain.messages if x.role == MessageRole.USER][-1] == 'Question'
-        assert all(x.content_type == MessageType.TEXT for x in call.brain.messages)
-        await hang_up(page)
-    run(monkeypatch, scenario)
-
-
-def test_noise_is_not_answered(monkeypatch):
-    services = Services(monkeypatch, audio=True)
-    services.turn_end = .99
-    services.texts = ['']
-
-    async def scenario(client, provider):
-        page, call = await start(client)
-        call.play_end = 0
-        count = len(services.spoken)
-        await say(page)
-        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
-        assert call.turn.task.cancelled() and call.turn.length == 0 and len(services.spoken) <= count + 1
-        assert not any(x.content_type == MessageType.AUDIO for x in call.brain.messages)
+        message = [x for x in call.brain.messages if x.role == MessageRole.USER][-1]
+        assert message.content == 'Question' if is_recognized else message.content_type == MessageType.AUDIO
         await hang_up(page)
     run(monkeypatch, scenario)
 
@@ -363,14 +337,3 @@ def test_phrases():
     text = 'Если говорить совсем коротко, то это'
     assert text[:cut_phrase(text, True)] == 'Если говорить совсем коротко, '
     assert cut_phrase('Τι κάνεις; Εγώ', True) == 11
-
-
-def test_smart_turn():
-    pytest.importorskip('onnxruntime')
-    time = np.arange(48000) / 24000
-    sound = (np.sin(2 * np.pi * 440 * time) * 8000).astype(np.int16).tobytes()
-    samples = resample(sound)
-    assert samples.size == 32000 and abs(np.abs(samples[1000:-1000]).max() - 8000 / 32768) < .01
-    assert get_features(samples).shape == (1, 80, 800)
-    assert MODEL_PATH.endswith('.onnx')
-    assert 0 <= asyncio.run(chat_call.get_turn_end_probability(sound)) <= 1

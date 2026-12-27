@@ -16,5 +16,3 @@ matplotlib
 python-docx
 openpyxl
 pillow
-numpy
-onnxruntime
