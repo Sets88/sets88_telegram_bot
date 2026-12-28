@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from replicate.exceptions import ModelError, ReplicateError
 
+import live_call_module
 from lib import audio, chat_call, live_call, speech_models, user_settings, voice_api
 from lib.chat_call import clean_speech, cut_phrase
 from lib.speech_models import get_call_model, get_call_models, get_voices
@@ -41,9 +42,10 @@ class Services:
         services = self
 
         class Api:
-            def __init__(self, session, voice_model, recognition_model, language):
+            def __init__(self, session, voice_model, recognition_model, language, spoken_language):
                 services.models = voice_model, recognition_model
                 services.language = language
+                services.spoken_language = spoken_language
 
             async def recognize(self, pcm):
                 services.recognized.append(pcm)
@@ -933,6 +935,38 @@ def test_replicate_is_stopped(monkeypatch, is_interrupted):
     asyncio.run(scenario())
 
 
+def test_language_of_telegram_is_not_forced(monkeypatch):
+    services = Services(monkeypatch)
+    validate = live_call_module.validate_init_data
+    monkeypatch.setattr(live_call_module, 'validate_init_data', lambda x: validate(x) | {'language_code': 'ru'})
+
+    async def scenario(client, provider):
+        page = await connect(client, model='chat')
+        await until(lambda: services.asked)
+        assert services.language == 'ru' and services.spoken_language is None
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_recognition_knows_the_language(monkeypatch):
+    allow_replicate(monkeypatch)
+    asked = []
+    monkeypatch.setattr(replicate_client, 'replicate_execute', lambda model_id, data, stop: asked.append(data) or 'Γεια')
+
+    async def ask(path, data, timeout):
+        asked.append(data)
+        return {'text': 'Γεια'}
+
+    async def scenario():
+        for model, field in (('scribe-v2', 'language_code'), ('or/scribe-v3', 'language')):
+            for language in ('el', None):
+                api = VoiceApi(None, '', model, 'ru', language)
+                api._ask = ask
+                assert await api.recognize(VOICE) == 'Γεια'
+                assert asked[-1].get(field) == language and (field in asked[-1]) == bool(language)
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('chosen,expected', [('el', 'el'), ('', None), ('xx', None), (['el'], None)])
 def test_language_of_the_call(monkeypatch, chosen, expected):
     services = Services(monkeypatch)
@@ -942,7 +976,7 @@ def test_language_of_the_call(monkeypatch, chosen, expected):
         page = await client.ws_connect('/call/api/ws')
         await page.send_json({'init_data': make_init_data(1), 'model': 'chat', 'language': chosen})
         await until(lambda: services.asked)
-        assert services.language == expected
+        assert services.language == expected and services.spoken_language == expected
         assert ('"el"' in services.asked[0][-1][2]) == (expected == 'el')
         await hang_up(page)
     run(monkeypatch, scenario)

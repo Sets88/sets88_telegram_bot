@@ -201,7 +201,9 @@ class ChatCall(CallSession):
         async with aiohttp.ClientSession() as session:
             self.api = VoiceApi(
                 session, get_call_model(self.user_id, settings['call_tts_model'], 'is_speech'),
-                get_call_model(self.user_id, settings['call_stt_model'], 'is_transcription'), self.language
+                get_call_model(self.user_id, settings['call_stt_model'], 'is_transcription'), self.language,
+                # The language of Telegram is not always the one the user speaks, then the model finds it out by itself
+                self.language if self.is_language_chosen else None
             )
             try:
                 return await self._talk()

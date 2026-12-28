@@ -70,12 +70,16 @@ async def run_replicate(function: Callable[..., Any], *args: Any) -> Any:
 
 
 class VoiceApi:
-    def __init__(self, session: aiohttp.ClientSession, voice_model: str, recognition_model: str, language: str | None = None) -> None:
-        """Names of the models are from SPEECH_MODELS"""
+    def __init__(
+        self, session: aiohttp.ClientSession, voice_model: str, recognition_model: str, language: str | None = None,
+        spoken_language: str | None = None
+    ) -> None:
+        """Names of the models are from SPEECH_MODELS. `spoken_language` is what the user speaks, detected by the sound if omitted"""
         self.session = session
         self.voice_model = voice_model
         self.recognition_model = recognition_model
         self.language = language
+        self.spoken_language = spoken_language
 
     def _post(self, path: str, data: dict[str, Any], timeout: float) -> Any:
         return self.session.post(
@@ -96,11 +100,12 @@ class VoiceApi:
         if model['provider'] == 'replicate':
             file = io.BytesIO(sound)
             file.name = 'speech.wav'
-            text = await run_replicate(transcribe_blocking, self.recognition_model, file)
+            text = await run_replicate(transcribe_blocking, self.recognition_model, file, self.spoken_language)
         else:
-            text = (await self._ask('audio/transcriptions', {
-                'model': model['model_id'], 'input_audio': {'data': base64.b64encode(sound).decode(), 'format': 'wav'}
-            }, STT_TIMEOUT)).get('text')
+            data = {'model': model['model_id'], 'input_audio': {'data': base64.b64encode(sound).decode(), 'format': 'wav'}}
+            if self.spoken_language:
+                data['language'] = self.spoken_language
+            text = (await self._ask('audio/transcriptions', data, STT_TIMEOUT)).get('text')
         # Sounds come as (laughs) or [noise]
         text = re.sub(r'\([^)]*\)|\[[^\]]*\]', ' ', str(text or ''))
         text = ' '.join(text.split())

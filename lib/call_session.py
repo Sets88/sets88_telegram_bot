@@ -105,6 +105,7 @@ class CallSession:
             user_id=user_id, botnav=botnav, features=get_enabled_features(user_id, is_private=True)
         )
         self.language = language
+        self.is_language_chosen = False  # by the user for this call, otherwise it is only a guess
         # An unknown voice breaks the session
         self.voice = voice if voice in self.voices else next(iter(self.voices))
         self.transcript: list[list[str]] = []  # [speaker, text]

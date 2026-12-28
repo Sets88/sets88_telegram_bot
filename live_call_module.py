@@ -106,9 +106,12 @@ class LiveCallWebApp:
                 call_types = get_call_types()
                 call_type = call_types.get(str(options.get('model'))) or next(iter(call_types.values()))
                 language = options.get('language')
-                if not isinstance(language, str) or language not in LANGUAGES:
+                is_chosen = isinstance(language, str) and language in LANGUAGES
+                if not is_chosen:
                     language = user.get('language_code')  # of the interface
-                await call_type(self.botnav, user['id'], page, language, str(options.get('voice'))).run()
+                call = call_type(self.botnav, user['id'], page, language, str(options.get('voice')))
+                call.is_language_chosen = is_chosen
+                await call.run()
         except Exception as exc:
             logger.exception(exc)
         await page.close()
