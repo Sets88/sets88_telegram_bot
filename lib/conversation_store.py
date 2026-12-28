@@ -63,6 +63,8 @@ def apply_role(user_id: int, conversation: ConversationManager, name: str) -> st
     conversation.set_config_param('system_prompt', role['system_prompt'])
     if 'one_off' in role:
         conversation.set_config_param('one_off', role['one_off'])
+    conversation.set_config_param('turn_prompt', role.get('turn_prompt'))
+    conversation.set_config_param('max_pause', role.get('max_pause'))
 
     model: LLMModel | None = role.get('model')
     if not model or not is_llm_model_allowed(user_id, model):

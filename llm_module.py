@@ -17,8 +17,9 @@ from lib.llm import openai_instance
 from lib.llm import LLM_RESPONSE_TIMEOUT
 from lib.llm.errors import describe_error, is_context_exceeded
 from lib.llm_models import AVAILABLE_LLM_MODELS, get_model_title
-from lib.agents import OPENAI_IMAGE_MODELS
+from lib.agents import OPENAI_IMAGE_MODELS, load_known_images
 from lib.audio import AudioError, get_audio, get_audio_title, load_audio, make_llm_audio
+from lib.chat_call import MAX_PAUSE
 from lib.conversation_store import CHAT_ROLES, DEFAULT_ROLE, apply_role, save_conversation
 from lib.documents import Document, DocumentError, describe_text, get_document, load_document
 from lib.interests import get_base_url as get_interests_url, is_connected as is_interests_connected
@@ -68,6 +69,7 @@ MEDIA_PREFERENCES: dict[str, tuple[str, Callable[[int], list[str]]]] = {
 MESSAGE_LIMIT = 4096
 SPLIT_MESSAGE = 3900  # a longer message may be a part of a text split by Telegram
 PROMPT_PREVIEW = 1000
+CALL_PAUSES = (4, 6, 8, 10, 15, 20)  # seconds
 
 OLD_CONVERSATION_TIMEOUT = 3600 # 1 hour
 
@@ -213,6 +215,8 @@ class RoleEditor:
             f'🤖 Model({get_model_title(model) if model else "default"})': functools.partial(cls.show_models, name),
             f'🎯 One Off {"✅" if role["one_off"] else "❌"}': functools.partial(cls.toggle, name, 'one_off'),
             f'🧠 Thinking {"✅" if role["thinking"] else "❌"}': functools.partial(cls.toggle, name, 'thinking'),
+            f'📞 End of phrase in calls {"✅" if role["turn_prompt"] else "❌"}': functools.partial(cls.request_turn_prompt, name),
+            f'⏳ Max pause in calls({role["max_pause"] or MAX_PAUSE}s)': functools.partial(cls.show_pauses, name),
             '🗑️ Delete': functools.partial(cls.request_delete, name),
             '⬅️ Back': cls.show_roles,
         })
@@ -327,6 +331,62 @@ class RoleEditor:
             return
         await cls._update(name, botnav, message, system_prompt=prompt)
 
+    # Calls
+
+    @classmethod
+    async def request_turn_prompt(cls, name: str, botnav: TeleBotNav, message: Message, error: str = '') -> None:
+        role = user_roles.get_user_roles(botnav.get_user(message).id).get(name)
+        if not role:
+            await cls.show_roles(botnav, message)
+            return
+        botnav.set_next_handler(message, functools.partial(cls.receive_turn_prompt, name))
+        prompt = role['turn_prompt']
+        text = (
+            'In calls with the model of the chat Jev decides whether you have finished the phrase. Send what it has to know '
+            'about your speech, for example: "The user is a beginner in Greek and makes long pauses to recall words"'
+        )
+        if prompt:
+            text += f'\n\nNow:\n{prompt}'
+        buttons: dict[str, Any] = {'⬅️ Cancel': functools.partial(cls.show_role, name)}
+        if prompt:
+            buttons = {'🧹 Remove': functools.partial(cls._update_call, name, 'turn_prompt', ''), **buttons}
+        await cls._show(botnav, message, f'{error}\n\n{text}'.strip(), buttons)
+
+    @classmethod
+    async def receive_turn_prompt(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        if message.text and len(message.text) >= SPLIT_MESSAGE:
+            await cls.refuse_turn_prompt(name, botnav, message)
+            return
+        try:
+            prompt = user_roles.check_prompt(message.text, user_roles.MAX_TURN_PROMPT)
+        except RoleError as exc:
+            await cls.request_turn_prompt(name, botnav, message, str(exc))
+            return
+        await cls._update(name, botnav, message, turn_prompt=prompt)
+
+    @classmethod
+    async def refuse_turn_prompt(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        """The next messages may be the rest of a text split by Telegram, so only the button allows to send another one"""
+        botnav.set_next_handler(message, functools.partial(cls.refuse_turn_prompt, name))
+        await cls._show(
+            botnav, message, f'The text is too long, the limit is {user_roles.MAX_TURN_PROMPT} characters. Nothing is saved', {
+                '✏️ Send another text': functools.partial(cls.request_turn_prompt, name),
+                '⬅️ Cancel': functools.partial(cls.show_role, name)
+            }
+        )
+
+    @classmethod
+    async def show_pauses(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        buttons: dict[str, Any] = {f'Default ({MAX_PAUSE}s)': functools.partial(cls._update_call, name, 'max_pause', None)}
+        for pause in CALL_PAUSES:
+            buttons[f'{pause}s'] = functools.partial(cls._update_call, name, 'max_pause', pause)
+        buttons['⬅️ Back'] = functools.partial(cls.show_role, name)
+        await cls._show(botnav, message, 'How long to wait in calls if the phrase looks unfinished:', buttons)
+
+    @classmethod
+    async def _update_call(cls, name: str, key: str, value: Any, botnav: TeleBotNav, message: Message) -> None:
+        await cls._update(name, botnav, message, **{key: value})
+
     # Other parameters
 
     @classmethod
@@ -433,6 +493,9 @@ class LLMRouter:
     async def set_system_prompt(cls, botnav: TeleBotNav, message: Message) -> None:
         conversation = get_or_create_conversation(botnav, message)
         conversation.set_config_param('system_prompt', message.text)
+        # They describe the user of the previous role
+        conversation.set_config_param('turn_prompt', None)
+        conversation.set_config_param('max_pause', None)
 
         await cls.show_chat_options(botnav, message)
 
@@ -1133,6 +1196,9 @@ class LLMRouter:
                     else:
                         await sender.feed(chunk)
 
+        async def load_images(urls: list[str]) -> dict[str, bytes]:
+            return (await load_known_images(conversation, urls))[0]
+
         async with ReplySender(
             botnav.bot,
             chat_id,
@@ -1140,7 +1206,8 @@ class LLMRouter:
             is_private=is_private,
             prettify=message.state_data.get('prettify_answers', True),
             speech_callback=send_speech if speech_model != 'Off' else None,
-            get_image=conversation.get_cached_data
+            get_image=conversation.get_cached_data,
+            load_images=load_images
         ) as sender:
             conversation.set_config_param('output_hint', RICH_OUTPUT_HINT if sender.rich else None)
             try:

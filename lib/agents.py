@@ -622,6 +622,28 @@ class FetchUrlAgentTool(AgentTool):
 MAX_LOADED_IMAGES = 10
 
 
+async def load_known_images(
+    conversation: 'ConversationManager', urls: list[str]
+) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Pictures and errors by their addresses. Addresses which the model could make up are not opened"""
+    unknown = conversation.get_unknown_urls([x for x in urls if not is_trusted_site(x)])
+    allowed = [x for x in urls if x not in unknown]
+    results = await asyncio.gather(*(load_image(x) for x in allowed), return_exceptions=True)
+    loaded: dict[str, bytes] = {}
+    failed: dict[str, str] = {
+        x: 'this address is not from the user, tools or search results, take one from there or a page of Wikipedia'
+        for x in urls if x in unknown
+    }
+    for url, result in zip(allowed, results):
+        if isinstance(result, bytes):
+            loaded[url] = result
+        else:
+            if not isinstance(result, WebError):
+                logger.error(f'Failed to load a picture: {type(result).__name__}: {result}')
+            failed[url] = str(result) if isinstance(result, WebError) else 'internal error'
+    return loaded, failed
+
+
 class LoadImagesAgentTool(AgentTool):
     type = 'function'
     providers = [AIProvider.OPENAI, AIProvider.ANTHROPIC, AIProvider.OLLAMA, AIProvider.OPENROUTER]
@@ -658,23 +680,12 @@ class LoadImagesAgentTool(AgentTool):
             raise ToolError('this answer can not have pictures inside')
 
         urls = list(dict.fromkeys(x.strip() for x in urls))
-        unknown = conversation.get_unknown_urls([x for x in urls if not is_trusted_site(x)])
-        allowed = [x for x in urls if x not in unknown]
-        results = await asyncio.gather(*(load_image(x) for x in allowed), return_exceptions=True)
+        images, failed = await load_known_images(conversation, urls)
         loaded: dict[str, str] = {}
-        failed: dict[str, str] = {
-            x: 'this address is not from the user, tools or search results, take one from there or a page of Wikipedia'
-            for x in urls if x in unknown
-        }
-        for url, result in zip(allowed, results):
-            if isinstance(result, bytes):
-                image_id = conversation.cache_data(result)
-                context.inline_images[image_id] = result
-                loaded[url] = f'![caption](image:{image_id})'
-            else:
-                if not isinstance(result, WebError):
-                    logger.error(f'Failed to load a picture: {type(result).__name__}: {result}')
-                failed[url] = str(result) if isinstance(result, WebError) else 'internal error'
+        for url, image in images.items():
+            image_id = conversation.cache_data(image)
+            context.inline_images[image_id] = image
+            loaded[url] = f'![caption](image:{image_id})'
         if not loaded:
             raise ToolTargetError(f'nothing is loaded: {json.dumps(failed, ensure_ascii=False)}')
         return json.dumps({

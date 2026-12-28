@@ -125,6 +125,53 @@ def test_changes_of_the_current_role_work_at_once(chat):
     assert chat.config.system_prompt == conversation_store.CHAT_ROLES[DEFAULT_ROLE]['system_prompt']
 
 
+def test_parameters_of_calls(chat):
+    create(chat)
+    chat.press('Use this role')
+    assert not chat.config.turn_prompt and chat.config.max_pause is None
+    chat.press('Role(')
+    chat.press('Edit my roles')
+    chat.press('Pirate')
+    chat.press('End of phrase')
+    chat.send('x' * 2001)
+    assert 'too long' in chat.text and 'next_handler' in chat.state
+    chat.send('Speaks slowly')
+    chat.press('Max pause in calls(2.5s)')
+    chat.press('10s')
+    assert (chat.config.turn_prompt, chat.config.max_pause) == ('Speaks slowly', 10)
+    chat.press('End of phrase in calls ✅')
+    assert 'Speaks slowly' in chat.text
+    chat.press('Remove')
+    chat.press('Max pause in calls(10s)')
+    chat.press('Default')
+    assert not chat.config.turn_prompt and chat.config.max_pause is None and 'next_handler' not in chat.state
+
+    # Built-in roles have them too, and nothing stays in the next role
+    asyncio.run(LLMRouter.set_role('Gr Teacher', chat, chat.make_message(True)))
+    assert 'Greek' in chat.config.turn_prompt and chat.config.max_pause == 10
+    asyncio.run(LLMRouter.set_role(DEFAULT_ROLE, chat, chat.make_message(True)))
+    assert not chat.config.turn_prompt and chat.config.max_pause is None
+
+
+def test_split_notes_for_jev(chat):
+    create(chat)
+    chat.press('End of phrase')
+    for part in ('a' * 4096, 'b' * 904, 'c'):  # nothing of a long text is saved
+        chat.send(part)
+        assert 'too long' in chat.text and not user_roles.get_user_roles(1)['Pirate']['turn_prompt']
+    chat.press('Send another')
+    chat.send('Speaks slowly')
+    assert user_roles.get_user_roles(1)['Pirate']['turn_prompt'] == 'Speaks slowly'
+
+
+def test_own_system_prompt_resets_calls(chat):
+    asyncio.run(LLMRouter.set_role('Gr Teacher', chat, chat.make_message(True)))
+    assert chat.config.turn_prompt and chat.config.max_pause
+    asyncio.run(LLMRouter.set_system_prompt(chat, chat.make_message(False, text='You teach English')))
+    assert chat.config.system_prompt == 'You teach English'
+    assert not chat.config.turn_prompt and chat.config.max_pause is None
+
+
 @pytest.mark.parametrize('name', ['', None, 'x' * 33, '/start', 'a\nb', 'assistant', 'PIRATE'])
 def test_wrong_name_is_asked_again(chat, name):
     create(chat)

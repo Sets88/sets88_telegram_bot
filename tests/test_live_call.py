@@ -19,7 +19,7 @@ from lib import live_call
 from lib.utils import mask_secrets
 from live_call_module import LiveCallWebApp, handle_chat_message
 from test_web_security import make_init_data
-from lib import call_session, conversation_store
+from lib import call_session, conversation_store, live_call_chat
 from lib.llm import MessageRole, MessageType
 from lib.tool_context import ToolContext
 
@@ -32,6 +32,7 @@ class Bot:
     def __init__(self):
         self.sent = []
         self.reactions = []
+        self.drafts = []
 
     async def send_message(self, chat_id, text, **kwargs):
         assert chat_id == 1
@@ -40,10 +41,11 @@ class Bot:
     async def send_rich_message(self, chat_id, message, **kwargs):
         await self.send_message(chat_id, message.markdown)
 
-    async def send_message_draft(self, *args, **kwargs):
-        pass
+    async def send_message_draft(self, chat_id, draft_id, text, **kwargs):
+        self.drafts.append(text)
 
-    send_rich_message_draft = send_message_draft
+    async def send_rich_message_draft(self, chat_id, draft_id, message, **kwargs):
+        self.drafts.append(message.markdown or message.html)
 
     async def set_message_reaction(self, chat_id, message_id, reaction):
         self.reactions.append(message_id)
@@ -457,6 +459,41 @@ def test_slow_task(monkeypatch, hang_up):
             assert 'The video is in the chat' in item['content'][0]['text']
             await page.close()
         await until(lambda: not call_session.active_calls and not call_session.running_tasks)
+    run(monkeypatch, scenario)
+
+
+def test_tools_of_the_helper_are_shown_in_the_chat(monkeypatch):
+    monkeypatch.setattr(live_call_chat, 'PHRASE_PAUSE', .1)
+    ready = asyncio.Event()
+
+    async def ask(self, request, context):
+        await context.status_callback('web_search')
+        await ready.wait()
+        return 'It is sunny'
+    monkeypatch.setattr(live_call.LiveCall, '_ask_llm', ask)
+
+    async def scenario(client, provider):
+        bot = provider.nav.bot
+        page, _ = await start(client)
+        chat = call_session.active_calls[1].chat
+        await provider.send('response.function_call_arguments.done', call_id='c1', arguments='{"request": "weather"}')
+        await until(lambda: any('web_search' in x for x in bot.drafts))
+        sender = chat.sender
+        await asyncio.sleep(.3)
+        assert chat.sender is sender  # a pause in the speech doesn't close it
+
+        # The status comes back after the words said meanwhile
+        await provider.send('response.output_audio_transcript.delta', delta='Let me check')
+        await until(lambda: 'Let me check' in bot.sent)
+        await until(lambda: chat.sender and chat.sender.status == 'web_search')
+
+        # The draft is closed at once, otherwise it would turn into "Thinking…"
+        monkeypatch.setattr(live_call_chat, 'PHRASE_PAUSE', 60)
+        ready.set()
+        await until(lambda: not chat.status and not chat.sender)
+        assert bot.sent == ['Let me check']
+        await page.close()
+        await until(lambda: not call_session.active_calls)
     run(monkeypatch, scenario)
 
 

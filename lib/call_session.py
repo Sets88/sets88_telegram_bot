@@ -115,6 +115,7 @@ class CallSession:
         self.deliveries: set[asyncio.Task] = set()  # they bring the results to the user
         self.started = False
         self.ended = False
+        self.saved = asyncio.Event()  # the call is over, and the chat knows what was said in it
         self.replaced = asyncio.Event()
 
     @classmethod
@@ -143,10 +144,13 @@ class CallSession:
             logger.info(
                 f'Live call of {self.user_id} with {self.model} has ended: {reason or "the user has hung up"}{self._get_log_details()}'
             )
-            await self._notify('ended', reason=reason)
-            if self.started:
-                self.chat.send_text(f'📞 {reason or "The call is over"}')
-                await self._save_transcript()
+            try:
+                await self._notify('ended', reason=reason)
+                if self.started:
+                    self.chat.send_text(f'📞 {reason or "The call is over"}')
+                    await self._save_transcript()
+            finally:
+                self.saved.set()
             if not self.deliveries:
                 await self.chat.close()
 

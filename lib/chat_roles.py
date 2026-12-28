@@ -460,6 +460,12 @@ You are an experienced and patient Greek language teacher specializing in teachi
   - Highlight common mistakes learners make with this type of phrase
 '''
 
+GREEK_TEACHER_TURN_PROMPT = (
+    'The user is a beginner learning Greek and speaks slowly, with long pauses to recall words. Mistakes, separate words '
+    'and broken grammar mean that the phrase is still being built. It is finished if it is clearly a whole sentence, '
+    'a question or a direct answer to the assistant.'
+)
+
 
 def get_chat_roles(available_llm_models: dict[str, 'LLMModel'], default_model_name: str) -> dict[str, dict[str, Any]]:
     """Returns chat roles configuration with system prompts."""
@@ -533,6 +539,8 @@ def get_chat_roles(available_llm_models: dict[str, 'LLMModel'], default_model_na
         },
         'Gr Teacher': {
             'system_prompt': GREEK_TEACHER_PROMPT,
+            'turn_prompt': GREEK_TEACHER_TURN_PROMPT,
+            'max_pause': 10,
             'model': available_llm_models.get(
                 'claude-opus-5-6',
                 available_llm_models[default_model_name]

@@ -92,4 +92,6 @@ class ConversationConfig:
     stt_model: str | None = None
     call_tts_model: str | None = None
     call_stt_model: str | None = None
+    turn_prompt: str | None = None  # for Jev, which finds the end of a phrase in calls
+    max_pause: float | None = None  # seconds in calls, None is the default
     output_hint: str | None = None  # how to format the answer, depends on where it is shown

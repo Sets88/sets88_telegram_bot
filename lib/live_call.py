@@ -107,6 +107,7 @@ class LiveCall(CallSession):
         self.upstream: aiohttp.ClientWebSocketResponse | None = None
         self.unhandled: Counter[str] = Counter()  # types of events, for the log
         self.is_skipping = False  # the rest of an interrupted answer is still coming
+        self.context.status_callback = self._on_tool
 
     def _get_log_details(self) -> str:
         return f', events without handling: {dict(self.unhandled)}'
@@ -201,6 +202,10 @@ class LiveCall(CallSession):
         logger.error(f'Live call is closed by the provider: {self.upstream.close_code}')
         raise CallEnd('The voice model has ended the call')
 
+    async def _on_tool(self, name: str) -> None:
+        """A tool of the helper"""
+        self.chat.set_status(name)
+
     def _start_task(self, task_id: str, request: str = '') -> None:
         self.deliver(self._run_task(task_id, request))
 
@@ -219,6 +224,8 @@ class LiveCall(CallSession):
             except (ConnectionError, aiohttp.ClientError):
                 pass  # the call is ending, the result goes to the chat
         answer = await job
+        if not self.jobs:
+            self.chat.set_status('')
         await self._notify('working', active=bool(self.jobs))
 
         if not self.ended and not is_soon:

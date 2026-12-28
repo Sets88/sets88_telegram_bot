@@ -52,7 +52,8 @@ class Services:
                     raise text
                 return text
 
-            async def judge(self, text, last_answer, current_speech=None):
+            async def judge(self, text, last_answer, current_speech=None, notes=None):
+                services.notes = notes
                 return services.verdicts.get(text, {'is_complete': .9, 'is_interruption': .9})
 
             async def speak(self, voice, text):
@@ -156,6 +157,33 @@ def test_words_do_not_wait_for_search(monkeypatch):
     run(monkeypatch, scenario)
 
 
+def test_tool_is_shown_in_the_chat(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['Weather?']
+    ready = asyncio.Event()
+
+    async def search(brain, params):
+        await params.status_callback('web_search')
+        await ready.wait()
+        return 'It is sunny.'
+    services.answers = ['Hello!', search]
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        await say(page)
+        await until(lambda: any('web_search' in x for x in provider.nav.bot.drafts))
+        ready.set()
+        await until(lambda: call.turn.task.done())
+        assert not call.chat.status
+        await until(lambda: any('It is sunny.' in x for x in provider.nav.bot.sent))
+        # A slow tool may go on after the answer
+        await call._on_tool('web_search')
+        assert not call.chat.status
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
 def test_unfinished_phrase(monkeypatch):
     services = Services(monkeypatch)
     services.texts = ['I want to', 'I want to know the weather', 'And']
@@ -178,6 +206,529 @@ def test_unfinished_phrase(monkeypatch):
         assert services.asked[2][-1][2] == 'And'
         await hang_up(page)
     run(monkeypatch, scenario)
+
+
+def test_role_waits_longer(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['And', 'Done']
+    services.verdicts = {'And': {'is_complete': .1}}
+    monkeypatch.setattr(chat_call, 'MAX_PAUSE', .05)
+    role = conversation_store.CHAT_ROLES[conversation_store.DEFAULT_ROLE]
+    monkeypatch.setitem(conversation_store.CHAT_ROLES, conversation_store.DEFAULT_ROLE, role | {'turn_prompt': 'Slow', 'max_pause': .6})
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        await say(page)
+        await asyncio.sleep(.3)
+        assert services.notes == 'Slow' and len(services.asked) == 1
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        # A finished phrase doesn't wait
+        call.play_end = 0
+        call.conversation.set_config_param('max_pause', 60)
+        await say(page)
+        await until(lambda: len(services.asked) == 3)
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def set_long_pause(monkeypatch):
+    role = conversation_store.CHAT_ROLES[conversation_store.DEFAULT_ROLE]
+    monkeypatch.setitem(conversation_store.CHAT_ROLES, conversation_store.DEFAULT_ROLE, role | {'max_pause': 60})
+
+
+def test_long_pause_is_only_for_verdicts(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['Done']
+    services.verdicts = {'Done': {}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        await say(page)
+        await until(lambda: len(services.asked) == 2)
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_tap_ends_the_pause(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['And']
+    services.verdicts = {'And': {'is_complete': .1}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        await say(page)
+        await until(lambda: services.recognized)
+        await asyncio.sleep(.05)
+        assert len(services.asked) == 1
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        assert services.asked[1][-1][2] == 'And' and not call.phrase
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('is_recognized', [True, False])
+def test_text_during_the_pause(monkeypatch, is_recognized):
+    services = Services(monkeypatch)
+    services.texts = ['How to say', 'Next']
+    services.verdicts = {'How to say': {'is_complete': .1}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        if is_recognized:
+            ready.set()
+        await say(page)
+        await until(lambda: services.recognized if is_recognized else started)
+        await asyncio.sleep(.05)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await asyncio.sleep(.05)
+        ready.set()  # otherwise the text comes earlier than the recognition ends
+        assert await sending
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        assert [x[2] for x in services.asked[1][-2:]] == ['How to say', 'cat']
+        await until(lambda: '🎤 How to say' in provider.nav.bot.sent)
+        assert len(started) == 1  # the recognition doesn't begin again
+        # The next phrase begins from nothing
+        call.play_end = 0
+        await say(page)
+        await until(lambda: len(services.asked) == 3)
+        assert services.recognized[-1] == VOICE
+        await hang_up(page)
+        saved = [x.content for x in conversation_store.conversations[1].messages]
+        assert 'How to say\ncat' in saved
+    run(monkeypatch, scenario)
+
+
+def hang_recognition(call):
+    """The first recognition waits for the event"""
+    recognize, ready, started = call.api.recognize, asyncio.Event(), []
+
+    async def hang(sound):
+        started.append(sound)
+        if len(started) == 1:
+            await ready.wait()
+        return await recognize(sound)
+    call.api.recognize = hang
+    return ready, started
+
+
+def test_texts_keep_their_order(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['How to say']
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        texts = [asyncio.create_task(call.add_text('cat'))]
+        await until(call.text_lock.locked)
+        texts.append(asyncio.create_task(call.add_text('dog')))
+        await asyncio.sleep(.05)
+        assert len(services.asked) == 1
+        ready.set()
+        assert await asyncio.gather(*texts) == [True, True]
+        await until(lambda: call.turn.task.done())
+        assert [x[2] for x in services.asked[-1] if x[0] == 'user'][-3:] == ['How to say', 'cat', 'dog']
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('next_text', ['in Greek', ''])
+def test_speech_before_the_answer_to_a_text(monkeypatch, next_text):
+    """The bot doesn't answer over the user, but the text is answered even if it was only a noise"""
+    services = Services(monkeypatch)
+    services.texts = ['How to say', next_text]
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await until(call.text_lock.locked)
+        await page.send_bytes(VOICE)
+        await until(lambda: call.is_user_speaking)
+        ready.set()
+        assert await sending
+        await asyncio.sleep(.05)
+        assert len(services.asked) == 1
+        await page.send_bytes(SILENCE)
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        assert [x[2] for x in services.asked[1]][-3 if next_text else -2:] == ['How to say', 'cat'] + [next_text] * bool(next_text)
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('is_answering', [False, True])
+def test_hang_up_keeps_the_last_phrase(monkeypatch, is_answering):
+    services = Services(monkeypatch)
+    services.texts = ['And']
+    services.verdicts = {} if is_answering else {'And': {'is_complete': .1}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        services.wait_model = asyncio.Event()  # nothing of the answer is heard
+        await say(page)
+        await until(lambda: len(services.asked) == 2 if is_answering else services.recognized)
+        await hang_up(page)
+        assert 'And' in [x.content for x in conversation_store.conversations[1].messages]
+        assert '🎤 And' in provider.nav.bot.sent
+        assert len(services.asked) == (2 if is_answering else 1)
+    run(monkeypatch, scenario)
+
+
+def test_hang_up_does_not_wait_for_recognition(monkeypatch):
+    services = Services(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        _, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await until(call.text_lock.locked)
+        await asyncio.wait_for(hang_up(page), 2)
+        # The usual model answers to the text
+        assert not await asyncio.wait_for(sending, 2)
+        assert 'cat' not in [x.content for x in conversation_store.conversations[1].messages]
+        assert len(services.asked) == 1
+    run(monkeypatch, scenario)
+
+
+def test_text_after_the_call_waits_for_the_transcript(monkeypatch):
+    services = Services(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        _, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(handle_chat_message(provider.nav, make_message('cat')))
+        await until(call.text_lock.locked)
+        conversation = conversation_store.conversations[1]
+        async with conversation.lock:
+            await page.close()
+            await until(lambda: call.ended)
+            await asyncio.sleep(.05)
+            assert not sending.done()
+        assert not await asyncio.wait_for(sending, 2)
+        assert 'Okay.' in [x.content for x in conversation.messages]
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('is_timeout, can_listen', [(False, False), (False, True), (True, True)])
+def test_not_recognized_speech_before_a_text(monkeypatch, is_timeout, can_listen):
+    services = Services(monkeypatch, audio=can_listen)
+    services.texts = [chat_call.aiohttp.ClientError()]
+    monkeypatch.setattr(chat_call, 'TEXT_WAIT', .2 if is_timeout else 60, raising=False)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await until(call.text_lock.locked)
+        if not is_timeout:
+            ready.set()
+        assert await asyncio.wait_for(sending, 2)
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        assert services.asked[1][-1][2] == 'cat'
+        assert (services.asked[1][-2][1] == 'audio') == can_listen
+        await hang_up(page)
+        assert any('Could not recognize the speech' in x for x in provider.nav.bot.sent) != can_listen
+        assert len(started) == 1
+    run(monkeypatch, scenario)
+
+
+def test_slow_recognition_before_a_text(monkeypatch):
+    """A model which can't listen needs the text of the phrase, so it is waited for"""
+    services = Services(monkeypatch)
+    services.texts = ['How to say']
+    monkeypatch.setattr(chat_call, 'TEXT_WAIT', .05)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await asyncio.sleep(.2)
+        assert not sending.done() and len(services.asked) == 1
+        ready.set()
+        assert await asyncio.wait_for(sending, 2)
+        await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+        assert [x[2] for x in services.asked[1][-2:]] == ['How to say', 'cat']
+        await hang_up(page)
+        assert not any('Could not recognize' in x for x in provider.nav.bot.sent)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('is_hung_up', [False, True])
+def test_text_of_a_dropped_answer(monkeypatch, is_hung_up):
+    """The answer to the speech and the text is dropped before it is heard, and the longer phrase is not recognized"""
+    services = Services(monkeypatch)
+    services.texts = ['How to say', 'in Greek', chat_call.aiohttp.ClientError()]
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await until(call.text_lock.locked)
+        await page.send_bytes(VOICE)
+        await until(lambda: call.is_user_speaking)
+        ready.set()
+        assert await sending
+        services.wait_model = asyncio.Event()
+        await page.send_bytes(SILENCE)
+        await until(lambda: len(services.asked) == 2)
+        if not is_hung_up:
+            await page.send_bytes(VOICE)
+            await until(lambda: not call.turn)
+            services.wait_model.set()
+            await page.send_bytes(SILENCE)
+            await until(lambda: len(services.asked) == 3 and call.turn.task.done())
+            assert [x[2] for x in services.asked[2]][-2:] == ['How to say', 'cat']
+            call.play_end = 0
+        await hang_up(page)
+        await until(lambda: any('📞' in x for x in provider.nav.bot.sent))
+        assert any('before your last message was answered' in x for x in provider.nav.bot.sent) == is_hung_up
+    run(monkeypatch, scenario)
+
+
+def test_tap_cancels_the_answer_to_a_text(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['']
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        services.wait_model = asyncio.Event()
+        assert await call.add_text('cat')
+        await until(lambda: len(services.asked) == 2)
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: not call.turn)
+        await say(page)  # a noise doesn't bring the answer back
+        await until(lambda: services.recognized and not call.phrase)
+        await asyncio.sleep(.05)
+        assert len(services.asked) == 2 and not call.unanswered
+        await hang_up(page)
+        assert not any('before your last message was answered' in x for x in provider.nav.bot.sent)
+    run(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize('is_hung_up', [False, True])
+def test_two_texts_during_the_speech(monkeypatch, is_hung_up):
+    """Both of them wait for the end of the speech, and the end of the call doesn't leave them without a word"""
+    services = Services(monkeypatch)
+    services.texts = ['How to say', 'in Greek']
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        ready, started = hang_recognition(call)
+        await say(page)
+        await until(lambda: started)
+        sending = asyncio.create_task(call.add_text('cat'))
+        await until(call.text_lock.locked)
+        await page.send_bytes(VOICE)
+        await until(lambda: call.is_user_speaking)
+        ready.set()
+        assert await sending
+        assert await call.add_text('dog')
+        await asyncio.sleep(.05)
+        assert len(services.asked) == 1
+        if not is_hung_up:
+            await page.send_bytes(SILENCE)
+            await until(lambda: len(services.asked) == 2 and call.turn.task.done())
+            assert [x[2] for x in services.asked[1]][-4:] == ['How to say', 'cat', 'dog', 'in Greek']
+        await hang_up(page)
+        await until(lambda: any('📞' in x for x in provider.nav.bot.sent))
+        assert any('before your last message was answered' in x for x in provider.nav.bot.sent) == is_hung_up
+    run(monkeypatch, scenario)
+
+
+def test_tap_over_the_answer_does_not_end_the_phrase(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['Wait, I', 'Wait, I want tea']
+    services.verdicts = {'Wait, I': {'is_complete': .1, 'is_interruption': .9}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        ready, started = hang_recognition(call)
+        call.play_end = chat_call.time.monotonic() + 60
+        await say(page)
+        await until(lambda: started)
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: not call.turn)
+        ready.set()
+        await asyncio.sleep(.2)
+        assert len(services.asked) == 1 and call.phrase == VOICE
+        await say(page)
+        await until(lambda: len(services.asked) == 2)
+        assert services.recognized[1] == VOICE * 2 and services.asked[1][-1][2] == 'Wait, I want tea'
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_second_tap_ends_the_phrase(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['Wait, I']
+    services.verdicts = {'Wait, I': {'is_complete': .1, 'is_interruption': .9}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        ready, started = hang_recognition(call)
+        call.play_end = chat_call.time.monotonic() + 60
+        await say(page)
+        await until(lambda: started)
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: not call.turn)
+        ready.set()
+        await asyncio.sleep(.1)
+        assert len(services.asked) == 1
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: len(services.asked) == 2)
+        assert services.asked[1][-1][2] == 'Wait, I'
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_tap_before_the_answer_is_heard(monkeypatch):
+    """One more tap doesn't throw away the question"""
+    services = Services(monkeypatch)
+    services.texts = ['And']
+    services.verdicts = {'And': {'is_complete': .1}}
+    set_long_pause(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        services.wait_model = asyncio.Event()
+        await say(page)
+        await until(lambda: services.recognized)
+        await asyncio.sleep(.05)
+        await page.send_str('{"type":"interrupt"}')
+        await wait_event(page, 'interrupted')
+        await until(lambda: len(services.asked) == 2)
+        turn = call.turn
+        await page.send_str('{"type":"interrupt"}')
+        await wait_event(page, 'interrupted')  # otherwise the page would skip the answer
+        assert call.turn is turn
+        services.wait_model.set()
+        await until(turn.task.done)
+        assert len(services.asked) == 2 and turn.length
+        await until(lambda: '🎤 And' in provider.nav.bot.sent)
+        # Now it is heard, so a tap stops it
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: not call.turn)
+        await hang_up(page)
+        assert 'And' in [x.content for x in conversation_store.conversations[1].messages]
+    run(monkeypatch, scenario)
+
+
+def test_tool_reports_before_the_answer_begins(monkeypatch):
+    services = Services(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        notify, reported = call._notify, []
+
+        async def report(event_type, **data):
+            if event_type == 'answer':
+                assert call.turn.task is None
+                await call._on_tool('web_search')
+                reported.append(call._is_busy())
+            await notify(event_type, **data)
+        call._notify = report
+        assert await call.add_text('cat')
+        assert reported == [True]
+        await until(lambda: call.turn.task.done())
+        assert not call.chat.status
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_text_does_not_lose_an_unheard_question(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['How to say']
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        services.wait_model = asyncio.Event()
+        await say(page)
+        await until(lambda: len(services.asked) == 2)
+        services.wait_model.set()
+        assert await call.add_text('cat')
+        await until(lambda: len(services.asked) == 3 and call.turn.task.done())
+        assert [x[2] for x in services.asked[2] if x[0] == 'user'][-2:] == ['How to say', 'cat']
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_reaction_with_a_tap_during_the_recognition(monkeypatch):
+    services = Services(monkeypatch)
+    services.texts = ['uh-huh']
+    services.verdicts = {'uh-huh': {'is_complete': .9, 'is_interruption': .1}}
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        recognize, ready, started = call.api.recognize, asyncio.Event(), []
+
+        async def wait(sound):
+            started.append(sound)
+            await ready.wait()
+            return await recognize(sound)
+        call.api.recognize = wait
+        call.play_end = chat_call.time.monotonic() + 60
+        await say(page)
+        await until(lambda: started)
+        await page.send_str('{"type":"interrupt"}')
+        await until(lambda: not call.turn)
+        judging = call.judging
+        ready.set()
+        await until(judging.done)
+        assert len(services.asked) == 1 and not call.phrase and not call.turn
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
+def test_notes_for_jev(monkeypatch):
+    monkeypatch.setattr(voice_api.config, 'OPENROUTER_API_KEY', 'key')
+    api, sent = VoiceApi(None, '', ''), []
+
+    async def ask(path, data, timeout):
+        sent.append(data['state']['notes'])
+        return {'answers': {'is_complete': {'noul': .4}}}
+    monkeypatch.setattr(api, '_ask', ask)
+    for notes in (None, '', 'Slow'):
+        assert asyncio.run(api.judge('Hi', '', None, notes)) == {'is_complete': .4}
+    assert sent == [voice_api.NOTES, voice_api.NOTES, f'{voice_api.NOTES} Slow']
 
 
 def test_user_goes_on_before_the_answer(monkeypatch):

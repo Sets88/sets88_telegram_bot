@@ -8,6 +8,7 @@ rich message -> MarkdownV2 -> plain text, and problems with drafts never affect 
 import asyncio
 import random
 import time
+from hashlib import md5
 from io import BytesIO
 from typing import Any, Awaitable, Callable
 
@@ -18,7 +19,8 @@ from telebot.asyncio_helper import ApiTelegramException, RequestTimeout
 from telebot.types import InputFile, InputMediaPhoto, InputRichMessage, InputRichMessageMedia
 
 from lib.telegram_format import (
-    close_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message, split_head, strip_images
+    IMAGE_RE, MAX_INLINE_IMAGES, close_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message,
+    replace_web_images, split_head, strip_images
 )
 from logger import logger
 
@@ -97,7 +99,8 @@ class ReplySender:
         is_private: bool = True,
         prettify: bool = True,
         speech_callback: Callable[[str], Awaitable[None]] | None = None,
-        get_image: Callable[[str], Any] | None = None
+        get_image: Callable[[str], Any] | None = None,
+        load_images: Callable[[list[str]], Awaitable[dict[str, bytes]]] | None = None
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -105,6 +108,7 @@ class ReplySender:
         self.prettify = prettify
         self.speech_callback = speech_callback
         self.get_image = get_image
+        self.load_images = load_images  # by their addresses
         self.rich = prettify and settings['rich_messages'] and not speech_callback
         # Drafts exist only in private chats
         self.streaming = settings['streaming'] and is_private and not speech_callback
@@ -114,6 +118,7 @@ class ReplySender:
 
         # What the user has to be told about at the end of the answer
         self._missing_images: set[str] = set()
+        self._web_images: dict[str, bytes | None] = {}  # address -> picture, None if it is not available
         self._unconfirmed = 0
 
         self.buffer = ''
@@ -244,6 +249,7 @@ class ReplySender:
 
         images: dict[str, bytes] = {}
         if self.rich:
+            text = await self._load_web_images(text)
             markdown, image_ids, extra_ids = prepare_rich_message(text, self._has_image)
             images = {x: self._find_image(x) for x in image_ids}
             extra = {x: self._find_image(x) for x in extra_ids}
@@ -263,6 +269,32 @@ class ReplySender:
                 self.pending_images.update(images)
                 raise
         await self._send_photos(images)
+
+    async def _load_web_images(self, text: str) -> str:
+        """The model wrote addresses of pictures instead of loading them, without it the user would get only links"""
+        if not self.load_images:
+            return text
+        # Next to real pictures a link is probably their source
+        with_links = not self.pending_images and not IMAGE_RE.search(text)
+        urls: list[str] = []
+        replace_web_images(text, urls.append, with_links)
+        new = [x for x in dict.fromkeys(urls) if x not in self._web_images][:MAX_INLINE_IMAGES]
+        if new:
+            try:
+                loaded = await self.load_images(new)
+            except Exception as exc:
+                logger.warning(f'Failed to load pictures of the answer: {type(exc).__name__}')
+                loaded = {}
+            self._web_images.update({x: loaded.get(x) for x in new})
+
+        def get_id(url: str) -> str | None:
+            image = self._web_images.get(url)
+            if not image:
+                return None
+            image_id = md5(url.encode()).hexdigest()
+            self.pending_images[image_id] = image
+            return image_id
+        return replace_web_images(text, get_id, with_links)
 
     def _has_image(self, image_id: str) -> bool:
         if self._find_image(image_id) is not None:

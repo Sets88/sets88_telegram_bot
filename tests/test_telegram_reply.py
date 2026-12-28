@@ -21,8 +21,8 @@ from lib.llm import ConversationManager
 from lib.structs import ToolError
 from lib.telegram_format import (
     MAX_INLINE_IMAGES,
-    close_fence, get_open_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message, split_head,
-    split_text
+    close_fence, get_open_fence, prepare_draft_images, prepare_rich_markdown, prepare_rich_message, replace_web_images,
+    split_head, split_text
 )
 from lib.telegram_reply import ReplySender, stop_generation
 from lib import widgets
@@ -175,6 +175,58 @@ def test_pictures_inside_of_the_text(telegram):
         assert message[item['media']['media'].removeprefix('attach://')] == picture
     # The model has not used it, but the user gets it anyway
     assert [x['photo'] for x in telegram.get('sendPhoto')] == [picture]
+
+
+def test_pictures_written_by_address(telegram):
+    """The model has not loaded them, the user must get pictures and not links"""
+    picture, requests = make_picture(), []
+    good, bad = 'https://a.test/cat_(1).jpg', 'https://a.test/no.png'
+
+    async def load_images(urls):
+        requests.append(urls)
+        return {good: picture}
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False), load_images=load_images) as sender:
+            await sender.feed(f'One\n\n![Cat]({good} "x")\n\n![Dog]({bad})\n`![code]({good})`')
+            await sender.finish()
+            await sender.feed(f'- [Cat]({good})')
+            await sender.finish()
+            assert not sender.pending_images
+
+    telegram.run(scenario)
+    assert requests == [[good, bad]]
+    first, second = telegram.get('sendRichMessage')
+    image_id = first['rich_message']['media'][0]['id']
+    assert first['rich_message']['markdown'] == (
+        f'One\n\n\n![](tg://photo?id={image_id} "Cat")\n\n\n[Dog]({bad})\n`![code]({good})`'
+    )
+    assert second['rich_message']['markdown'].startswith(f'- [Cat]({good})\n')
+    assert [x['id'] for x in second['rich_message']['media']] == [image_id]
+    assert not telegram.get('sendPhoto')
+
+
+def test_answer_survives_failed_loading_of_pictures(telegram):
+    async def load_images(urls):
+        raise RuntimeError
+
+    async def scenario(bot):
+        async with ReplySender(bot, 1, settings(streaming=False), load_images=load_images) as sender:
+            await sender.feed('![Cat](https://a.test/cat.jpg)')
+            await sender.finish()
+
+    telegram.run(scenario)
+    assert telegram.get('sendRichMessage')[0]['rich_message'] == {'markdown': '[Cat](https://a.test/cat.jpg)'}
+
+
+def test_links_which_are_not_pictures():
+    text = (
+        '[Page](https://a.test/page)\nSee https://a.test/cat.jpg here\n```\nhttps://a.test/cat.jpg\n![a](https://a.test/b)\n```'
+    )
+    assert replace_web_images(text, lambda url: 'a' * 32, with_links=True) == text
+    link = 'https://a.test/cat.JPG?w=1'
+    assert replace_web_images(link, lambda url: 'a' * 32) == link
+    assert replace_web_images(link, lambda url: 'a' * 32, with_links=True) == f'{link}\n\n![](image:{"a" * 32})\n'
 
 
 def test_pictures_are_sent_separately_when_not_accepted(telegram):

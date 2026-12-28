@@ -10,9 +10,14 @@ from lib.storage import write_json
 MAX_ROLES = 50
 MAX_NAME = 32
 MAX_PROMPT = 50000
+MAX_TURN_PROMPT = 2000  # Jev reads it after every pause and has to be fast
 
 # `model` is a key of AVAILABLE_LLM_MODELS, None is the default model of the bot
-DEFAULT_ROLE_PARAMS: dict[str, Any] = {'system_prompt': '', 'model': None, 'one_off': False, 'thinking': True}
+# `turn_prompt` and `max_pause` are for calls: what Jev has to know about the speech of the user, and how many seconds
+# an unfinished phrase is waited for, None is the default
+DEFAULT_ROLE_PARAMS: dict[str, Any] = {
+    'system_prompt': '', 'model': None, 'one_off': False, 'thinking': True, 'turn_prompt': '', 'max_pause': None
+}
 
 
 class RoleError(Exception):
@@ -46,12 +51,12 @@ def check_name(user_id: int, name: str | None, reserved: Iterable[str], old_name
     return name
 
 
-def check_prompt(prompt: str | None) -> str:
+def check_prompt(prompt: str | None, limit: int = MAX_PROMPT) -> str:
     prompt = (prompt or '').strip()
     if not prompt:
         raise RoleError('The prompt must be a text')
-    if len(prompt) > MAX_PROMPT:
-        raise RoleError(f'The prompt is too long, the limit is {MAX_PROMPT} characters')
+    if len(prompt) > limit:
+        raise RoleError(f'The prompt is too long, the limit is {limit} characters')
     return prompt
 
 

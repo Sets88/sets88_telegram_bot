@@ -17,6 +17,15 @@ UNFINISHED_IMAGE_RE = re.compile(
     r'!\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*(?:\[[^\[\]\n]*)?(?:\](?:\([^)\n]*)?)?$'
 )
 MAX_INLINE_IMAGES = 20  # in one message, Telegram allows 50
+_WEB_ADDRESS = r'https?://(?:[^\s()<>]|\([^\s()<>]*\))+'
+WEB_IMAGE_RE = re.compile(
+    r'!\[((?:(?!\]\(|!\[)[^\n])*)\]\(<?(' + _WEB_ADDRESS + r')>?(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'))?[ \t]*\)'
+)
+# A line with nothing but a link to a picture
+WEB_IMAGE_LINK_RE = re.compile(
+    r'^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[([^\[\]\n]*)\]\((' + _WEB_ADDRESS + r')\)|<?(' + _WEB_ADDRESS + r')>?)\s*$'
+)
+IMAGE_FILE_RE = re.compile(r'\.(?:jpe?g|png|webp|gif)(?:[?#].*)?$', re.IGNORECASE)
 
 RICH_OUTPUT_HINT = (
     'Your answer is shown in Telegram, which supports GitHub Flavored Markdown: headings, tables (up to 20 columns), '
@@ -28,6 +37,7 @@ RICH_OUTPUT_HINT = (
     'Pictures from the internet are not shown by their address: get an image_id for them with load_images if you have this '
     'tool. For a list with pictures, like movies with posters, make a short heading or paragraph for every item and put '
     'its picture right after it. '
+    'Never send links instead of pictures the user asked for: if they can not be loaded, say so. '
     'Do not repeat pictures which are already sent to the user. Other HTML tags are not supported.'
 )
 
@@ -60,7 +70,7 @@ def _get_cut_before_image(text: str, cut: int) -> int:
     start = text.rfind('![', 0, cut + 1)
     if start <= 0:
         return cut
-    match = IMAGE_RE.match(text, start) or UNFINISHED_IMAGE_RE.match(text, start)
+    match = IMAGE_RE.match(text, start) or WEB_IMAGE_RE.match(text, start) or UNFINISHED_IMAGE_RE.match(text, start)
     # Code has no pictures, and a cut right after the opening line of a code block would make no progress
     if not match or match.end() <= cut or get_open_fence(text[:start]) is not None:
         return cut
@@ -113,6 +123,46 @@ def strip_images(text: str) -> str:
 def prepare_draft_images(text: str) -> str:
     """Files can't be uploaded to a draft"""
     return IMAGE_RE.sub(lambda x: f'🖼 {x.group(1)}'.strip(), UNFINISHED_IMAGE_RE.sub('', text))
+
+
+def replace_web_images(text: str, get_id: Callable[[str], str | None], with_links: bool = False) -> str:
+    """
+    Models sometimes write an address of a picture instead of its id. Such pictures get ids here, the others are not
+    changed. `with_links` also adds pictures after the lines which are only links to them
+    """
+    result: list[str] = []
+    fence: str | None = None
+
+    def replace(match: re.Match) -> str:
+        image_id = get_id(match.group(2))
+        return f'![{match.group(1)}](image:{image_id})' if image_id else match.group(0)
+
+    for line in text.split('\n'):
+        match = FENCE_RE.match(line)
+        if fence is not None:
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence) and not match.group(2).strip():
+                fence = None
+            result.append(line)
+            continue
+        if match:
+            fence = match.group(1)
+            result.append(line)
+            continue
+
+        prepared = ''
+        position = 0
+        for code in INLINE_CODE_RE.finditer(line):
+            prepared += WEB_IMAGE_RE.sub(replace, line[position:code.start()]) + code.group(0)
+            position = code.end()
+        result.append(prepared + WEB_IMAGE_RE.sub(replace, line[position:]))
+
+        link = WEB_IMAGE_LINK_RE.match(line) if with_links else None
+        url = link and (link.group(2) or link.group(3))
+        if url and IMAGE_FILE_RE.search(url):
+            image_id = get_id(url)
+            if image_id:
+                result.extend(['', f'![{link.group(1) or ""}](image:{image_id})', ''])
+    return '\n'.join(result)
 
 
 def _sanitize_inline(text: str) -> str:

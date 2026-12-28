@@ -34,9 +34,10 @@ PAUSE_CHUNKS = 6  # 240 ms of silence is a pause for the page
 
 IS_COMPLETE = .6
 IS_INTERRUPTION = .5
-MAX_PAUSE = 2.5  # seconds, then the user is answered even if the phrase looks unfinished
+MAX_PAUSE = 2.5  # seconds, then the user is answered even if the phrase looks unfinished. A role may have its own
 MAX_SPOKEN = 60  # seconds, longer phrases are sent to the model as a text
 MAX_PHRASE = 180
+TEXT_WAIT = 10  # seconds, then a model which can listen gets the sound of the phrase before a text without its recognition
 
 MAX_SPEAKING = 2  # requests to the voice model at once
 MIN_FIRST_PHRASE = 25  # characters, a long first sentence is cut to start speaking earlier
@@ -131,7 +132,13 @@ class Turn:
     length: float = 0.0  # seconds of the sound sent to the page
     record: list[str] | None = None  # in the transcript
     started: float = field(default_factory=time.monotonic)
+    unanswered: UniversalMessage | None = None  # a text from the chat which is answered too
     task: asyncio.Task | None = None
+
+    @property
+    def is_over(self) -> bool:
+        # The task is created only after the page is told about the answer
+        return bool(self.task and self.task.done())
 
 
 class ChatCall(CallSession):
@@ -154,8 +161,15 @@ class ChatCall(CallSession):
         self.is_user_speaking = False
         self.pause_start = 0.0
         self.judging: asyncio.Task | None = None
+        self.recognizing: asyncio.Task | None = None  # the phrase which is being judged
+        self.hurry = asyncio.Event()  # the user doesn't want to wait for the end of a long pause
+        self.is_silenced = False  # the user has stopped the answer with a tap, the phrase said over it may still go on
         self.turn: Turn | None = None
         self.turn_lock = asyncio.Lock()
+        self.text_lock = asyncio.Lock()  # texts and phrases get to the model in the order they came. Taken before `turn_lock`
+        self.keeping: asyncio.Task | None = None  # recognition of the phrase which was said just before a text
+        self.is_interrupted_text = False  # the user has begun to speak before the text could be answered
+        self.unanswered: UniversalMessage | None = None  # such a text, it is answered together with the speech
         self.is_closing = False  # `ended` comes only after the last turn is stopped
         self.play_end = 0.0  # when the page finishes playing everything it has got
         self.held: float | None = None  # seconds left to play, the page waits while it is found out what the user wants
@@ -200,16 +214,71 @@ class ChatCall(CallSession):
 
     async def _hang_up(self) -> None:
         self.is_closing = True
+        if self.keeping:
+            self.keeping.cancel()
+        async with self.text_lock:
+            await self._keep_phrase()
         await self._interrupt()
+        if self.unanswered:
+            self.chat.send_text('⚠️ The call has ended before your last message was answered, send it again')
 
     async def _send_photo(self, photo: str, image_id: str) -> None:
         self.brain.add_message(MessageRole.USER, photo, MessageType.IMAGE, image_id=image_id)
 
+    async def add_text(self, text: str) -> bool:
+        if not self.started or self.ended:
+            return False
+        was_speaking = self.is_user_speaking
+        async with self.text_lock:
+            await self._keep_phrase()
+            if not self.is_closing:
+                # The next texts wait for the end of the same speech
+                self.is_interrupted_text = self.is_user_speaking and (not was_speaking or self.unanswered is not None)
+                return await super().add_text(text)
+        # The usual model answers, and it has to know what was said in the call
+        await self.saved.wait()
+        return False
+
     async def _send_text(self, text: str) -> None:
-        self._stop_judging()
         async with self.turn_lock:
             await self._stop_turn()
-            await self._answer(self.brain.add_message(MessageRole.USER, text))
+            self.unanswered = message = self.brain.add_message(MessageRole.USER, text)
+            if not self.is_interrupted_text and not self.is_closing:
+                await self._answer(message)
+
+    async def _keep_phrase(self) -> None:
+        """What was said just before a text in the chat is answered together with it, and the end of the call doesn't lose it"""
+        if self.turn and self.turn.sound:
+            self._show(self.turn)  # otherwise it would be forgotten with the answer
+        is_waiting = self.judging and not self.judging.done()
+        recognizing, self.recognizing = self.recognizing, None  # it goes on without the judge
+        self._stop_judging()
+        if not is_waiting or not self.phrase or not recognizing:
+            return
+        sound = bytes(self.phrase)
+        self.phrase.clear()
+        self.keeping = recognizing
+        try:
+            if not self.is_closing:
+                # Without the text there is nothing to give to the others, and the recognition has its own time limit
+                await asyncio.wait([recognizing], timeout=TEXT_WAIT if self._can_listen(sound) else None)
+            text = recognizing.result() if recognizing.done() and not recognizing.cancelled() else None
+        finally:
+            recognizing.cancel()
+            self.keeping = None
+        if text is None and not self.is_closing and not self._can_listen(sound):
+            self._warn_not_recognized()
+        elif text or text is None and not self.is_closing:
+            self._add_speech(sound, text, is_text=bool(text))
+            self._on_phrase_end()
+            self._on_transcript('user', text or '[not recognized]')
+            self._on_phrase_end()
+
+    def _add_speech(self, sound: bytes, text: str | None, is_text: bool) -> UniversalMessage:
+        if is_text:
+            return self.brain.add_message(MessageRole.USER, text)
+        content = 'data:audio/wav;base64,' + base64.b64encode(make_wav(sound)).decode()
+        return self.brain.add_message(MessageRole.USER, content, MessageType.AUDIO)
 
     # What the user says
 
@@ -223,7 +292,11 @@ class ChatCall(CallSession):
         elif self.is_user_speaking:
             self.is_user_speaking = False
             self.pause_start = time.monotonic()
-            self.judging = asyncio.create_task(self._judge())
+            self.hurry.clear()
+            self.is_silenced = False
+            sound = bytes(self.phrase)
+            self.recognizing = asyncio.create_task(self._recognize(sound))
+            self.judging = asyncio.create_task(self._judge(sound, self.recognizing, self._is_busy()))
 
     async def _on_speech_start(self) -> None:
         self._stop_judging()
@@ -243,40 +316,65 @@ class ChatCall(CallSession):
         if self.judging and self.judging is not asyncio.current_task():
             self.judging.cancel()
         self.judging = None
+        if self.recognizing:
+            self.recognizing.cancel()
+            self.recognizing = None
 
-    async def _judge(self) -> None:
+    def _warn_not_recognized(self) -> None:
+        self.chat.send_text('⚠️ Could not recognize the speech. If it happens again, choose another recognition model in Capabilities')
+
+    async def _judge(self, sound: bytes, recognizing: asyncio.Task, was_busy: bool) -> None:
         """The user has made a pause. Speech cancels it at any moment, then the phrase goes on"""
-        sound = bytes(self.phrase)
         try:
-            text = await self._recognize(sound)
+            # A text from the chat cancels the judge, but still needs the recognition
+            text = await asyncio.shield(recognizing)
             if text == '':  # None means that the recognition has failed
-                self.phrase.clear()
-                await self._release()
+                await self._skip_phrase()
                 return
             if text is None and not self._can_listen(sound):
-                self.phrase.clear()
-                await self._release()
-                self.chat.send_text('⚠️ Could not recognize the speech. If it happens again, choose another recognition model in Capabilities')
+                self._warn_not_recognized()
+                await self._skip_phrase()
                 return
 
-            is_busy = self._is_busy()
-            verdict = await self.api.judge(text, self.last_answer, self.last_answer if is_busy else None) if text else {}
+            # A tap might have stopped the answer during the recognition
+            is_busy = self._is_busy() or was_busy and self.is_silenced
+            settings = self.conversation.config
+            verdict = await self.api.judge(
+                text, self.last_answer, self.last_answer if is_busy else None, settings.turn_prompt
+            ) if text else {}
             pause = time.monotonic() - self.pause_start
             logger.info(f'Chat call: {verdict}, {pause:.1f}s after the pause')
-            if is_busy and self._is_busy():
+            # A tap has already stopped the answer, but a reaction to it is still not a question
+            if is_busy and (self._is_busy() or self.is_silenced):
                 if verdict.get('is_interruption', 1) < IS_INTERRUPTION:
-                    self.phrase.clear()
-                    await self._release()
+                    await self._skip_phrase()
                     return
                 # Speech may cancel the judge right now, but a half of the work can't be left
                 await asyncio.shield(asyncio.create_task(self._drop_turn()))
             if verdict.get('is_complete', 0) < IS_COMPLETE:
-                await asyncio.sleep(max(MAX_PAUSE - pause, 0))
-            await self._answer_to_speech(sound, text)
+                # Without a verdict even a finished phrase waits, so the long pause of the role is not for it
+                max_pause = settings.max_pause if 'is_complete' in verdict else None
+                try:
+                    await asyncio.wait_for(self.hurry.wait(), max((max_pause or MAX_PAUSE) - pause, 0))
+                except TimeoutError:
+                    pass
+            async with self.text_lock:
+                await self._answer_to_speech(sound, text)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.exception(exc)
+
+    async def _skip_phrase(self) -> None:
+        """There is nothing to answer to in it"""
+        self.phrase.clear()
+        await self._release()
+        if self.unanswered:
+            self.judging = None  # from here speech stops the answer, like in _answer_to_speech
+            async with self.turn_lock:
+                if self.unanswered and not self.is_user_speaking and not self.is_closing:
+                    await self._stop_turn()
+                    await self._answer(self.unanswered)
 
     def _can_listen(self, sound: bytes) -> bool:
         return self.brain.config.model.audio and len(sound) < MAX_SPOKEN * BYTES_PER_SECOND
@@ -302,11 +400,7 @@ class ChatCall(CallSession):
             if self.is_user_speaking:
                 return
             self.phrase.clear()
-            if self._can_listen(sound):
-                content = 'data:audio/wav;base64,' + base64.b64encode(make_wav(sound)).decode()
-                message = self.brain.add_message(MessageRole.USER, content, MessageType.AUDIO)
-            else:
-                message = self.brain.add_message(MessageRole.USER, text)
+            message = self._add_speech(sound, text, is_text=not self._can_listen(sound))
             await self._answer(message, sound, text)
 
     # What the model says
@@ -320,7 +414,7 @@ class ChatCall(CallSession):
 
     def _is_busy(self) -> bool:
         """The user interrupts something"""
-        return self._is_playing() or bool(self.turn and self.turn.is_shown and not self.turn.task.done())
+        return self._is_playing() or bool(self.turn and self.turn.is_shown and not self.turn.is_over)
 
     async def _release(self) -> None:
         """It was not an interruption, the page goes on playing"""
@@ -330,7 +424,10 @@ class ChatCall(CallSession):
             await self._notify('resume')
 
     async def _answer(self, message: UniversalMessage, sound: bytes = b'', text: str | None = None) -> None:
-        self.turn = turn = Turn(message, sound, text, started=self.pause_start if sound else time.monotonic())
+        self.turn = turn = Turn(
+            message, sound, text, started=self.pause_start if sound else time.monotonic(), unanswered=self.unanswered
+        )
+        self.unanswered = None
         self.quiet.clear()
         await self._notify('answer')
         turn.task = asyncio.create_task(self._run_turn(turn))
@@ -355,6 +452,7 @@ class ChatCall(CallSession):
             self.chat.send_text(f'⚠️ {describe_error(exc)}')
         finally:
             self.quiet.set()
+        self.chat.set_status('')
         await self._notify('working', active=False)
         self._on_phrase_end()
 
@@ -375,6 +473,8 @@ class ChatCall(CallSession):
                         if chunk == '':  # only the end is empty
                             break
                         text += chunk or ''
+                        if chunk:
+                            self.chat.set_status('')  # the tool has finished, the model speaks again
                     # None is before a call of a tool, the words about it must not wait for its result
                     while size := len(text) if chunk is None else cut_phrase(text, is_first):
                         phrase, text = clean_speech(text[:size]), text[size:]
@@ -437,6 +537,8 @@ class ChatCall(CallSession):
         # The model only reads a description, the user may still go on with the phrase
         if self.turn and name != ToolDetailsAgentTool.name:
             self._show(self.turn)
+            if not self.turn.is_over:  # slow tools go on after it, and nothing would remove the status
+                self.chat.set_status(name)
             await self._notify('working', active=True)
 
     def _forget(self, turn: Turn) -> None:
@@ -452,8 +554,23 @@ class ChatCall(CallSession):
         ]
 
     async def _interrupt(self) -> None:
-        self._stop_judging()
         await self._drop_turn()
+
+    async def _on_page_command(self, command: str) -> None:
+        turn = self.turn
+        if command == 'interrupt' and turn and turn.sound and not turn.is_shown and not turn.is_over:
+            # The user hurries the answer and doesn't know that it is already being made
+            await self._notify('interrupted')  # the page skips the sound until then
+            return
+        is_answering = self._is_busy() or bool(turn and not turn.is_over)
+        if command == 'interrupt' and is_answering:
+            self.is_silenced = True
+            if turn:
+                turn.unanswered = None  # the user doesn't want the answer
+        await super()._on_page_command(command)
+        if command == 'interrupt' and not is_answering:
+            # Only now: the page skips everything sent before it is told about the interruption
+            self.hurry.set()
 
     async def _drop_turn(self) -> None:
         async with self.turn_lock:
@@ -467,13 +584,19 @@ class ChatCall(CallSession):
         was_playing = self._is_playing()
         left = self.held if self.held is not None else max(self.play_end - time.monotonic(), 0)
         played = turn.length - left
+        is_stopped = False
         if turn.task and not turn.task.done():
             was_playing = True
+            is_stopped = True
             turn.task.cancel()
             await asyncio.gather(turn.task, return_exceptions=True)
+            self.chat.set_status('')
             await self._notify('working', active=False)
         self.play_end = 0.0
         self.held = None
+        # After the call it is important only whether a word was said
+        if is_stopped and not (turn.phrases if self.is_closing else turn.is_shown):
+            self.unanswered = self.unanswered or turn.unanswered
         if not turn.is_shown:
             self._forget(turn)
         elif was_playing:
@@ -527,7 +650,8 @@ class ChatCall(CallSession):
         text = f'[Message of the application: {name} has finished its work: {result}\nTell the user about it briefly.]'
         deadline = time.monotonic() + ANNOUNCE_WAIT
         while not self.is_closing and time.monotonic() < deadline and (
-            self.is_user_speaking or self.judging and not self.judging.done() or self._is_playing() or not self.quiet.is_set()
+            self.is_user_speaking or self.judging and not self.judging.done() or self.text_lock.locked()
+            or self._is_playing() or not self.quiet.is_set()
         ):
             await asyncio.sleep(.3)
         turn = None

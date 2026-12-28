@@ -52,7 +52,7 @@ HELP_CONTENT = """
 • Greek: Greek language translator
 • English Translator: English translator and corrector
 • And other specialized roles...
-• ➕ New role: your own role with its prompt, model, One Off and thinking, ✏️ Edit my roles: change or delete it
+• ➕ New role: your own role with its prompt, model, One Off and thinking, and for calls the notes about the end of your phrases and the longest pause, ✏️ Edit my roles: change or delete it
 
 ---
 

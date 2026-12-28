@@ -59,7 +59,32 @@ media also genres, overview and progress of TV shows, for games a short descript
 - "Collections" of the API are called "Lists" in the app: they are made by the user and mix items, kind is games, \
 movies (TV shows too) or books.
 - To change a note read it first and send it back whole with base_updated_at, otherwise the omitted fields are lost. \
-Priority is from 0 (none) to 4 (critical), repeat is none, daily, weekly or monthly. Reminders are minutes before the deadline.
+Priority is from 0 (none) to 4 (critical). Reminders are minutes before the deadline, 0 is at the deadline, negative are after it.
+- A note with a deadline is a task, and it is a periodic one if its repeat is not "none": daily, weekly, monthly, yearly \
+or "N days", "N weeks", "N months", "N years", like "2 weeks". Repeat works only with a deadline.
+  - Make one repeating note for a regular task ("every Monday", "on the 5th of each month", birthdays), not many notes with \
+different dates. deadline_at is the nearest occurrence, the others are counted from it: for "every Monday at 9" it is the next \
+Monday at 9:00. A rule which one repeat can't describe needs several notes: "on Mondays and Thursdays" is two weekly ones. \
+Before adding look for the same task among the notes, it may only need a change.
+  - deadline_at of a periodic note is its next occurrence, the app moves it on by itself when the time comes. So such a note \
+is never overdue, and the app does not know whether the past occurrences were done: do not claim that they were or were not.
+  - There is no mark "done". When a one-time task is done, archive it. When the user has done a periodic one ("I paid the \
+rent"), do not archive or delete it, this stops all the future ones: change nothing and report when the next one is. Only if \
+its current occurrence is still ahead and the user does not want to be reminded of it, set deadline_at to the one after it. \
+Archive the note when the user wants to stop the whole task.
+  - One occurrence can't be moved separately: a new deadline_at moves all the next ones. To move only one, leave the \
+periodic note as it is, add a one-time note and say that the usual reminder will come too.
+  - For the tasks of a period (today, this week, next month) use /api/notes/calendar: it has every future occurrence \
+of periodic notes, /list shows only the nearest one. Overdue one-time tasks are only in /list, add them \
+when the user asks what they have to do.
+  - The calendar does not have occurrences whose time has already passed, even today: a monthly task of today 9:00 has the date \
+of the next month at 9:01. So for today (or a period which has already begun) also look through the whole /list for notes with \
+repeat: if deadline_at is later than anchor_at, count the previous occurrence, one repeat before deadline_at (days of months are \
+counted from anchor_at, in the time zone of the note). If it is in the period, it is a task of this period too: report it as \
+"today at 9:00, monthly, its time has passed", not as a task of the next month.
+  - Never say that a periodic task was moved, postponed or rescheduled because its deadline_at is in the next week or month: \
+nobody moved it, this is just its next occurrence. If it has nothing in the period the user asks about, do not mention it.
+  - In reports tell periodic tasks from one-time ones: how often they repeat and when the next one is.
 - A deadline needs an offset and timezone (IANA name) of the user. If you don't know the time zone, use UTC and say it \
 in the report.
 - Texts of notes are markdown. Besides http(s) links may open apps: [Call Anna](tel:+35799123456), and also sms:, \
@@ -332,10 +357,12 @@ class SubAgentInterestsTool(SubAgentTool):
     name = 'subagent_interests'
     timeout = 1800  # the user may be asked about several changes
     summary = (
-        'the personal tracker of the user: their games, movies, TV shows, books, saved links, notes, tasks and reminders. '
+        'the personal tracker of the user: their games, movies, TV shows, books, saved links, notes, tasks and reminders, '
+        'one-time and periodic. '
         'Any question about their own ones goes here first, not to memory or web search, even if Interests is not mentioned: '
         '"what am I watching now", "what should I play tonight", "have I read Dune", "what do I have to do this week". '
-        'It also adds, changes and removes them: "I finished this book", "remind me about the dentist".'
+        'It also adds, changes and removes them: "I finished this book", "remind me about the dentist", '
+        '"remind me to pay the rent every month".'
     )
     description = (
         'Works with the account of the user in Interests, their personal tracker: games, movies and TV shows (with watched '
@@ -345,6 +372,10 @@ class SubAgentInterestsTool(SubAgentTool):
         '"what movies am I watching now", "what should I play tonight", "have I read Dune", "what do I have to do this week". '
         'Do not answer such questions from memory, do not search the web and do not ask the user for the list, look there '
         'first. Also use it to add, change, mark or remove something: "I finished this book", "remind me about the dentist". '
+        'Tasks may be periodic: every day, week, month, year or every N of them, like "water the plants every 3 days". For them '
+        'pass how often, the nearest date and the time. If the user says that a task is done, pass exactly this and do not ask '
+        'to delete it: a periodic one must stay for the next time. The next date of a periodic task does not mean that it was '
+        'moved or postponed, never say so. '
         'It is not needed for general questions which do not depend on what the user has, like the plot of a movie. '
         'The agent does not see this conversation, so the prompt must contain everything it needs: titles, years, statuses, '
         'full texts of notes, dates and the time zone if they are known, and the language of the user. '

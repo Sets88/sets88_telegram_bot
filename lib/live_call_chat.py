@@ -20,6 +20,7 @@ class CallChat:
         self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self.sender: ReplySender | None = None  # the answer which is being said
         self.heard = ''
+        self.status = ''  # the tool which is at work
         self.task = asyncio.create_task(self._work())
 
     def add_speech(self, speaker: str, text: str) -> None:
@@ -32,6 +33,13 @@ class CallChat:
         """A separate message with formatting"""
         self.queue.put_nowait(('message', text))
 
+    def set_status(self, tool_name: str) -> None:
+        """Shown as a draft, like in the usual answers, until an empty name comes"""
+        # Without a status the draft would be only an endless "Thinking…"
+        if self.settings['tool_status'] and self.settings['streaming'] and tool_name != self.status:
+            self.status = tool_name
+            self.queue.put_nowait(('status', ''))
+
     async def close(self) -> None:
         self.queue.put_nowait(('close', ''))
         try:
@@ -41,19 +49,28 @@ class CallChat:
 
     async def _work(self) -> None:
         while True:
-            is_idle = not self.heard and not self.sender
+            has_text = self.heard or self.sender and self.sender.buffer
+            is_idle = not has_text and (self.status or not self.sender)
             try:
                 kind, text = await asyncio.wait_for(self.queue.get(), None if is_idle else PHRASE_PAUSE)
             except TimeoutError:
                 kind, text = 'end', ''
             try:
                 await self._handle(kind, text)
+                if self.status and not self.heard and kind != 'close':
+                    await self._show_status()
             except Exception as exc:
                 logger.warning(f'Failed to send a message of a live call: {type(exc).__name__}: {exc}')
             if kind == 'close':
                 return
 
     async def _handle(self, kind: str, text: str) -> None:
+        if kind == 'status':
+            if self.sender and (self.status or self.sender.buffer):
+                await self.sender.set_status(self.status)
+            elif self.sender:
+                await self._finish_answer()  # an empty draft would turn into "Thinking…"
+            return
         if kind == 'user':
             await self._finish_answer()
             self.heard += text
@@ -63,15 +80,26 @@ class CallChat:
             if not self.sender:
                 if not text.strip():
                     return
-                self.sender = ReplySender(self.bot, self.chat_id, self.settings)
-                await self.sender.__aenter__()
+                await self._open_answer()
             await self.sender.feed(text)
             return
+        if kind == 'end' and self.status and self.sender and not self.sender.buffer:
+            return  # there is only the status in the draft
         await self._finish_answer()
         if kind == 'message':
             async with ReplySender(self.bot, self.chat_id, self.settings) as sender:
                 await sender.feed(text)
                 await sender.finish()
+
+    async def _open_answer(self) -> None:
+        self.sender = ReplySender(self.bot, self.chat_id, self.settings)
+        await self.sender.__aenter__()
+
+    async def _show_status(self) -> None:
+        # The words said meanwhile take the status away, and their end closes the draft
+        if not self.sender:
+            await self._open_answer()
+        await self.sender.set_status(self.status)
 
     async def _send_heard(self) -> None:
         text, self.heard = self.heard.strip(), ''

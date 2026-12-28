@@ -120,6 +120,8 @@ def test_agent_knows_the_api(app):
     assert tool.is_enabled(manager, params) and not tool.is_enabled(manager, ToolContext(user_id=2))
     prompt = app.run(lambda: tool.get_system_prompt(params))
     assert 'PUT /api/links/{link_id}' in prompt and '{url}' not in prompt and TOKEN not in prompt
+    assert 'yearly' in prompt and '/api/notes/calendar' in prompt and 'anchor_at' in prompt  # periodic tasks
+    assert ALLOWED_PATH_RE.fullmatch('/api/notes/calendar')
 
 
 def test_connecting(app):

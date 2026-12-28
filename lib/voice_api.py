@@ -106,11 +106,11 @@ class VoiceApi:
         text = ' '.join(text.split())
         return text if any(x.isalnum() for x in text) else ''
 
-    async def judge(self, text: str, last_answer: str, current_speech: str | None = None) -> dict[str, float]:
-        """Probabilities by the names of the questions, empty if the judge is not available"""
+    async def judge(self, text: str, last_answer: str, current_speech: str | None = None, notes: str | None = None) -> dict[str, float]:
+        """Probabilities by the names of the questions, empty if the judge is not available. `notes` are about this user"""
         if not config.OPENROUTER_API_KEY:
             return {}
-        state = {'notes': NOTES, 'assistant_last_message': last_answer[-1000:], 'user_speech': text}
+        state = {'notes': f'{NOTES} {notes}' if notes else NOTES, 'assistant_last_message': last_answer[-1000:], 'user_speech': text}
         names = ['is_complete']
         if current_speech is not None:
             state['assistant_current_speech'] = current_speech[-1000:]
