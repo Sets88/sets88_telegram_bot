@@ -2,6 +2,7 @@ import asyncio
 import base64
 from typing import Callable, Coroutine
 import functools
+import re
 from typing import Any
 from contextlib import aclosing
 from io import BytesIO
@@ -192,11 +193,12 @@ class RoleEditor:
         roles = user_roles.get_user_roles(botnav.get_user(message).id)
         buttons: dict[str, Any] = {f'⭐ {x}': functools.partial(cls.show_role, x) for x in roles}
         buttons['➕ New role'] = functools.partial(cls.request_name, None)
+        buttons['📥 Import a role'] = cls.request_import
         buttons['⬅️ Back'] = LLMRouter.show_roles_list
         await cls._show(botnav, message, 'Your roles:' if roles else 'You have no roles yet', buttons, 2)
 
     @classmethod
-    async def show_role(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+    async def show_role(cls, name: str, botnav: TeleBotNav, message: Message, note: str = '') -> None:
         botnav.clean_next_handler(message)
         role = user_roles.get_user_roles(botnav.get_user(message).id).get(name)
         if not role:
@@ -208,7 +210,7 @@ class RoleEditor:
         prompt = role['system_prompt']
         if len(prompt) > PROMPT_PREVIEW:
             prompt = f'{prompt[:PROMPT_PREVIEW]}…'
-        await cls._show(botnav, message, f'👥 {name}\n\n{prompt}', {
+        await cls._show(botnav, message, f'{note}\n\n👥 {name}\n\n{prompt}'.strip(), {
             '▶️ Use this role': functools.partial(LLMRouter.set_role, name),
             '🏷 Rename': functools.partial(cls.request_name, name),
             '📝 System prompt': functools.partial(cls.request_prompt, name),
@@ -217,6 +219,7 @@ class RoleEditor:
             f'🧠 Thinking {"✅" if role["thinking"] else "❌"}': functools.partial(cls.toggle, name, 'thinking'),
             f'📞 End of phrase in calls {"✅" if role["turn_prompt"] else "❌"}': functools.partial(cls.request_turn_prompt, name),
             f'⏳ Max pause in calls({role["max_pause"] or MAX_PAUSE}s)': functools.partial(cls.show_pauses, name),
+            '📤 Export': functools.partial(cls.export, name),
             '🗑️ Delete': functools.partial(cls.request_delete, name),
             '⬅️ Back': cls.show_roles,
         })
@@ -311,7 +314,7 @@ class RoleEditor:
 
     @classmethod
     async def _read_document(cls, botnav: TeleBotNav, message: Message) -> str:
-        if (message.document.file_size or 0) > user_roles.MAX_PROMPT * 4:
+        if (message.document.file_size or 0) > user_roles.MAX_FILE_SIZE:
             raise RoleError('The file is too big')
         file_info = await botnav.bot.get_file(message.document.file_id)
         try:
@@ -386,6 +389,55 @@ class RoleEditor:
     @classmethod
     async def _update_call(cls, name: str, key: str, value: Any, botnav: TeleBotNav, message: Message) -> None:
         await cls._update(name, botnav, message, **{key: value})
+
+    # Export and import
+
+    @classmethod
+    async def export(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
+        role = user_roles.get_user_roles(botnav.get_user(message).id).get(name)
+        if not role:
+            await cls.show_roles(botnav, message)
+            return
+        file = BytesIO(user_roles.export_role(name, role).encode())
+        file.name = f'role_{re.sub(r"[^\w-]+", "_", name)}.json'
+        await botnav.bot.send_document(message.chat.id, file)
+
+    @classmethod
+    async def request_import(cls, botnav: TeleBotNav, message: Message, error: str = '') -> None:
+        botnav.set_next_handler(message, cls.receive_import)
+        await cls._show(
+            botnav, message, f'{error}\n\nSend the JSON file of an exported role'.strip(), {'⬅️ Cancel': LLMRouter.show_roles_list}
+        )
+
+    @classmethod
+    async def receive_import(cls, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        try:
+            if message.content_type != 'document':
+                raise RoleError('This is not a file')
+            name, role, note = user_roles.parse_role(
+                user_id, await cls._read_document(botnav, message), CHAT_ROLES, get_available_models(botnav, message)
+            )
+        except RoleError as exc:
+            await cls.request_import(botnav, message, str(exc))
+            return
+        if name in user_roles.get_user_roles(user_id):
+            await cls._show(botnav, message, f'You already have the role "{name}". Replace it? The old one can not be restored', {
+                '✅ Yes, replace': functools.partial(cls.save_imported, name, role, note),
+                '⬅️ Cancel': LLMRouter.show_roles_list
+            })
+            return
+        await cls.save_imported(name, role, note, botnav, message)
+
+    @classmethod
+    async def save_imported(cls, name: str, role: dict[str, Any], note: str, botnav: TeleBotNav, message: Message) -> None:
+        try:
+            user_roles.save_role(botnav.get_user(message).id, name, role)
+        except RoleError as exc:
+            await cls.request_import(botnav, message, str(exc))
+            return
+        cls._apply(name, botnav, message)
+        await cls.show_role(name, botnav, message, f'✅ The role is imported\n{note}'.strip())
 
     # Other parameters
 
@@ -547,6 +599,7 @@ class LLMRouter:
         }
         buttons.update({f'⭐ {x}': functools.partial(cls.set_role, x) for x in own_roles})
         buttons['➕ New role'] = functools.partial(RoleEditor.request_name, None)
+        buttons['📥 Import a role'] = RoleEditor.request_import
         if own_roles:
             buttons['✏️ Edit my roles'] = RoleEditor.show_roles
         buttons['⬅️ Back'] = cls.show_chat_options

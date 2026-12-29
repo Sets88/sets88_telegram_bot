@@ -1,5 +1,6 @@
 """Creating, changing and deleting roles with the buttons and messages"""
 import asyncio
+import json
 import os
 from types import SimpleNamespace
 
@@ -292,3 +293,69 @@ def test_apps_open_at_once(monkeypatch):
 def test_builtin_role_turns_thinking_off(chat):
     chat.press('Greek')
     assert chat.config.thinking is False
+
+
+def send_role(chat, data):
+    asyncio.run(LLMRouter.show_roles_list(chat, chat.make_message(True)))
+    chat.press('Import')
+    chat.bot.files['f'] = data if isinstance(data, bytes) else json.dumps(data).encode()
+    chat.send(content_type='document', document=SimpleNamespace(file_id='f', file_size=len(chat.bot.files['f'])))
+
+
+def test_export_and_import(chat):
+    create(chat, 'Пират "1"/2')
+    params = {'model': 'claude-sonnet-5-6', 'one_off': True, 'thinking': False, 'turn_prompt': 'Slow', 'max_pause': 8}
+    user_roles.update_role(1, 'Пират "1"/2', **params)
+    chat.press('Export')
+    name, (_, file) = chat.bot.sent[-1]
+    assert name == 'send_document' and file.name == 'role_Пират_1_2.json'
+    roles = user_roles.get_user_roles(1)
+    user_roles.delete_role(1, 'Пират "1"/2')
+    send_role(chat, file.getvalue())
+    assert user_roles.get_user_roles(1) == roles and 'imported' in chat.text and 'next_handler' not in chat.state
+
+
+def test_import_instead_of_the_current_role(chat):
+    create(chat)
+    chat.press('Use this role')
+    data = {'name': 'pirate', 'system_prompt': 'You are a parrot', 'model': 'gone'}
+    send_role(chat, data)
+    chat.press('Cancel')
+    assert chat.config.system_prompt == 'You are a pirate'
+    send_role(chat, data)
+    chat.press('Yes, replace')
+    assert list(user_roles.get_user_roles(1)) == ['Pirate'] and chat.config.system_prompt == 'You are a parrot'
+    assert '"gone" is not available' in chat.text
+
+
+@pytest.mark.parametrize('data', [
+    b'{', b'\xff\xfe', b'[' * 100000, b'[]', b'{}', b'{"name": "a", "system_prompt": "\\ud800"}',
+    {'name': 'Assistant', 'system_prompt': 'a'}, {'name': 'a', 'system_prompt': ' '}, {'name': '', 'system_prompt': 'a'},
+    {'name': 'a\tb', 'system_prompt': 'a'}, {'name': 'a\0b', 'system_prompt': 'a'},
+    *({'name': 'a', 'system_prompt': 'a'} | x for x in (
+        {'one_off': 1}, {'max_pause': -1}, {'max_pause': True}, {'turn_prompt': None}, {'turn_prompt': 'a' * 2001}
+    ))
+])
+def test_wrong_import(chat, data):
+    send_role(chat, data)
+    assert 'Send the JSON file' in chat.text and 'next_handler' in chat.state and not user_roles.get_user_roles(1)
+
+
+def test_import_of_a_wrong_message(chat):
+    chat.press('Import')
+    chat.send('{"name": "a", "system_prompt": "a"}')
+    assert 'not a file' in chat.text and 'next_handler' in chat.state
+    chat.send(content_type='document', document=SimpleNamespace(file_id='f', file_size=user_roles.MAX_FILE_SIZE + 1))
+    assert 'too big' in chat.text and 'next_handler' in chat.state and not user_roles.get_user_roles(1)
+
+
+def test_import_of_a_blank_turn_prompt_and_an_emoji(chat):
+    send_role(chat, {'name': '👨‍💻 Dev', 'system_prompt': 'a', 'turn_prompt': ' \n'})
+    assert user_roles.get_user_roles(1)['👨‍💻 Dev']['turn_prompt'] == ''
+
+
+def test_import_over_the_limit(chat, monkeypatch):
+    monkeypatch.setattr(user_roles, 'MAX_ROLES', 1)
+    create(chat)
+    send_role(chat, {'name': 'Second', 'system_prompt': 'a'})
+    assert 'delete some' in chat.text and list(user_roles.get_user_roles(1)) == ['Pirate']

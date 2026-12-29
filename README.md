@@ -20,7 +20,7 @@ Personal Telegram bot with a comprehensive AI assistant platform:
 - **Documents**: PDF is read by the model itself (models with 📄), Word, Excel, text files and code are turned into a text for any model
 - **Interests**: an agent which works with your account in the Interests app (games, movies, books, links and notes), every user sets their own API token in Capabilities. Set `INTERESTS_BASE_URL` in `config.json`
 - **Permissions System**: Granular access control per user and feature
-- **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian, and your own ones with a prompt, model and other parameters
+- **17 AI Personas**: Specialized roles from IT Expert to Stand-up Comedian, and your own ones with a prompt, model and other parameters, they can be exported to JSON and imported
 - **Video Downloads**: Support for various video hosting platforms
 
 ## 🌐 Web App Builder
