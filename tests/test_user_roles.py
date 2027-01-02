@@ -117,13 +117,91 @@ def test_changes_of_the_current_role_work_at_once(chat):
     assert chat.config.system_prompt == 'You are a parrot'
     chat.press('Rename')
     chat.send('Parrot')
-    assert chat.state['current_role'] == 'Parrot' and list(user_roles.get_user_roles(1)) == ['Parrot']
+    assert conversation_store.conversations[1].role_name == 'Parrot' and list(user_roles.get_user_roles(1)) == ['Parrot']
     chat.press('Delete')
     chat.press('Cancel')
     chat.press('Delete')
     chat.press('Yes')
-    assert not user_roles.get_user_roles(1) and chat.state['current_role'] == DEFAULT_ROLE
+    assert not user_roles.get_user_roles(1) and conversation_store.conversations[1].role_name == DEFAULT_ROLE
     assert chat.config.system_prompt == conversation_store.CHAT_ROLES[DEFAULT_ROLE]['system_prompt']
+
+
+def test_changes_of_the_role_work_in_all_chats(chat):
+    create(chat)
+    chat.press('Use this role')
+    group, other = (conversation_store.start_conversation(1, x) for x in (-5, -6))
+    stranger = conversation_store.start_conversation(2, -5)
+    for user_id, conversation in ((1, group), (2, stranger)):
+        conversation_store.apply_role(user_id, conversation, 'Pirate')
+    stranger.role_name = 'Pirate'  # a role of another user with the same name
+    default = other.config.system_prompt
+
+    chat.press('Role(')
+    chat.press('Edit my roles')
+    chat.press('Pirate')
+    chat.press('System prompt')
+    chat.send('You are a parrot')
+    assert group.config.system_prompt == chat.config.system_prompt == 'You are a parrot'
+    chat.press('Rename')
+    chat.send('Parrot')
+    assert group.role_name == 'Parrot' and stranger.role_name == 'Pirate'
+    chat.press('System prompt')
+    chat.send('You are a big parrot')
+    assert group.config.system_prompt == 'You are a big parrot'
+    assert other.config.system_prompt == stranger.config.system_prompt == default
+    chat.press('Delete')
+    chat.press('Yes')
+    assert group.role_name == DEFAULT_ROLE and group.config.system_prompt == default
+
+
+def test_role_does_not_reset_what_is_changed_by_hand(chat):
+    create(chat)
+    chat.press('Use this role')
+    group, follower = (conversation_store.start_conversation(1, x) for x in (-5, -6))
+    for conversation in (group, follower):
+        conversation_store.apply_role(1, conversation, 'Pirate')
+    sonnet, = [x for x in conversation_store.AVAILABLE_LLM_MODELS.values() if x.name == 'claude-sonnet-5-6'][:1]
+    message = chat.make_message(False, text='You are a cook', chat=SimpleNamespace(id=-5, type='supergroup'))
+    asyncio.run(LLMRouter.set_system_prompt(chat, message))
+    asyncio.run(LLMRouter.switch_llm_model(sonnet, chat, message))
+    asyncio.run(LLMRouter.set_one_off(chat, message))
+    before = group.config
+
+    asyncio.run(llm_module.RoleEditor.show_role('Pirate', chat, chat.make_message(True)))
+    chat.press('Max pause')
+    chat.press('10s')
+    chat.press('Thinking ✅')
+    chat.press('System prompt')
+    chat.send('You are a parrot')
+    assert group.config == before and group.role_name == 'Pirate'
+    for config_ in (chat.config, follower.config):
+        assert (config_.max_pause, config_.thinking, config_.system_prompt) == (10, False, 'You are a parrot')
+
+    # Only the changed parameter, also in the chat where the role is edited
+    asyncio.run(LLMRouter.set_system_prompt(chat, chat.make_message(False, text='Mine')))
+    asyncio.run(llm_module.RoleEditor.show_role('Pirate', chat, chat.make_message(True)))
+    chat.press('One Off ❌')
+    assert chat.config.one_off and follower.config.one_off and chat.config.system_prompt == 'Mine'
+    chat.press('Model(')
+    chat.press('claude-sonnet-5-6')
+    assert follower.config.model is chat.config.model is sonnet and not follower.config.thinking
+
+    asyncio.run(llm_module.RoleEditor.delete('Pirate', chat, chat.make_message(True)))
+    default = conversation_store.CHAT_ROLES[DEFAULT_ROLE]['system_prompt']
+    assert group.config.system_prompt == 'You are a cook' and follower.config.system_prompt == default
+    assert {x.role_name for x in conversation_store.get_user_conversations(1)} == {DEFAULT_ROLE}
+
+
+def test_imported_role_keeps_changes_of_other_chats(chat):
+    create(chat)
+    chat.press('Use this role')
+    group = conversation_store.start_conversation(1, -5)
+    conversation_store.apply_role(1, group, 'Pirate')
+    group.set_config_param('system_prompt', 'You are a cook')
+    role = user_roles.get_user_roles(1)['Pirate'] | {'system_prompt': 'You are a parrot', 'one_off': True}
+    asyncio.run(llm_module.RoleEditor.save_imported('Pirate', role, '', chat, chat.make_message(True)))
+    assert chat.config.system_prompt == 'You are a parrot' and chat.config.one_off
+    assert group.config.system_prompt == 'You are a cook' and group.config.one_off
 
 
 def test_parameters_of_calls(chat):
@@ -234,7 +312,7 @@ def test_old_buttons_and_removed_models(chat):
     for button in old.values():
         asyncio.run(button(chat, chat.make_message(True)))
         chat.state.pop('next_handler', None)
-    assert not user_roles.get_user_roles(1) and chat.state['current_role'] == DEFAULT_ROLE
+    assert not user_roles.get_user_roles(1) and conversation_store.conversations[1].role_name == DEFAULT_ROLE
 
 
 def test_broken_file_is_not_overwritten(chat, tmp_path):

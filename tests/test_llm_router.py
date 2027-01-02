@@ -39,6 +39,9 @@ class Nav:
     async def send_chat_action(self, *args):
         pass
 
+    async def await_coro_sending_action(self, chat_id, coro, action='typing'):
+        return await coro
+
     async def print_buttons(self, chat_id, buttons, text='', **kwargs):
         self.buttons.append((text or kwargs.get('text'), buttons))
 
@@ -64,7 +67,7 @@ class Turn(ProviderTurn):
 
 def make_message(text):
     return SimpleNamespace(
-        content_type='text', text=text, state_data={}, media_group_id=None, message_id=1,
+        content_type='text', text=text, state_data={}, media_group_id=None, message_id=1, date=1,
         chat=SimpleNamespace(id=1, type='private'), from_user=SimpleNamespace(id=1, is_bot=True)
     )
 
@@ -75,6 +78,8 @@ def router(monkeypatch, tmp_path):
     monkeypatch.setattr(conversation_store, 'CONV_PATH', str(tmp_path / 'conv'))
     monkeypatch.setattr(user_settings, 'SETTINGS_PATH', str(tmp_path / 'settings'))
     monkeypatch.setattr(user_settings, '_cache', {})
+    monkeypatch.setattr(llm_module, 'MESSAGE_PAUSE', 0)
+    monkeypatch.setattr(llm_module, 'ALBUM_PAUSE', 0)
     nav = Nav()
 
     def prepare(*turns):

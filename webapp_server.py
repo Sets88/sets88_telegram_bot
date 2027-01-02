@@ -97,17 +97,17 @@ def _authenticate_request(request: web.Request):
 
 
 async def _llm_complete(botnav, user_id: int, messages: list[dict], system: str | None, model: str | None = None) -> str:
-    from lib.conversation_store import conversations
+    from lib.conversation_store import get_user_conversations
     from lib.llm import MessageRole
     from lib.llm_models import AVAILABLE_LLM_MODELS
     from lib.permissions import is_llm_model_allowed
     from lib.tool_context import ToolContext
 
-    base = conversations.get(user_id)
-    if base is None:
+    conversations = get_user_conversations(user_id)
+    if not conversations:
         raise ValueError('No active conversation for this user')
 
-    sub = base.invoke_subagent()
+    sub = conversations[0].invoke_subagent()
 
     # The caller is untrusted code, it must not reach user's memory and tools
     sub.memory = {}

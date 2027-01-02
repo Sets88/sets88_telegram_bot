@@ -175,12 +175,11 @@ class CallSession:
         if phrases[-1][0] == 'user':
             phrases.append(('assistant', '(the call has ended)'))
         async with self.conversation.lock:
-            for speaker, text in phrases:
-                self.conversation.add_message(MessageRole(speaker), text)
-            try:
-                save_conversation(self.user_id, self.conversation)
-            except Exception as exc:
-                logger.exception(exc)
+            with self.conversation.add_finished_dialog([(MessageRole(speaker), text) for speaker, text in phrases]):
+                try:
+                    save_conversation(self.user_id, self.conversation)
+                except Exception as exc:
+                    logger.exception(exc)
 
     async def _talk(self) -> str:
         """Returns why the call has ended"""

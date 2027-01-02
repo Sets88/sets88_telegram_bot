@@ -23,6 +23,7 @@ from lib.audio import AudioError, get_audio, get_audio_title, load_audio, make_l
 from lib.chat_call import MAX_PAUSE
 from lib.conversation_store import CHAT_ROLES, DEFAULT_ROLE, apply_role, save_conversation
 from lib.documents import Document, DocumentError, describe_text, get_document, load_document
+from lib.incoming import ALBUM_PAUSE, MESSAGE_PAUSE, Arrival
 from lib.interests import get_base_url as get_interests_url, is_connected as is_interests_connected
 from lib.live_call import is_call_available
 from lib.media_models import choose_model, get_drawing_models, get_music_models, get_video_models
@@ -115,18 +116,13 @@ def get_available_models(botnav: TeleBotNav, message: Message) -> dict[str, LLMM
 
 def get_or_create_conversation(botnav: TeleBotNav, message: Message) -> ConversationManager:
     user_id = botnav.get_user(message).id
-    if user_id not in conversation_store.conversations:
+    if not conversation_store.has_conversation(user_id, message.chat.id):
         return start_conversation(botnav, message)
-    return conversation_store.get_conversation(user_id)
+    return conversation_store.get_conversation(user_id, message.chat.id)
 
 
 def start_conversation(botnav: TeleBotNav, message: Message) -> ConversationManager:
-    message.state_data['current_role'] = DEFAULT_ROLE
-    return conversation_store.start_conversation(botnav.get_user(message).id)
-
-
-def set_role(botnav: TeleBotNav, message: Message, conversation: ConversationManager, name: str) -> None:
-    message.state_data['current_role'] = apply_role(botnav.get_user(message).id, conversation, name)
+    return conversation_store.start_conversation(botnav.get_user(message).id, message.chat.id)
 
 
 def encode_jpg_image(image: bytes):
@@ -226,15 +222,12 @@ class RoleEditor:
 
     @classmethod
     async def _update(cls, name: str, botnav: TeleBotNav, message: Message, **params: Any) -> None:
-        user_roles.update_role(botnav.get_user(message).id, name, **params)
-        cls._apply(name, botnav, message)
+        user_id = botnav.get_user(message).id
+        # Changes of the role which is in use work at once in all chats
+        old_params = conversation_store.get_role_params(user_id, name)
+        user_roles.update_role(user_id, name, **params)
+        conversation_store.update_role_in_chats(user_id, message.chat.id, name, old_params, params)
         await cls.show_role(name, botnav, message)
-
-    @classmethod
-    def _apply(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
-        """Changes of the role which is in use work at once"""
-        if message.state_data.get('current_role') == name:
-            set_role(botnav, message, get_or_create_conversation(botnav, message), name)
 
     # Name
 
@@ -260,8 +253,9 @@ class RoleEditor:
             await cls.request_prompt(new_name, botnav, message)
             return
         user_roles.rename_role(user_id, name, new_name)
-        if message.state_data.get('current_role') == name:
-            message.state_data['current_role'] = new_name
+        for conversation in conversation_store.get_user_conversations(user_id):
+            if conversation.role_name == name:
+                conversation.role_name = new_name
         await cls.show_role(new_name, botnav, message)
 
     # Prompt
@@ -431,12 +425,14 @@ class RoleEditor:
 
     @classmethod
     async def save_imported(cls, name: str, role: dict[str, Any], note: str, botnav: TeleBotNav, message: Message) -> None:
+        user_id = botnav.get_user(message).id
+        old_params = conversation_store.get_role_params(user_id, name)
         try:
-            user_roles.save_role(botnav.get_user(message).id, name, role)
+            user_roles.save_role(user_id, name, role)
         except RoleError as exc:
             await cls.request_import(botnav, message, str(exc))
             return
-        cls._apply(name, botnav, message)
+        conversation_store.update_role_in_chats(user_id, message.chat.id, name, old_params)
         await cls.show_role(name, botnav, message, f'✅ The role is imported\n{note}'.strip())
 
     # Other parameters
@@ -467,8 +463,10 @@ class RoleEditor:
 
     @classmethod
     async def delete(cls, name: str, botnav: TeleBotNav, message: Message) -> None:
-        user_roles.delete_role(botnav.get_user(message).id, name)
-        cls._apply(name, botnav, message)  # there is no such role anymore, so it is the default one
+        user_id = botnav.get_user(message).id
+        old_params = conversation_store.get_role_params(user_id, name)
+        user_roles.delete_role(user_id, name)
+        conversation_store.update_role_in_chats(user_id, message.chat.id, name, old_params)  # the default one instead of it
         await cls.show_roles(botnav, message)
 
 
@@ -615,7 +613,7 @@ class LLMRouter:
     @classmethod
     async def set_role(cls, role: str, botnav: TeleBotNav, message: Message) -> None:
         botnav.clean_next_handler(message)
-        set_role(botnav, message, get_or_create_conversation(botnav, message), role)
+        apply_role(botnav.get_user(message).id, get_or_create_conversation(botnav, message), role)
         await cls.show_chat_options(botnav, message)
 
     @classmethod
@@ -691,9 +689,10 @@ class LLMRouter:
 
     @classmethod
     def _switch_memory(cls, botnav: TeleBotNav, message: Message) -> None:
-        conversation = get_or_create_conversation(botnav, message)
-        conversation.config.memory = not conversation.config.memory
-        set_setting(botnav.get_user(message).id, 'memory', conversation.config.memory)
+        user_id = botnav.get_user(message).id
+        is_on = not get_or_create_conversation(botnav, message).config.memory
+        conversation_store.set_user_param(user_id, 'memory', is_on)
+        set_setting(user_id, 'memory', is_on)
 
     @classmethod
     def _get_capabilities(cls, botnav: TeleBotNav, message: Message) -> dict[str, tuple[str, bool]]:
@@ -902,8 +901,9 @@ class LLMRouter:
 
     @classmethod
     async def switch_media_model(cls, key: str, model_name: str, botnav: TeleBotNav, message: Message) -> None:
-        set_setting(botnav.get_user(message).id, key, model_name)
-        get_or_create_conversation(botnav, message).set_config_param(key, model_name)
+        user_id = botnav.get_user(message).id
+        set_setting(user_id, key, model_name)
+        conversation_store.set_user_param(user_id, key, model_name)
         await cls.show_media_models(key, botnav, message)
 
     @classmethod
@@ -941,7 +941,7 @@ class LLMRouter:
         max_tokens = conversation.config.max_tokens
         send_mode = "✅" if message.state_data.get('delayed_message', False) else "❌"
         conversation_length = len(conversation.messages)
-        role = message.state_data.get('current_role', DEFAULT_ROLE)
+        role = conversation.role_name
         model = conversation.config.model
         prettyfy_answers = "✅" if message.state_data.get('prettify_answers', True) else "❌"
         speech_model = message.state_data.get('speech_model', 'Off')
@@ -1007,11 +1007,31 @@ class LLMRouter:
             return None
 
     @classmethod
-    async def chat_message_handler(cls, botnav: TeleBotNav, message: Message):
+    async def chat_message_handler(cls, botnav: TeleBotNav, message: Message) -> None:
+        incoming = get_or_create_conversation(botnav, message).incoming
+        is_album = message.content_type != 'text' and bool(message.media_group_id)
+        # Only the message with the caption requests the answer to an album, if the answer has not been given without the others
+        is_silent = is_album and message.caption is None
+        pause = ALBUM_PAUSE if message.media_group_id else MESSAGE_PAUSE
+        with incoming.receive(pause, message.date, is_album, is_silent) as arrival:
+            if not await cls.receive_message(botnav, message, arrival):
+                return
+
+        if is_silent and not arrival.is_missed and not arrival.is_late:
+            return
+
+        with incoming.ask(arrival):
+            # Forwarded messages and other images of an album come after the message with the question
+            await botnav.await_coro_sending_action(message.chat.id, incoming.wait_for_all(arrival), 'typing')
+            await asyncio.wait_for(cls.get_reply(botnav, message, is_requested=False), timeout=LLM_RESPONSE_TIMEOUT)
+
+    @classmethod
+    async def receive_message(cls, botnav: TeleBotNav, message: Message, arrival: Arrival) -> bool:
+        """Adds the message to the conversation, returns True if it can be answered"""
         audio = get_audio(message) if message.content_type in ('audio', 'document') else None
         file = get_document(message) if message.content_type == 'document' else None
         if message.content_type not in ('text', 'voice', 'photo') and not audio and not file:
-            return
+            return False
 
         text = ''
         image = None
@@ -1026,12 +1046,12 @@ class LLMRouter:
                 await botnav.bot.send_message(
                     message.chat.id, 'This model can not listen to audio, choose the one with 👂 in the options'
                 )
-                return
+                return False
             try:
                 text, recording = await cls.attach_audio(botnav, message, conversation, audio, 'The user attached audio')
             except AudioError as exc:
                 await botnav.bot.send_message(message.chat.id, str(exc))
-                return
+                return False
             if recording:
                 recordings.append(recording)
             if message.caption:
@@ -1044,7 +1064,7 @@ class LLMRouter:
                 )
             except DocumentError as exc:
                 await botnav.bot.send_message(message.chat.id, str(exc))
-                return
+                return False
             text = message.caption or ''
             image = document.picture
             if not image:
@@ -1057,7 +1077,7 @@ class LLMRouter:
                 )
             except AudioError as exc:
                 await botnav.bot.send_message(message.chat.id, str(exc))
-                return
+                return False
             if recording:
                 text = note
                 recordings.append(recording)
@@ -1084,7 +1104,7 @@ class LLMRouter:
             image = await botnav.bot.download_file(file_info.file_path)
 
         if not text and not image and not documents:
-            return
+            return False
 
         images = [image] if image else []
         # Only one message of an album has a caption, others would repeat the same context
@@ -1130,9 +1150,14 @@ class LLMRouter:
         async with conversation.lock:
             is_old_conversation = conversation.is_old_conversation(OLD_CONVERSATION_TIMEOUT)
 
+            is_continued = arrival.is_missed or arrival.is_late
+
+            def add_message(**params: Any) -> None:
+                added = conversation.add_message(role=MessageRole.USER, is_continued=is_continued, **params)
+                arrival.message_ids.append(added.id)
+
             if text:
-                conversation.add_message(
-                    role=MessageRole.USER,
+                add_message(
                     content=text,
                     file_ids=[x.file_id for x in documents if x.text and x.file_id]
                 )
@@ -1140,8 +1165,7 @@ class LLMRouter:
             for document in pdfs:
                 if document.file_id:
                     conversation.remove_document(document.file_id)
-                conversation.add_message(
-                    role=MessageRole.USER,
+                add_message(
                     content=document.pdf,
                     content_type=MessageType.DOCUMENT,
                     file_name=document.name,
@@ -1149,8 +1173,7 @@ class LLMRouter:
                 )
 
             for recording in recordings:
-                conversation.add_message(
-                    role=MessageRole.USER,
+                add_message(
                     content=recording,
                     content_type=MessageType.AUDIO
                 )
@@ -1159,8 +1182,7 @@ class LLMRouter:
                 encoded_image = encode_jpg_image(image)
                 image_id = conversation.cache_data(image)
 
-                conversation.add_message(
-                    role=MessageRole.USER,
+                add_message(
                     content=encoded_image,
                     content_type=MessageType.IMAGE,
                     image_id=image_id
@@ -1173,7 +1195,7 @@ class LLMRouter:
                 'Choose a model with 📄 in the options, the file stays in the conversation'
             )
             if not text:
-                return
+                return False
 
         if is_old_conversation:
             await botnav.print_buttons(
@@ -1184,7 +1206,7 @@ class LLMRouter:
                 },
                 'Do you want to continue the old conversation or start a new one?'
             )
-            return
+            return False
 
         if message.state_data.get('delayed_message', False):
             await botnav.print_buttons(
@@ -1194,29 +1216,31 @@ class LLMRouter:
                 },
                 'Press to send'
             )
-            return
+            return False
 
-        if message.content_type != 'text' and message.media_group_id:
-            if message.caption is None:
-                return # Send request for the main image in media group
-
-            # wait for possible other images in media group
-            await botnav.await_coro_sending_action(
-                message.chat.id,
-                asyncio.sleep(3),
-                'typing'
-            )
-
-        await asyncio.wait_for(cls.get_reply(botnav, message), timeout=LLM_RESPONSE_TIMEOUT)
+        return True
 
     @classmethod
-    async def get_reply(cls, botnav: TeleBotNav, message: Message) -> None:
+    async def get_reply(cls, botnav: TeleBotNav, message: Message, is_requested: bool = True) -> None:
+        """`is_requested` is for the buttons, they are about the question which could be asked before a call"""
         conversation = get_or_create_conversation(botnav, message)
 
         async with conversation.lock:
+            if is_requested:
+                conversation.resume_question()
             # Several messages sent in a row are answered together
             if conversation.has_unanswered_question():
-                await cls.answer(botnav, message, conversation)
+                conversation.postponed_ids = set()
+                if conversation.incoming.has_missed():
+                    try:
+                        await botnav.bot.send_message(
+                            message.chat.id,
+                            '⏳ Not everything you sent is loaded yet. I answer without it, and to the rest when it comes'
+                        )
+                    except Exception as exc:
+                        logger.warning(f'Failed to warn about missed messages: {exc}')
+                with conversation.incoming.answer():
+                    await cls.answer(botnav, message, conversation)
 
     @classmethod
     async def answer(cls, botnav: TeleBotNav, message: Message, conversation: ConversationManager) -> None:

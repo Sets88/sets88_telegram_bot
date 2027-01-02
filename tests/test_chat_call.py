@@ -411,6 +411,21 @@ def test_hang_up_does_not_wait_for_recognition(monkeypatch):
     run(monkeypatch, scenario)
 
 
+def test_call_does_not_wait_for_messages_of_the_chat(monkeypatch):
+    services = Services(monkeypatch)
+
+    async def scenario(client, provider):
+        page, call = await start(client)
+        call.play_end = 0
+        # A file is being loaded, and the answer in the chat would wait for it
+        with call.conversation.incoming.receive(60):
+            assert await asyncio.wait_for(handle_chat_message(provider.nav, make_message('cat')), .5)
+            async with asyncio.timeout(.5):
+                await until(lambda: len(services.asked) == 2)
+        await hang_up(page)
+    run(monkeypatch, scenario)
+
+
 def test_text_after_the_call_waits_for_the_transcript(monkeypatch):
     services = Services(monkeypatch)
 

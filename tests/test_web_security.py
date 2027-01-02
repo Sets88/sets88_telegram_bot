@@ -135,7 +135,9 @@ def test_user_system_prompt_is_not_exposed(monkeypatch, system, expected):
             assert context.user_id == 1
             yield 'ok'
 
-    monkeypatch.setitem(sys.modules, 'lib.conversation_store', SimpleNamespace(conversations={1: Conversation()}))
+    monkeypatch.setitem(sys.modules, 'lib.conversation_store', SimpleNamespace(
+        get_user_conversations=lambda user_id: [Conversation()]
+    ))
     monkeypatch.setitem(sys.modules, 'lib.llm_models', SimpleNamespace(AVAILABLE_LLM_MODELS={}))
     # The real modules need API keys from the config
     monkeypatch.setitem(sys.modules, 'lib.llm', SimpleNamespace(

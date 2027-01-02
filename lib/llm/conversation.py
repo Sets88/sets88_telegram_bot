@@ -3,7 +3,7 @@ import json
 import os
 import uuid
 from collections import OrderedDict
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from dataclasses import replace
 from datetime import datetime
 from html import unescape
@@ -14,6 +14,7 @@ from urllib.parse import unquote
 from lib.agent_loop import run_agent_loop
 from lib.agents import AgentTool
 from lib.audio import MAX_LLM_AUDIO_SIZE
+from lib.incoming import IncomingMessages
 from lib.llm.anthropic_provider import AnthropicConverter, ClaudeInstance, claude_instance
 from lib.llm.base import RequestDataConverter
 from lib.llm.ollama_provider import OllamaConverter, OllamaInstance, ollama_instance
@@ -74,10 +75,14 @@ class ConversationManager:
         self.messages: list[UniversalMessage] = []
         self.config: ConversationConfig = ConversationConfig()
         self.user_id: int | None = None
+        self.group_id: int | None = None  # None is for the private chat
+        self.role_name: str | None = None
         self.memory: dict[str, Any] | None = None
         self.data_cache: OrderedDict[str, str | bytes] = OrderedDict()
         self.found_urls: set[str] = set()  # by the web search of providers, it is not stored in messages
         self.lock = asyncio.Lock()  # one answer at a time
+        self.incoming = IncomingMessages()
+        self.postponed_ids: set[str] = set()  # not answered questions which are before the dialog of a call
         self.openai_instance: OpenAIInstance = openai_instance
         self.claude_instance: ClaudeInstance = claude_instance
         self.ollama_instance: OllamaInstance = ollama_instance
@@ -150,7 +155,10 @@ class ConversationManager:
 
         full_path = self.get_memory_path()
 
-        self.memory = {}
+        # The same object is used by sub-agents and conversations of the user in other chats
+        if self.memory is None:
+            self.memory = {}
+        self.memory.clear()
 
         if not os.path.exists(full_path):
             return
@@ -203,14 +211,16 @@ class ConversationManager:
         tool_call_params: dict[str, Any] | None = None,
         image_id: str | None = None,
         file_name: str | None = None,
-        file_ids: list[str] | None = None
+        file_ids: list[str] | None = None,
+        is_continued: bool = False
     ) -> UniversalMessage:
+        """`is_continued` is for a late part of the previous question, "One Off" mode keeps what it belongs to"""
         self.last_message_time = time()
 
         # Only a new question starts from scratch: a photo and its caption are two messages of one question,
         # and calls of the tools are parts of one answer
         is_question = role == MessageRole.USER and content_type in QUESTION_TYPES
-        if self.config.one_off is True and is_question and not self.has_unanswered_question():
+        if self.config.one_off is True and is_question and not is_continued and not self.has_unanswered_question():
             self.messages.clear()
 
         message = UniversalMessage(
@@ -229,9 +239,13 @@ class ConversationManager:
         self.messages.append(message)
         return message
 
+    def _renew_id(self) -> None:
+        # It is the name of the file, so it must differ even within one second
+        self.id = max(round(time()), self.id + 1)
+
     def clear_conversation(self, older_than: int | None = None) -> None:
         # regernerate id to keep previous conversation saved
-        self.id = round(time())
+        self._renew_id()
 
         if older_than is None:
             self.messages.clear()
@@ -249,6 +263,53 @@ class ConversationManager:
             return False
         last = self.messages[-1]
         return last.role == MessageRole.USER and last.content_type in QUESTION_TYPES
+
+    def _get_open_question(self) -> list[UniversalMessage]:
+        """All the last messages without an answer"""
+        start = len(self.messages)
+        while start and self.messages[start - 1].role == MessageRole.USER \
+                and self.messages[start - 1].content_type in QUESTION_TYPES:
+            start -= 1
+        return self.messages[start:]
+
+    @contextmanager
+    def add_finished_dialog(self, phrases: list[tuple[MessageRole, str]]) -> Iterator[None]:
+        """Wraps saving of the conversation with the dialog of a call, in "One Off" mode it is not needed after that.
+
+        Questions which are about to be answered stay the last ones, otherwise they would look answered. Nothing waits for
+        the others, and they could have been discussed in the call, so they are before it. See also `resume_question`
+        """
+        question = self._get_open_question()
+        waiting_ids = self.incoming.get_waiting_ids()
+        start = next((i for i, x in enumerate(question) if x.id in waiting_ids), len(question))
+        postponed, waiting = question[:start], question[start:]
+        history = self.messages[:len(self.messages) - len(question)]
+        if self.config.one_off:
+            # There could be several calls in a row
+            history = [x for x in history if x.id in self.postponed_ids]
+        self.postponed_ids = self.postponed_ids | {x.id for x in postponed}
+
+        self.messages = [*history, *postponed]
+        for role, text in phrases:
+            self.add_message(role, text, is_continued=True)
+        self.messages.extend(waiting)
+        try:
+            yield
+        finally:
+            if self.config.one_off:
+                # The next answer must not overwrite the file with the call
+                self._renew_id()
+                if waiting:
+                    self.messages = waiting
+
+    def resume_question(self) -> None:
+        """The user has requested the answer with a button, but there was a call after the question"""
+        if self.has_unanswered_question():
+            return
+        question = [x for x in self.messages if x.id in self.postponed_ids]
+        if question:
+            others = [x for x in self.messages if x.id not in self.postponed_ids]
+            self.messages = question if self.config.one_off else [*others, *question]
 
     def get_valid_messages(self) -> list[UniversalMessage]:
         """Messages which the current model accepts: without tool calls which lost their pair and extra recordings"""
